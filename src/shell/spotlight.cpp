@@ -2879,8 +2879,8 @@ void Refresh() {
 std::wstring Completion(){
  if(g_selAll||g_query.empty()||g_toolMode)return {};
  auto match=[&](const Result& r){return (r.kind==K_APP||r.kind==K_SETTING||r.kind==K_GAME||r.kind==K_DOC||r.kind==K_FOLDER||r.kind==K_IMAGE||r.kind==K_MEDIA||r.kind==K_OTHER)&&r.name.size()>g_query.size()&&r.name.size()<=200&&Lower(r.name).rfind(Lower(g_query),0)==0;};
- if(g_sel>=0&&g_sel<(int)g_rows.size()&&g_rows[g_sel].res>=0){auto& r=g_res[g_rows[g_sel].res];if(match(r))return r.name; if(liquid::On()&&!liquid::Golden()&&g_mode==0&&(r.kind==K_APP||r.kind==K_GAME||r.kind==K_SETTING)&&Lower(r.name)==Lower(g_query))return {};}
- for(auto& r:g_res)if(match(r))return r.name;return {};
+ if(g_sel>=0&&g_sel<(int)g_rows.size()&&g_rows[g_sel].res>=0){auto& r=g_res[g_rows[g_sel].res];return match(r)?r.name:std::wstring{};}
+ return {};
 }
 void QueryChanged() {
     g_keyNav=false;g_showHistory=false;
@@ -2960,7 +2960,7 @@ void ShowInFinder(const std::wstring& path) {
     shell::Abrir(L"open", L"explorer.exe", (L"/select,\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
 }
 
-void Open(int row, bool reveal) {
+void Open(int row, bool reveal, bool asAdmin = false) {
     if (row < 0 || row >= (int)g_rows.size() || g_rows[row].res < 0) return;
     Result r = g_res[g_rows[row].res];
     if(GuestFile(r.target)&&!wsm_integration::active(wsm_integration::read(),true))return;
@@ -3025,6 +3025,22 @@ void Open(int row, bool reveal) {
     switch (r.kind) {
     case K_APP: {
         std::wstring target = L"shell:AppsFolder\\" + r.target;
+        if (asAdmin) {
+            if (r.target.find(L":\\") != std::wstring::npos) {
+                shell::Abrir(L"runas", r.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                break;
+            }
+            PIDLIST_ABSOLUTE pidl = nullptr;
+            if (SUCCEEDED(SHParseDisplayName(target.c_str(), nullptr, &pidl, 0, nullptr))) {
+                SHELLEXECUTEINFOW se{ sizeof(se) };
+                se.fMask = SEE_MASK_IDLIST; se.lpVerb = L"runas"; se.lpIDList = pidl; se.nShow = SW_SHOWNORMAL;
+                std::wstring pasta = shell::PastaDoApp(target);
+                if (!pasta.empty()) se.lpDirectory = pasta.c_str();
+                if (!ShellExecuteExW(&se) && GetLastError() != ERROR_CANCELLED) MessageBeep(MB_ICONWARNING);
+                CoTaskMemFree(pidl);
+            }
+            break;
+        }
         if (!reveal && r.target.size() > 4 && r.target.find(L":\\") != std::wstring::npos && !_wcsicmp(r.target.c_str() + r.target.size() - 4, L".exe")) {
             // nossos apps (e outros pelo .exe): direto
             if (!_wcsicmp(r.target.c_str() + r.target.size() - wcslen(EXE_SETTINGS), EXE_SETTINGS)) shell::OpenSettings(L"");
@@ -3087,11 +3103,12 @@ void Open(int row, bool reveal) {
     }
     default:
         if (reveal) ShowInFinder(r.target);
+        else if (asAdmin) shell::Abrir(L"runas", r.target.c_str(), nullptr, r.detail.c_str(), SW_SHOWNORMAL);
         else if (!AbrirNoAppMac(r.target)) shell::Abrir(L"open", r.target.c_str(), nullptr, r.detail.c_str(), SW_SHOWNORMAL);
         break;
     }
     if(r.kind>=K_LINK||r.kind==K_WEB)return; // do not log private text from quick actions
-    Log(L"spotlight: %ls %ls", reveal ? L"mostrando" : L"abrindo", r.name.c_str());
+    Log(L"spotlight: %ls %ls", reveal ? L"mostrando" : (asAdmin ? L"executando como admin" : L"abrindo"), r.name.c_str());
 }
 
 // Caminho no disco do resultado da linha (arquivo, pasta, app com .exe/.lnk); vazio = não é arquivo
@@ -3464,12 +3481,16 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
             else Close(true);
             return 0;
-        case VK_RETURN:
+        case VK_RETURN: {
             if(!g_quickAssign.empty()){
                 if(g_query.empty()||spotact::QuickKey(g_query)){auto key=Lower(g_query);bool conflict=false;for(auto& a:LOCAL_ACTIONS)if(!key.empty()&&a.id!=g_quickAssign&&Lower(shell::Setting((L"spotlight_quick_"+std::wstring(a.id)).c_str(),L""))==key)conflict=true;
                     if(!conflict){shell::SetSetting((L"spotlight_quick_"+g_quickAssign).c_str(),key);g_quickAssign.clear();g_query.clear();QueryChanged();}else MessageBeep(MB_ICONWARNING);
                 }else MessageBeep(MB_ICONWARNING);return 0;}
-            Open(g_sel, ctrl); return 0;
+            bool shift = (GetKeyState(VK_SHIFT) < 0);
+            if (ctrl && shift) Open(g_sel, false, true);
+            else Open(g_sel, ctrl, false);
+            return 0;
+        }
         case 'K':
             if(ctrl&&g_sel>=0&&g_sel<(int)g_rows.size()&&g_rows[g_sel].res>=0){auto r=g_res[g_rows[g_sel].res];if(r.kind==K_ACTION){g_quickAssign=r.target;g_query.clear();g_selAll=false;QueryChanged();}return 0;}break;
         case '1': case '2': case '3': case '4':  // ⌘1–⌘4 do Mac: Aplicativos, Arquivos, Ações, Área de Transferência
