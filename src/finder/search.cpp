@@ -1,6 +1,7 @@
 // Busca no índice do Windows Search (o "Spotlight" do Windows), via OLE DB/ADO.
 // Pastas fora do índice caem numa varredura simples pelo nome.
 #include "finder.h"
+#include "everything.h"
 #include "../comum/nuvem.h"
 #include <shlwapi.h>
 #include <shlobj.h>
@@ -90,6 +91,8 @@ int Smart(int kind, int max, const std::function<bool(const std::wstring&)>& onP
 }
 
 int Index(const std::wstring& q, const std::wstring& folder, int max, const std::function<bool(const std::wstring&)>& onPath) {
+    int ev = everything_ipc::Search(q, folder, max, onPath);
+    if (ev >= 0) return ev;
     int n = 0;
     try {
         _ConnectionPtr con;

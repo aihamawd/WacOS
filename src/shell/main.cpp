@@ -745,6 +745,12 @@ static void LoadSettings(bool apply=true) {
         SyncWindhawkCornerRadius();
     }
     anim::reduceMotion = shell::Setting(L"reduzir_movimento", L"0") == L"1";
+    int pct = _wtoi(shell::Setting(L"anim_velocidade", L"100").c_str());
+    anim::speedScale = std::clamp(pct > 0 ? pct / 100.0f : 1.0f, 0.25f, 3.0f);
+    cantos_tela::Sync(nullptr);
+    sem_windows::Sync();
+    falhas::Sync();
+    mouse_atalhos::Sync();
 }
 
 // ---- barra de tarefas do Windows: escondida enquanto o shell roda
@@ -959,6 +965,13 @@ static void Restore() {
     ponteiro::Stop();  // o cursor volta ao tamanho do esquema
     palco::Stop();    // Organizador Visual: as janelas escondidas por ele voltam
     genio::Stop();    // a animação de minimizar do Windows volta como estava
+    cantos_tela::Stop();
+    falhas::Stop();
+    aviso_jogo::Stop();
+    mouse_atalhos::Stop();
+    copiados::Stop();
+    emoji::Stop();
+    sem_windows::DevolverTudo();
     notificacoes::Stop();  // o banner de notificação do Windows volta
     ShowTaskbars();
     SecondaryTaskbarsRestore();
@@ -1520,7 +1533,10 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (!desk.empty()) ctxmenu::WarmupAsync(desk, file);
         }
         return 0;
-    case WM_HOTKEY: shell::Quit(L"atalho Ctrl+Alt+Shift+F12"); return 0;
+    case WM_HOTKEY:
+        if (w == 2) { copiados::Toggle(); return 0; }
+        if (w == 3) { emoji::Toggle(); return 0; }
+        shell::Quit(L"atalho Ctrl+Alt+Shift+F12"); return 0;
     case WM_APP_SETTINGS: shell::OpenSettings(L""); return 0;
     case WM_APP_SNAP: {
         HWND fg = GetForegroundWindow();
@@ -1751,6 +1767,13 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (!soDock) ponteiro::Start();  // sacudir o mouse: o ponteiro cresce para achar
     ponteiro::TemaLeopard(liquid::Leopard());  // tema Leopard: o cursor do Mac OS X (ou devolve o de antes)
     genio::Create(hi);  // efeito gênio ao minimizar
+    cantos_tela::Sync(hi);
+    sem_windows::Iniciar();
+    falhas::Sync();
+    aviso_jogo::Start();
+    mouse_atalhos::Sync();
+    copiados::Create(hi);
+    emoji::Create(hi);
     palco::Recupera();  // o Shell caiu com janelas estacionadas: voltam antes de tudo
     if (!soDock) palco::Sync();  // Organizador Visual (Stage Manager), se ligado
     if (!soDock) widgets::Create(hi);  // widgets na mesa (abaixo de todas as janelas)
@@ -1783,6 +1806,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     WM_SHELLHOOK = RegisterWindowMessageW(L"SHELLHOOK");
     RegisterShellHookWindow(g_msg);
     RegisterHotKey(g_msg, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12);  // era Q: fácil de apertar sem querer
+    RegisterHotKey(g_msg, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'V');  // Histórico da Área de Transferência
+    RegisterHotKey(g_msg, 3, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'E');  // Emojis e Símbolos
     // só Dock: a tecla Windows, o Alt+Tab e a captura de tela ficam com o Windows (o gancho só deixa passar)
     g_fullHook = !soDock && shell::Setting(L"tecla_windows_launchpad", L"1") == L"1";
     g_macKeys = !soDock && shell::Setting(L"atalhos_mac", L"1") == L"1"; g_winHVoz = shell::Setting(L"atalho_win_h", L"ocultar") == L"voz"; g_seletorMac = shell::Setting(L"seletor_mac", L"1") != L"0";

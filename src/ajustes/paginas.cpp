@@ -1605,9 +1605,74 @@ Page TransparenciaEfeitos() {
 
     Row genie = Toggle(L"Efeito gênio ao minimizar", [] { return Setting(L"genio", L"1") == L"1"; },
                        [](bool v) { SetSetting(L"genio", v ? L"1" : L"0"); });
+    Row genieEngine = Popup(L"Motor do efeito gênio", { L"GPU (4x MSAA)", L"DirectComposition", L"Compatibilidade" },
+        [] {
+            auto m = Setting(L"genio_motor", L"gpu");
+            if (m == L"composicao") return 1;
+            if (m == L"antigo") return 2;
+            return 0;
+        },
+        [](int i) {
+            static const wchar_t* k[] = { L"gpu", L"composicao", L"antigo" };
+            SetSetting(L"genio_motor", k[std::clamp(i, 0, 2)]);
+        });
+    Row animSpeed = Popup(L"Velocidade das animações", { L"50% (Rápida)", L"75%", L"100% (Padrão)", L"150%", L"200% (Lenta)" },
+        [] {
+            int pct = _wtoi(Setting(L"anim_velocidade", L"100").c_str());
+            if (pct <= 60) return 0;
+            if (pct <= 85) return 1;
+            if (pct <= 125) return 2;
+            if (pct <= 175) return 3;
+            return 4;
+        },
+        [](int i) {
+            static const wchar_t* v[] = { L"50", L"75", L"100", L"150", L"200" };
+            SetSetting(L"anim_velocidade", v[std::clamp(i, 0, 4)]);
+        });
     Row anim = Toggle(L"Animar aplicativos ao abrir", [] { return Setting(L"animar_abertura", L"1") == L"1"; },
                       [](bool v) { SetSetting(L"animar_abertura", v ? L"1" : L"0"); });
-    p.groups.push_back(G({ genie, anim }, L"Efeitos"));
+    Row screenCorners = Toggle(L"Cantos arredondados na tela", [] { return Setting(L"cantos_tela", L"0") == L"1"; },
+                               [](bool v) { SetSetting(L"cantos_tela", v ? L"1" : L"0"); });
+    Row screenCornersRadius = Popup(L"Raio dos cantos da tela", { L"8 pt", L"12 pt (Padrão)", L"16 pt", L"20 pt", L"26 pt" },
+        [] {
+            int r = _wtoi(Setting(L"cantos_tela_raio", L"12").c_str());
+            if (r <= 10) return 0;
+            if (r <= 14) return 1;
+            if (r <= 18) return 2;
+            if (r <= 23) return 3;
+            return 4;
+        },
+        [](int i) {
+            static const wchar_t* v[] = { L"8", L"12", L"16", L"20", L"26" };
+            SetSetting(L"cantos_tela_raio", v[std::clamp(i, 0, 4)]);
+        });
+    Row hideWin = Toggle(L"Esconder telas do Windows", [] { return Setting(L"esconder_telas_windows", L"0") == L"1"; },
+                         [](bool v) { SetSetting(L"esconder_telas_windows", v ? L"1" : L"0"); },
+                         L"Esconde Snap Assist, Game Bar, Widgets, Copilot e intercepta o Mixer de Volume (revertido ao sair).");
+    Row crashMac = Toggle(L"Alertas de falha no estilo Mac", [] { return Setting(L"crash_mac", L"1") == L"1"; },
+                          [](bool v) { SetSetting(L"crash_mac", v ? L"1" : L"0"); },
+                          L"Substitui o aviso de erro do Windows por um alerta do Mac com opção de Reabrir.");
+    Row gameBanner = Toggle(L"Aviso do Modo Jogo", [] { return Setting(L"aviso_modo_jogo", L"1") != L"0"; },
+                            [](bool v) { SetSetting(L"aviso_modo_jogo", v ? L"1" : L"0"); });
+    auto mouseActPopup = [](const wchar_t* label, const wchar_t* key) {
+        return Popup(label, { L"Desativado", L"Mission Control", L"Launchpad", L"Spotlight", L"Mostrar Mesa" },
+            [key] {
+                auto v = Setting(key, L"nenhum");
+                if (v == L"mission") return 1;
+                if (v == L"launchpad") return 2;
+                if (v == L"spotlight") return 3;
+                if (v == L"mesa") return 4;
+                return 0;
+            },
+            [key](int i) {
+                static const wchar_t* k[] = { L"nenhum", L"mission", L"launchpad", L"spotlight", L"mesa" };
+                SetSetting(key, k[std::clamp(i, 0, 4)]);
+            });
+    };
+    Row mMid = mouseActPopup(L"Botão do meio do mouse", L"mouse_meio");
+    Row mX1  = mouseActPopup(L"Botão lateral 1 (Voltar)", L"mouse_x1");
+    Row mX2  = mouseActPopup(L"Botão lateral 2 (Avançar)", L"mouse_x2");
+    p.groups.push_back(G({ genie, genieEngine, animSpeed, anim, screenCorners, screenCornersRadius, hideWin, crashMac, gameBanner, mMid, mX1, mX2 }, L"Efeitos"));
 
     // Modo leve (src/shell/leve.cpp): PC fraco ou notebook na bateria
     Row leve = Popup(L"Modo leve", { L"Automático", L"Ligado", L"Desligado" },
@@ -2189,6 +2254,28 @@ Page MesaDock() {
                                Note(L"Leve o ponteiro até um canto da tela para fazer a ação. Não funciona arrastando nem com um app em tela cheia.") },
                              L"Cantos Ativos"));
     }
+    p.groups.push_back(G({
+        Popup(L"Motor do efeito gênio", { L"GPU (4x MSAA)", L"DirectComposition", L"Compatibilidade" },
+            [] { auto m = Setting(L"genio_motor", L"gpu"); return m == L"composicao" ? 1 : m == L"antigo" ? 2 : 0; },
+            [](int i) { static const wchar_t* k[] = { L"gpu", L"composicao", L"antigo" }; SetSetting(L"genio_motor", k[std::clamp(i, 0, 2)]); }),
+        Popup(L"Velocidade das animações", { L"50% (Rápida)", L"75%", L"100% (Padrão)", L"150%", L"200% (Lenta)" },
+            [] { int pct = _wtoi(Setting(L"anim_velocidade", L"100").c_str()); return pct <= 60 ? 0 : pct <= 85 ? 1 : pct <= 125 ? 2 : pct <= 175 ? 3 : 4; },
+            [](int i) { static const wchar_t* v[] = { L"50", L"75", L"100", L"150", L"200" }; SetSetting(L"anim_velocidade", v[std::clamp(i, 0, 4)]); }),
+        Toggle(L"Cantos arredondados na tela", [] { return Setting(L"cantos_tela", L"0") == L"1"; },
+               [](bool v) { SetSetting(L"cantos_tela", v ? L"1" : L"0"); }),
+        Popup(L"Raio dos cantos da tela", { L"8 pt", L"12 pt (Padrão)", L"16 pt", L"20 pt", L"26 pt" },
+            [] { int r = _wtoi(Setting(L"cantos_tela_raio", L"12").c_str()); return r <= 10 ? 0 : r <= 14 ? 1 : r <= 18 ? 2 : r <= 23 ? 3 : 4; },
+            [](int i) { static const wchar_t* v[] = { L"8", L"12", L"16", L"20", L"26" }; SetSetting(L"cantos_tela_raio", v[std::clamp(i, 0, 4)]); }),
+        Toggle(L"Esconder telas do Windows", [] { return Setting(L"esconder_telas_windows", L"0") == L"1"; },
+               [](bool v) { SetSetting(L"esconder_telas_windows", v ? L"1" : L"0"); },
+               L"Esconde Snap Assist, Game Bar, Widgets, Copilot e intercepta o Mixer de Volume (revertido ao sair)."),
+        Toggle(L"Alertas de falha no estilo Mac", [] { return Setting(L"crash_mac", L"1") == L"1"; },
+               [](bool v) { SetSetting(L"crash_mac", v ? L"1" : L"0"); },
+               L"Substitui o aviso de erro do Windows por um alerta do Mac com opção de Reabrir."),
+        Toggle(L"Aviso do Modo Jogo", [] { return Setting(L"aviso_modo_jogo", L"1") != L"0"; },
+               [](bool v) { SetSetting(L"aviso_modo_jogo", v ? L"1" : L"0"); }),
+        Note(L"Atalhos rápidos: Ctrl+Alt+V (Histórico da Área de Transferência) • Ctrl+Alt+E (Emojis e Símbolos)")
+    }, L"Animações e Sistema"));
     return p;
 }
 
@@ -3545,6 +3632,24 @@ Page Mouse() {
         Slider(L"Velocidade de rolagem", 1, 20, [] { return (float)sys::WheelLines(); }, [](float v) { sys::SetWheelLines((int)std::lround(v)); }, L"Lenta", L"Rápida"),
         Popup(L"Clique secundário", { L"Clicar no Lado Direito", L"Clicar no Lado Esquerdo" }, [] { return sys::ButtonsSwapped() ? 1 : 0; }, [](int i) { sys::SetButtonsSwapped(i == 1); }),
     }));
+    {
+        auto mouseAct = [](const wchar_t* label, const wchar_t* key) {
+            return Popup(label, { L"Desativado", L"Mission Control", L"Launchpad", L"Spotlight", L"Mostrar Mesa" },
+                [key] {
+                    auto v = Setting(key, L"nenhum");
+                    return v == L"mission" ? 1 : v == L"launchpad" ? 2 : v == L"spotlight" ? 3 : v == L"mesa" ? 4 : 0;
+                },
+                [key](int i) {
+                    static const wchar_t* k[] = { L"nenhum", L"mission", L"launchpad", L"spotlight", L"mesa" };
+                    SetSetting(key, k[std::clamp(i, 0, 4)]);
+                });
+        };
+        p.groups.push_back(G({
+            mouseAct(L"Botão do meio do mouse", L"mouse_meio"),
+            mouseAct(L"Botão lateral 1 (Voltar)", L"mouse_x1"),
+            mouseAct(L"Botão lateral 2 (Avançar)", L"mouse_x2"),
+        }, L"Atalhos do Mouse"));
+    }
     p.groups.push_back(Plain(Buttons({ { L"Avançado…", [] { OpenUri(L"ms-settings:mousetouchpad"); } } })));
     return p;
 }

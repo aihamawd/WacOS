@@ -1,4 +1,4 @@
-﻿// Shell no estilo do macOS Sequoia: barra de menus (topo), Dock (embaixo) e bandeja.
+// Shell no estilo do macOS Sequoia: barra de menus (topo), Dock (embaixo) e bandeja.
 // Ver docs/dock-e-barra-de-menus.md e docs/estudo-bandeja.md.
 #pragma once
 #include "../comum/nomes.h"
@@ -45,6 +45,8 @@ Panel CCIn(double msSinceOpen);     // Central de Controle do Tahoe (medida no m
 // Ajustes > Acessibilidade > Reduzir movimento (reduzir_movimento=1), lido em LoadSettings: o que move ou escala
 // vira corte seco ou fade curto (guia macOS26-Theme-Reference, seção 62); fades de saída continuam
 extern bool reduceMotion;
+extern float speedScale;
+float Velocidade();
 Panel CCOut(double msSinceClose);
 const double PANEL_OUT_MS = 150;
 }
@@ -854,3 +856,11 @@ void Start();             // vigia tomada/bateria
 bool Atualizar();         // relê modo_leve, a bateria e o PC; true = mudou (quem chama recarrega o vidro)
 bool Ativo();             // pode ser lido de qualquer thread
 }
+
+namespace cantos_tela { void Sync(HINSTANCE hi); void Stop(); }
+namespace sem_windows { void Iniciar(); void Sync(); void DevolverTudo(); bool Esconder(); bool CrashLigado(); }
+namespace falhas { void Sync(); void Stop(); }
+namespace aviso_jogo { void Start(); void Stop(); void Mostrar(HWND gameHwnd); }
+namespace mouse_atalhos { void Sync(); void Stop(); }
+namespace copiados { void Create(HINSTANCE hi); void Toggle(); void Stop(); }
+namespace emoji { void Create(HINSTANCE hi); void Toggle(); void Stop(); }

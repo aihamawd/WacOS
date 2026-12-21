@@ -20,8 +20,18 @@
 #include <memory>
 #include <thread>
 
+namespace genio_gpu {
+void PrewarmShaders();
+bool Start(HINSTANCE hi, HWND targetH, RECT ovRect, bool restore);
+bool Busy(HWND h);
+int Phase(HWND h);
+bool IsActive();
+void Finish();
+}
+
 namespace {
 
+HINSTANCE g_hi = nullptr;
 const int MAX_STRIPS = 120;   // uma faixa a cada ~5 px de janela: a curva do funil sem degraus
 const float DURATION = 0.58f;      // s — com a curva padrão do Mac, que já sai andando (sem o começo parado). Era 0,42: rápido demais (Reddit, 20/11/2026)
 const UINT WM_GN_FRAME = WM_APP + 90;
@@ -729,7 +739,12 @@ bool Start(HWND h, RECT slot, bool restore) {
     g_a = Anim{};
     g_a.target = h; g_a.win = vis; g_a.slot = slot; g_a.src = src; g_a.restore = restore; g_a.inset = inset; g_a.maxed = maxed;
     g_a.n = std::clamp((int)((vis.bottom - vis.top) / 5), 24, MAX_STRIPS);
-    if (shell::Setting(L"genio_motor", L"composicao") == L"composicao" && comp::Start(h)) return true;
+    std::wstring motor = shell::Setting(L"genio_motor", L"gpu");
+    if (motor == L"gpu" && g_hi && comp::g_cap && genio_gpu::Start(g_hi, h, g_ovRect, restore)) {
+        g_running = true;
+        return true;
+    }
+    if ((motor == L"gpu" || motor == L"composicao") && comp::Start(h)) return true;
     // A fallback must render a complete image, not a subset of failed strips.
     if(!SetWindowPos(g_ov,HWND_TOPMOST,g_ovRect.left,g_ovRect.top,g_ovRect.right-g_ovRect.left,g_ovRect.bottom-g_ovRect.top,SWP_NOACTIVATE))return false;
     auto discard=[&](){
@@ -788,6 +803,7 @@ void CALLBACK OnMinimize(HWINEVENTHOOK, DWORD ev, HWND h, LONG obj, LONG, DWORD,
 }  // namespace
 
 void genio::Create(HINSTANCE hi) {
+    g_hi = hi;
     if (shell::Setting(L"genio", L"1") != L"1") return;
     WNDCLASSW wc{}; wc.lpfnWndProc = Proc; wc.hInstance = hi; wc.lpszClassName = L"ShellGenio";
     RegisterClassW(&wc);
@@ -802,7 +818,9 @@ void genio::Create(HINSTANCE hi) {
         g_prevAnim = ai.iMinAnimate;
         if(ai.iMinAnimate){ai.iMinAnimate=FALSE;g_changedAnim=SystemParametersInfoW(SPI_SETANIMATION,sizeof(ai),&ai,0)!=FALSE;}
     }
-    if (shell::Setting(L"genio_motor", L"composicao") == L"composicao") comp::Init(hi);
+    std::wstring motor = shell::Setting(L"genio_motor", L"gpu");
+    if (motor == L"gpu" || motor == L"composicao") comp::Init(hi);
+    if (motor == L"gpu") genio_gpu::PrewarmShaders();
     g_hook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, nullptr, OnMinimize, 0, 0, WINEVENT_OUTOFCONTEXT | shell::SemProprio());
     Log(L"genie: minimize event hook installed=%d",g_hook!=nullptr);
     Log(L"gênio: ligado (animação do Windows %ls)", g_changedAnim ? L"desligada nesta sessão" : L"já estava desligada");
@@ -810,6 +828,7 @@ void genio::Create(HINSTANCE hi) {
 
 void genio::Stop() {
     if (g_hook) { UnhookWinEvent(g_hook); g_hook = nullptr; }
+    if (genio_gpu::IsActive()) genio_gpu::Finish();
     if (g_running) { if (comp::g_active) comp::FinishComp(); else Finish(); }
     if (g_changedAnim) {  // devolve a animação do Windows
         ANIMATIONINFO ai{ sizeof(ai) }; ai.iMinAnimate = g_prevAnim;
@@ -818,7 +837,7 @@ void genio::Stop() {
     }
 }
 
-bool genio::Busy(HWND h) { return g_running && (!h||g_a.target == h); }
+bool genio::Busy(HWND h) { return genio_gpu::Busy(h) || (g_running && (!h||g_a.target == h)); }
 void genio::Pause(DWORD ms) { g_pauseUntil = GetTickCount() + ms; }
 
 // HSHELL_GETMINRECT: o Windows vai minimizar `h` (ela ainda está na tela). Começa o gênio agora e responde
@@ -845,7 +864,10 @@ bool genio::PrepareMinimize(HWND h){
     Log(L"genie: explicit pre-minimize start=%d",ok);
     return ok;
 }
-int genio::Phase(HWND h) { return g_running && g_a.target == h ? (g_a.restore ? 2 : 1) : 0; }
+int genio::Phase(HWND h) {
+    if (int gp = genio_gpu::Phase(h)) return gp;
+    return g_running && g_a.target == h ? (g_a.restore ? 2 : 1) : 0;
+}
 
 // clique na miniatura do Dock: a janela sai do lugar dela (tela) e volta pelo funil
 bool genio::Restore(HWND h, RECT fromSlot) {
@@ -857,3 +879,47 @@ bool genio::Restore(HWND h, RECT fromSlot) {
 
 // o dispositivo D3D deste arquivo, para a memória descartável (memoria.cpp: Trim na pressão de memória)
 ID3D11Device* GenioD3D() { return comp::g_d3d; }
+
+// ---- Bridge helpers for genio_gpu.cpp ----
+namespace genio {
+extern const float kDuration = DURATION;
+
+void StripAtPublic(float p, float v0, float v1, float& L, float& R, float& ya, float& yb) {
+    StripAt(p, v0, v1, L, R, ya, yb);
+}
+
+float GenieFade(float p) {
+    if (p <= 0.88f) return 1.0f;
+    if (p >= 1.0f) return 0.0f;
+    return 1.0f - (p - 0.88f) / 0.12f;
+}
+
+void RealBackPublic() { RealBack(); }
+void HideCapPublic() { comp::HideCap(); }
+
+void EndCommonPublic() {
+    g_running = false;
+    HWND h = g_a.target;
+    bool restore = g_a.restore;
+    bool realBack = g_a.realBack;
+    g_a.target = nullptr;
+    if (restore && IsWindow(h) && !realBack) { shell::Restaurar(h); SetForegroundWindow(h); }
+    apps::Refresh();
+    dock::Update();
+}
+
+bool CaptureRawPublic(HWND h, bool showCap, std::vector<uint32_t>& px, int& w, int& hh, float& radius) {
+    if (!comp::Snap(h, showCap, px, w, hh)) return false;
+    UINT dpi = GetDpiForWindow(h);
+    if (!dpi) dpi = 96;
+    radius = g_a.maxed ? 0.0f : (liquid::On() ? 16.0f : 12.0f) * (float)dpi / 96.0f;
+    return true;
+}
+
+void ScheduleHideCapPost(HWND target, UINT msg, WPARAM gen) {
+    std::thread([target, msg, gen]() {
+        DwmFlush();
+        PostMessageW(target, msg, gen, 0);
+    }).detach();
+}
+}  // namespace genio

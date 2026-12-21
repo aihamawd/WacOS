@@ -4,6 +4,7 @@
 //  - Curva padrão do Core Animation: cubic-bezier(0.25, 0.1, 0.25, 1.0) (CAMediaTimingFunctionName.default).
 //  - Molas como as do SwiftUI: resposta (s) e amortecimento; "suave" (sem quique) e "ágil" (um quique leve).
 #include "shell.h"
+#include <algorithm>
 #include <cmath>
 
 double anim::Now() {
@@ -49,20 +50,24 @@ float anim::Spring(float tSec, float response, float damping) {
 static float OutExpo(float t) { return t >= 1 ? 1.f : 1 - std::pow(2.f, -10 * t); }
 
 bool anim::reduceMotion = false;
+float anim::speedScale = 1.0f;
+float anim::Velocidade() { return reduceMotion ? 1.0f : std::clamp(speedScale, 0.25f, 3.0f); }
 
 anim::Panel anim::PanelIn(double ms) {
-    float t = (float)(ms / 1000.0);
+    float spd = Velocidade();
+    double sm = ms / spd;
+    float t = (float)(sm / 1000.0);
     Panel p;
     if (reduceMotion) return p;  // Reduzir Movimento: aparece na hora (o Spotlight do Mac também)
     if (liquid::On()) {
         p.fade = EaseOut(std::min(1.f, t / 0.08f));
         p.scale = 0.98f + 0.02f * OutExpo(std::min(1.f, t / 0.30f));
-        p.done = ms >= 300;
+        p.done = sm >= 300;
         return p;
     }
     p.fade = Ease(std::min(1.f, t / 0.18f));
     p.scale = 0.96f + 0.04f * Spring(t, 0.30f, 0.78f);
-    p.done = ms >= 520;
+    p.done = sm >= 520;
     return p;
 }
 
@@ -73,35 +78,37 @@ anim::Panel anim::PanelOut(double ms) {
         p.fade = 1 - u; p.done = ms >= 120;
         return p;
     }
+    double sm = ms / Velocidade();
     if (liquid::On()) {
         Panel p;
-        float u = std::min(1.f, (float)(ms / 100.0));
+        float u = std::min(1.f, (float)(sm / 100.0));
         p.fade = 1 - OutExpo(u);
         p.scale = 0.98f + 0.02f * (1 - u);
-        p.done = ms >= 100;
+        p.done = sm >= 100;
         return p;
     }
-    float t = 1 - std::min(1.f, (float)(ms / PANEL_OUT_MS));
+    float t = 1 - std::min(1.f, (float)(sm / PANEL_OUT_MS));
     Panel p;
     p.fade = t * t;
     p.scale = 0.96f + 0.04f * p.fade;
-    p.done = ms >= PANEL_OUT_MS;
+    p.done = sm >= PANEL_OUT_MS;
     return p;
 }
 
 // Central de Controle do Tahoe (guia, seções 53 e 44): nasce colada na barra com ~95 % da largura e cresce em
 // ~100 ms; os módulos aparecem com fade de ~250 ms. Fechando: fade linear de ~220 ms, encolhendo para ~88 %.
 anim::Panel anim::CCIn(double ms) {
-    float t = (float)(ms / 1000.0);
+    double sm = ms / Velocidade();
+    float t = (float)(sm / 1000.0);
     Panel p;
     p.fade = EaseOut(std::min(1.f, t / 0.25f));
     p.scale = reduceMotion ? 1.f : 0.95f + 0.05f * Bezier(std::min(1.f, t / 0.10f), 0.2f, 0.9f, 0.3f, 1);  // Reduzir Movimento: só o fade
-    p.done = ms >= 260;
+    p.done = sm >= 260;
     return p;
 }
 anim::Panel anim::CCOut(double ms) {
     Panel p;
-    float D = reduceMotion ? 270.f : 220.f;  // Reduzir Movimento: fade de ~0,27 s, sem encolher (medido)
+    float D = (reduceMotion ? 270.f : 220.f) * Velocidade();  // Reduzir Movimento: fade de ~0,27 s, sem encolher (medido)
     float u = std::min(1.f, (float)(ms / D));
     p.fade = 1 - u;
     p.scale = reduceMotion ? 1.f : 1 - 0.12f * EaseInOut(u);

@@ -51,8 +51,13 @@ const wchar_t* COLOR_NAMES[] = { L"Azul", L"Vermelho", L"Laranja", L"Verde", L"R
 // Windows, da Nager.Date (date.nager.at, sem chave). Os eventos têm id negativo e não vão para o calendario.txt;
 // cada ano baixado fica em feriados.txt (não baixa de novo). Desliga no quadradinho da lateral.
 const int HOL_CAL = -5;
+const int GOOGLE_CAL = -6;
 const UINT WM_HOLIDAYS = WM_APP + 6;
+const UINT WM_GOOGLE_SYNC = WM_APP + 7;
 bool g_holOn = true;
+bool g_googleOn = true;
+int g_googleNextId = -20000;
+std::wstring g_googleUrl;
 std::wstring g_holCC;           // país (ISO de 2 letras)
 std::set<int> g_holYears;       // anos já carregados ou pedidos
 int g_holNextId = -1000;
@@ -629,7 +634,7 @@ void EvMenu(int id, POINT scr) {
     for (int h = 7; h <= 21; h++) { wchar_t b[16]; swprintf_s(b, L"%d:00", h); AppendMenuW(tm, MF_STRING, 100 + h, b); }
     int mins[] = { 15, 30, 60, 90, 120, 180 };
     const wchar_t* dn[] = { L"15 min", L"30 min", L"1 h", L"1 h 30", L"2 h", L"3 h" };
-    for (int i = 0; i < 6; i++) AppendMenuW(dur, MF_STRING | (e->allDay ? MF_GRAYED : 0), 200 + i, dn[i]);
+    for (int i = 0; i < 6; i++) AppendMenuW(dur, MF_STRING | (e->allDay ? MF_GRAYED : 0), 200 + i, Tr(dn[i]));
     for (int i = 0; i < 7; i++) AppendMenuW(col, MF_STRING | (e->color == i ? MF_CHECKED : 0), 300 + i, Tr(COLOR_NAMES[i]));
     HMENU cal = CreatePopupMenu();
     for (int i = 0; i < (int)g_cals.size(); i++) AppendMenuW(cal, MF_STRING | (e->cal == g_cals[i].id ? MF_CHECKED : 0), 500 + i, g_cals[i].name.c_str());
@@ -671,6 +676,145 @@ long long IcsTime(const std::wstring& v, bool& allDay) {
     if (!v.empty() && v.back() == L'Z') { SYSTEMTIME loc; SystemTimeToTzSpecificLocalTime(nullptr, &s, &loc); s = loc; }
     return ToMin(s);
 }
+void ImportIcs();
+std::wstring GoogleUrlFile() { return DataPath(L"google-cal-url.txt"); }
+
+void LoadGoogleUrl() {
+    auto lines = ReadLines(GoogleUrlFile());
+    for (auto& l : lines) {
+        if (l.rfind(L"https://", 0) == 0 || l.rfind(L"http://", 0) == 0) { g_googleUrl = l; break; }
+    }
+}
+
+bool EnsureGoogleCalSidebar() {
+    for (auto& c : g_cals) if (c.id == GOOGLE_CAL) return true;
+    g_cals.push_back({ GOOGLE_CAL, L"Google Calendar", 0, g_googleOn });
+    return true;
+}
+
+void SyncGoogleCalendar(bool interactive) {
+    if (interactive) {
+        std::wstring clip;
+        if (OpenClipboard(wnd)) {
+            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+                if (auto* p = (const wchar_t*)GlobalLock(h)) { clip = p; GlobalUnlock(h); }
+            }
+            CloseClipboard();
+        }
+        while (!clip.empty() && iswspace(clip.back())) clip.pop_back();
+        size_t s = 0; while (s < clip.size() && iswspace(clip[s])) s++;
+        clip = clip.substr(s);
+        if (clip.rfind(L"https://", 0) == 0 && clip.find(L".ics") != std::wstring::npos) {
+            g_googleUrl = clip;
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, GoogleUrlFile().c_str(), L"wb") == 0 && f) {
+                int len = WideCharToMultiByte(CP_UTF8, 0, g_googleUrl.c_str(), (int)g_googleUrl.size(), nullptr, 0, nullptr, nullptr);
+                std::string u8(len, 0);
+                WideCharToMultiByte(CP_UTF8, 0, g_googleUrl.c_str(), (int)g_googleUrl.size(), u8.data(), len, nullptr, nullptr);
+                fwrite(u8.data(), 1, u8.size(), f);
+                fclose(f);
+            }
+        }
+    }
+    if (g_googleUrl.empty()) {
+        if (interactive) {
+            MessageBoxW(wnd,
+                L"To connect Google Calendar:\n\n"
+                L"1. Open Google Calendar -> Settings -> your calendar -> Integrate calendar\n"
+                L"2. Copy the 'Secret address in iCal format' (.ics URL)\n"
+                L"3. Press Ctrl+G again in WacOS Calendar to sync automatically!",
+                L"Google Calendar Sync", MB_OK | MB_ICONINFORMATION);
+        }
+        return;
+    }
+    std::wstring url = g_googleUrl;
+    HWND h = wnd;
+    bool notify = interactive;
+    std::thread([url, h, notify]() {
+        URL_COMPONENTS uc{ sizeof(uc) };
+        wchar_t host[256]{}, path[2048]{};
+        uc.lpszHostName = host; uc.dwHostNameLength = 256;
+        uc.lpszUrlPath = path; uc.dwUrlPathLength = 2048;
+        if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.size(), 0, &uc)) return;
+        HINTERNET hs = WinHttpOpen(L"WacOSCalendar/3.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+        if (!hs) return;
+        HINTERNET hc = WinHttpConnect(hs, host, uc.nPort, 0);
+        if (!hc) { WinHttpCloseHandle(hs); return; }
+        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET hr = WinHttpOpenRequest(hc, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        std::string body;
+        if (hr && WinHttpSendRequest(hr, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) && WinHttpReceiveResponse(hr, nullptr)) {
+            char buf[8192]; DWORD rd = 0;
+            while (WinHttpReadData(hr, buf, sizeof(buf), &rd) && rd > 0) {
+                body.append(buf, rd);
+                if (body.size() > 8 * 1024 * 1024) break;
+            }
+        }
+        if (hr) WinHttpCloseHandle(hr);
+        WinHttpCloseHandle(hc);
+        WinHttpCloseHandle(hs);
+        auto* out = new std::string(std::move(body));
+        if (!PostMessageW(h, WM_GOOGLE_SYNC, notify ? 1 : 0, (LPARAM)out)) delete out;
+    }).detach();
+}
+
+void ApplyGoogleIcs(const std::string& utf8, bool notify) {
+    if (utf8.empty()) {
+        if (notify) MessageBoxW(wnd, L"Could not download Google Calendar (.ics). Check your internet connection or URL.", L"Google Calendar Sync", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), (int)utf8.size(), nullptr, 0);
+    std::wstring wtext(wlen, 0);
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), (int)utf8.size(), wtext.data(), wlen);
+
+    std::vector<std::wstring> un;
+    size_t pos = 0;
+    while (pos < wtext.size()) {
+        size_t nl = wtext.find(L'\n', pos);
+        std::wstring l = (nl == std::wstring::npos) ? wtext.substr(pos) : wtext.substr(pos, nl - pos);
+        pos = (nl == std::wstring::npos) ? wtext.size() : nl + 1;
+        if (!l.empty() && l.back() == L'\r') l.pop_back();
+        if (!l.empty() && (l[0] == L' ' || l[0] == L'\t') && !un.empty()) un.back() += l.substr(1);
+        else un.push_back(std::move(l));
+    }
+
+    EnsureGoogleCalSidebar();
+    g_ev.erase(std::remove_if(g_ev.begin(), g_ev.end(), [](const Ev& e) { return e.cal == GOOGLE_CAL; }), g_ev.end());
+
+    int n = 0; Ev cur{}; bool in = false;
+    for (auto& l : un) {
+        size_t c = l.find(L':');
+        std::wstring key = c == std::wstring::npos ? l : l.substr(0, c);
+        std::wstring val = c == std::wstring::npos ? L"" : l.substr(c + 1);
+        std::wstring k = key.substr(0, key.find(L';'));
+        if (l == L"BEGIN:VEVENT") { cur = Ev{ 0, 0, 0, false, L"", 0, L"", GOOGLE_CAL }; in = true; }
+        else if (l == L"END:VEVENT" && in) {
+            in = false;
+            if (cur.start) {
+                cur.id = g_googleNextId--;
+                if (!cur.end || cur.end <= cur.start) cur.end = cur.allDay ? AddDays(cur.start, 1) : cur.start + 60;
+                cur.cal = GOOGLE_CAL;
+                g_ev.push_back(cur);
+                n++;
+            }
+        } else if (in && k == L"DTSTART") { bool ad; cur.start = IcsTime(val, ad); cur.allDay = ad || key.find(L"VALUE=DATE") != std::wstring::npos; }
+        else if (in && k == L"DTEND") { bool ad; cur.end = IcsTime(val, ad); }
+        else if (in && k == L"SUMMARY") {
+            std::wstring t;
+            for (size_t i = 0; i < val.size(); i++) {
+                if (val[i] == L'\\' && i + 1 < val.size()) { i++; t += val[i] == L'n' ? L' ' : val[i]; }
+                else t += val[i];
+            }
+            cur.title = t;
+        }
+    }
+    InvalidateRect(wnd, nullptr, FALSE);
+    if (notify) {
+        wchar_t b[128]; swprintf_s(b, L"Synced %d events from Google Calendar.", n);
+        MessageBoxW(wnd, b, L"Google Calendar Sync", MB_OK | MB_ICONINFORMATION);
+    }
+}
+
 void ImportIcs() {
     IFileOpenDialog* d = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) return;
@@ -713,6 +857,11 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_FIELDLOST: if (field.h && GetFocus() != field.h) FieldEnd(0); return 0;
     case WM_TIMER: InvalidateRect(h, nullptr, FALSE); return 0;  // a linha da hora atual e os lembretes
     case WM_HOLIDAYS: HolidaysArrived((int)w, (std::vector<HolDay>*)l); InvalidateRect(h, nullptr, FALSE); return 0;
+    case WM_GOOGLE_SYNC: {
+        auto* body = (std::string*)l;
+        if (body) { ApplyGoogleIcs(*body, w != 0); delete body; }
+        return 0;
+    }
     case WM_MOUSEWHEEL: {
         if (field.h) FieldEnd(0);
         float d = GET_WHEEL_DELTA_WPARAM(w) / 120.f;
@@ -830,6 +979,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         bool ctrl = GetKeyState(VK_CONTROL) < 0;
         if (ctrl && w >= '1' && w <= '4') { g_view = (View)(w - '1'); InvalidateRect(h, nullptr, FALSE); return 0; }
         if (ctrl && w == 'I') { ImportIcs(); return 0; }
+        if (ctrl && w == 'G') { SyncGoogleCalendar(true); return 0; }
         if (ctrl && w == 'N') { NewEvent(g_selDay, g_selDay + 9 * 60, g_view == V_MONTH); return 0; }
         if (ctrl && w == 'W') { DestroyWindow(h); return 0; }
         if (ctrl && w == 'T') { Nav(0); return 0; }
@@ -881,6 +1031,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     if (!CreateMain(hi, L"CalendarioJanela", Tr(L"Calendário"), Proc, semaforo::Aqua() ? 1137 : 1100, semaforo::Aqua() ? 760 : 760)) return 1;
     SetTimer(wnd, 1, 30000, nullptr);
     LoadHolidayCache();
+    LoadGoogleUrl();
+    if (!g_googleUrl.empty()) SyncGoogleCalendar(false);
     ShowWindow(wnd, show);
     return Run();
 }
