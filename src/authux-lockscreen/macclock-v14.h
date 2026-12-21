@@ -86,41 +86,42 @@ static const wchar_t* V14NumericFontPath() {
 
 static IDWriteTextLayout* V14ClockLay(IDWriteFactory* dw, const std::wstring& s, float size, float boxW) {
     const V14ClockCfg cfg = V14ReadClockCfg();
-    // Face indices inside ADTNumeric.ttc:
+    // Face indices inside ADTNumeric.ttc (macOS 26 Tahoe Soft/Rounded lock-screen faces):
     // 0: [2] .SF Soft Numeric      1: [10] .SF Rounded Numeric   2: [11] .SF Stencil Numeric
-    // 3: [6] .New York Numeric     4: [4]  .ADT Slab Numeric     5: [8]  .SF Rail Numeric
-    static constexpr UINT32 kFaceIdx[6] = { 2u, 10u, 11u, 6u, 4u, 8u };
+    // 3: [7] .New York Soft Numeric 4: [5] .ADT Slab Soft Numeric 5: [9] .SF Rail Rounded Numeric
+    static constexpr UINT32 kFaceIdx[6] = { 2u, 10u, 11u, 7u, 5u, 9u };
     const UINT32 faceIndex = kFaceIdx[std::clamp(cfg.font, 0, 5)];
 
     std::vector<DWRITE_FONT_AXIS_VALUE> axes;
     const float t = std::clamp(cfg.weight, 0.f, 1.f);
     switch (cfg.font) {
-    case 1: // .SF Rounded Numeric
+    case 1: // [10] .SF Rounded Numeric
         axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 100.f + t * 800.f });
         axes.push_back({ DWRITE_FONT_AXIS_TAG_WIDTH, 100.f });
         break;
-    case 2: // .SF Stencil Numeric
-        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 100.f + t * 800.f });
-        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'), 450.f });
+    case 2: // [11] .SF Stencil Numeric
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 200.f + t * 700.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'), 400.f });
         break;
-    case 3: // .New York Numeric
+    case 3: // [7] .New York Soft Numeric (opsz 12..200, SOFT 70)
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, std::clamp(size, 12.f, 200.f) });
         axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 300.f + t * 600.f });
         axes.push_back({ DWRITE_FONT_AXIS_TAG_WIDTH, 100.f });
-        axes.push_back({ DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, 256.f });
-        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('H','G','H','T'), 100.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('S','O','F','T'), 70.f });
         break;
-    case 4: // .ADT Slab Numeric
+    case 4: // [5] .ADT Slab Soft Numeric (SOFT 70)
         axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 300.f + t * 600.f });
         axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'), 0.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('S','O','F','T'), 70.f });
         break;
-    case 5: // .SF Rail Numeric (inline outline)
-        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 100.f + t * 300.f });
+    case 5: // [9] .SF Rail Rounded Numeric (wght 1..400, default 400)
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 150.f + t * 250.f });
         break;
-    default: // 0: .SF Soft Numeric
+    default: // [2] .SF Soft Numeric (SOFT 70 default, GRAD 400)
         axes.push_back({ DWRITE_FONT_AXIS_TAG_WIDTH, 97.5f });
         axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 100.f + t * 800.f });
-        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('S','O','F','T'), 45.f });
-        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'), 450.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('S','O','F','T'), 70.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'), 400.f });
         break;
     }
 
@@ -175,6 +176,21 @@ static IDWriteTextLayout* V14ClockLay(IDWriteFactory* dw, const std::wstring& s,
     tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     IDWriteTextLayout* l = nullptr;
     dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), tf, boxW, 2000, &l);
+    if (l) {
+        DWRITE_TEXT_RANGE fullRange{ 0u, (UINT32)s.size() };
+        IDWriteTypography* typo = nullptr;
+        if (SUCCEEDED(dw->CreateTypography(&typo)) && typo) {
+            typo->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_STYLISTIC_SET_3, 1u });       // centered clock colon
+            typo->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES, 1u });
+            l->SetTypography(typo, fullRange);
+            typo->Release();
+        }
+        IDWriteTextLayout1* l1 = nullptr;
+        if (SUCCEEDED(l->QueryInterface(__uuidof(IDWriteTextLayout1), (void**)&l1)) && l1) {
+            l1->SetCharacterSpacing(0.f, -0.020f * size, 0.f, fullRange);
+            l1->Release();
+        }
+    }
     tf->Release();
     release();
     return l;

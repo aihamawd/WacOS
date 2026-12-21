@@ -2550,7 +2550,7 @@ static IDWriteTextLayout* MakeLockClockLayout(const std::wstring& s, int font, f
     };
     const wchar_t* path = kPaths[1];
     for (auto* p : kPaths) if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) { path = p; break; }
-    static constexpr UINT32 kFaceIdx[6] = { 2u, 10u, 11u, 6u, 4u, 8u };
+    static constexpr UINT32 kFaceIdx[6] = { 2u, 10u, 11u, 7u, 5u, 9u };
     const int fi = std::clamp(font, 0, 5);
     const float t = std::clamp(weight, 0.f, 1.f);
     std::vector<DWRITE_FONT_AXIS_VALUE> axes;
@@ -2560,27 +2560,28 @@ static IDWriteTextLayout* MakeLockClockLayout(const std::wstring& s, int font, f
         axes.push_back({ DWRITE_FONT_AXIS_TAG_WIDTH, 100.f });
         break;
     case 2:
-        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 100.f + t * 800.f });
-        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'), 450.f });
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 200.f + t * 700.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'), 400.f });
         break;
     case 3:
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, std::clamp(size, 12.f, 200.f) });
         axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 300.f + t * 600.f });
         axes.push_back({ DWRITE_FONT_AXIS_TAG_WIDTH, 100.f });
-        axes.push_back({ DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, 256.f });
-        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('H','G','H','T'), 100.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('S','O','F','T'), 70.f });
         break;
     case 4:
         axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 300.f + t * 600.f });
         axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'), 0.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('S','O','F','T'), 70.f });
         break;
     case 5:
-        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 100.f + t * 300.f });
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 150.f + t * 250.f });
         break;
     default:
         axes.push_back({ DWRITE_FONT_AXIS_TAG_WIDTH, 97.5f });
         axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 100.f + t * 800.f });
-        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('S','O','F','T'), 45.f });
-        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'), 450.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('S','O','F','T'), 70.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'), 400.f });
         break;
     }
     IDWriteFactory6* f6 = nullptr;
@@ -2616,6 +2617,21 @@ static IDWriteTextLayout* MakeLockClockLayout(const std::wstring& s, int font, f
             tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             gfx::dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), tf, boxW, size * 1.8f, &layout);
+            if (layout) {
+                DWRITE_TEXT_RANGE fullRange{ 0u, (UINT32)s.size() };
+                IDWriteTypography* typo = nullptr;
+                if (SUCCEEDED(gfx::dw->CreateTypography(&typo)) && typo) {
+                    typo->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_STYLISTIC_SET_3, 1u });
+                    typo->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES, 1u });
+                    layout->SetTypography(typo, fullRange);
+                    typo->Release();
+                }
+                IDWriteTextLayout1* l1 = nullptr;
+                if (SUCCEEDED(layout->QueryInterface(__uuidof(IDWriteTextLayout1), (void**)&l1)) && l1) {
+                    l1->SetCharacterSpacing(0.f, -0.020f * size, 0.f, fullRange);
+                    l1->Release();
+                }
+            }
         }
     }
     if (tf) tf->Release();
