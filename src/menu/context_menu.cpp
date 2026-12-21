@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../comum/bidi-local.h"
 #include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <windowsx.h>
 #include <shlobj.h>
@@ -20,6 +21,7 @@
 #include <cstdarg>
 #include <cmath>
 #include "context_menu.h"
+#include "../comum/semaforo.h"  // semaforo::Leopard(): a fonte do tema Mac OS X
 #include <d3d11.h>
 #include "../comum/gpu.h"
 #include <d2d1_1.h>
@@ -156,7 +158,7 @@ static std::wstring VerbOf(ShellMenu& sm, UINT cmd) {
 struct MItem {
     std::wstring label, verb, shortcut;
     UINT cmd = 0;
-    bool sep = false, header = false, disabled = false, checked = false;
+    bool sep = false, header = false, disabled = false, checked = false, info = false;
     int special = 0;  // 1 = abrir o menu clássico do Windows
     std::vector<MItem> sub;
     wchar_t icon = 0;
@@ -164,6 +166,7 @@ struct MItem {
     std::vector<BYTE> imgPx;  // imagem na coluna do ícone (ctxmenu::Item::imgPx)
     UINT img = 0;
     std::vector<ctxmenu::Dot> dots;
+    std::vector<ctxmenu::Tab> tabs;
     HMENU src = nullptr;  // submenu original, relido ao abrir (extensões que completam depois)
 };
 
@@ -430,6 +433,10 @@ void ctxmenu::PlainNext() { g_plainNext = true; }
 // altura de verdade; antes o Dock adivinhava a altura (22 pt por linha, separadores inclusive) e o menu ficava alto demais.
 static bool g_aboveNext, g_above;
 void ctxmenu::AboveNext() { g_aboveNext = true; }
+static bool g_centerNext, g_center;
+void ctxmenu::CenterNext() { g_centerNext = true; }
+static bool g_rightAlignNext, g_rightAlign;
+void ctxmenu::RightAlignNext() { g_rightAlignNext = true; }
 static std::vector<ctxmenu::Item> g_extraNext;  // itens do app para o próximo Show (ExtraNext)
 void ctxmenu::ExtraNext(const std::vector<Item>& items) { g_extraNext = items; }
 void ctxmenu::SetGlass(const Glass& g) { g_glass = g; g_glassSet = true; }
@@ -495,7 +502,7 @@ wchar_t ctxmenu::AutoIcon(const std::wstring& label) {
     if (has(L"manter no dock") || has(L"fixar")) return 0xE718;
     if (starts(L"sobre este") || starts(L"about this")) return 0xE7F8;  // notebook (menu da Apple do macOS 27)
     if (has(L"app store") || has(L"microsoft store")) return 0xE719;   // sacola da loja
-    if (has(L"informaç") || has(L"propriedades") || has(L"properties") || starts(L"sobre")) return 0xE946;
+    if (has(L"informaç") || has(L"propriedades") || has(L"properties") || has(L"get info") || starts(L"sobre")) return 0xE946;
     if (has(L"renomear") || has(L"rename")) return 0xE8AC;
     if (has(L"comprimir") || has(L"compactar") || has(L"compress") || has(L"zip")) return 0xF012;
     if (has(L"duplicar") || has(L"duplicate")) return 0xF413;
@@ -508,6 +515,8 @@ wchar_t ctxmenu::AutoIcon(const std::wstring& label) {
     if (has(L"etiqueta") || has(L"tag")) return 0xE8EC;
     if (has(L"ações rápidas") || has(L"mais ações") || has(L"quick actions")) return 0xE945;
     if (has(L"ordenar") || has(L"sort")) return 0xE8CB;
+    if (has(L"use stacks")||has(L"usar pilhas")) return 0xE80A;
+    if (has(L"show view options")) return 0xE713;
     if (has(L"terminal") || has(L"prompt") || has(L"powershell")) return 0xE756;
     if (has(L"administrador") || has(L"admin")) return 0xEA18;
     if (has(L"papel de parede") || has(L"wallpaper") || has(L"fundo da área")) return 0xE91B;
@@ -548,13 +557,25 @@ wchar_t ctxmenu::AutoIcon(const std::wstring& label) {
 }
 
 static bool IsDarkMode() {
+    wchar_t ad[MAX_PATH]{};DWORD len=GetEnvironmentVariableW(L"APPDATA",ad,MAX_PATH);
+    if(len&&len<MAX_PATH){
+      FILE* f=nullptr;std::wstring path=std::wstring(ad)+L"\\Shell\\ajustes.txt";
+      if(!_wfopen_s(&f,path.c_str(),L"r, ccs=UTF-8")&&f){
+        wchar_t line[512]{};int overrideTheme=-1;
+        while(fgetws(line,512,f)){std::wstring v=line;while(!v.empty()&&(v.back()==L'\r'||v.back()==L'\n'))v.pop_back();
+          if(v==L"tema=escuro"||v==L"tema=dark")overrideTheme=1;
+          else if(v==L"tema=claro"||v==L"tema=light")overrideTheme=0;
+          else if(v==L"tema=auto")overrideTheme=-1;
+        }fclose(f);if(overrideTheme>=0)return overrideTheme!=0;
+      }
+    }
     DWORD v = 1, sz = sizeof(v);
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                  L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &sz);
     return v == 0;
 }
 
-static bool Selectable(const MItem& m) { return !m.sep && !m.header && !m.disabled && m.dots.empty(); }
+static bool Selectable(const MItem& m) { return !m.sep && !m.header && !m.disabled && !m.info && m.dots.empty() && m.tabs.empty(); }
 
 // Medidas do menu do Tahoe (Liquid Glass), do guia macOS26-Theme-Reference (seção 31, NSPopupMenuWindow medido
 // no macOS 26): item de 24, separador de 11, 5 de folga em cima e embaixo, texto em x 14 sem ícones e em x 33
@@ -570,6 +591,12 @@ static float HotR() { return Golden() ? 7.f : Tahoe() ? 8.f : M::RADIUS; }
 
 // Bolinha da fileira sob o x (pixels da janela) ou -1
 static int DotAt(const Level& L, const MItem& m, float x) {
+    if(!m.tabs.empty()){
+        if(L.rects.empty())return -1;
+        float left=8*L.scale,right=L.rects[0].right-left;
+        if(x<left||x>=right)return -1;
+        return std::min((int)m.tabs.size()-1,(int)((x-left)*m.tabs.size()/(right-left)));
+    }
     for (size_t k = 0; k < m.dots.size(); k++) {
         float cx = L.textL + (DOT_D / 2 + 1.5f + k * DOT_PITCH) * L.scale;
         if (fabsf(x - cx) <= DOT_PITCH / 2 * L.scale) return (int)k;
@@ -850,12 +877,16 @@ static void OpenLevel(Session& s, std::vector<MItem>* items, POINT anchor, const
     L.tf = MakeFormat(M::FONT * sc, DWRITE_FONT_WEIGHT_NORMAL);
     L.tfHdr = MakeFormat(M::HDR_FONT * sc, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     if (Tahoe() && !g_plain)
-        for (auto& m : *items) if (!m.sep && !m.header && !m.icon && !m.img && !m.swatch && m.dots.empty() && (!Golden() || GoldenIcon(m.label))) m.icon = ctxmenu::AutoIcon(m.label);
+        for (auto& m : *items) if (!m.sep && !m.header && !m.info && !m.icon && !m.img && !m.swatch && m.dots.empty() && m.tabs.empty() && (!Golden() || GoldenIcon(m.label))) m.icon = ctxmenu::AutoIcon(m.label);
     bool hasCheck = false, hasSub = false, hasIcon = false;
     float maxW = 0, maxShort = 0;
     for (auto& m : *items) {
         hasCheck |= m.checked; hasSub |= HasSub(m); hasIcon |= m.icon != 0 || m.img != 0 || m.swatch != 0;  // a amostra usa a coluna do ícone
         if (!m.sep) maxW = std::max(maxW, TextWidth(m.header ? L.tfHdr : L.tf, m.label));
+        if(!m.tabs.empty()){
+            float tw=0;for(auto& t:m.tabs)tw=std::max(tw,TextWidth(L.tf,t.label));
+            maxW=std::max(maxW,(tw+10*sc)*m.tabs.size());
+        }
         if (!m.dots.empty()) maxW = std::max(maxW, (m.dots.size() * DOT_PITCH + 4) * sc);
         if (!m.shortcut.empty()) maxShort = std::max(maxShort, TextWidth(L.tf, m.shortcut));
     }
@@ -870,7 +901,7 @@ static void OpenLevel(Session& s, std::vector<MItem>* items, POINT anchor, const
     W = std::clamp(W, M::MIN_W * sc, M::MAX_W * sc);
     float y = PadY() * sc;
     for (auto& m : *items) {
-        float h = (m.sep ? SepH() : m.header ? M::HDR_H : !m.dots.empty() ? DOT_ROW_H : ItemH()) * sc;
+        float h = (m.sep ? SepH() : m.header ? M::HDR_H : !m.tabs.empty() ? 35.f : !m.dots.empty() ? DOT_ROW_H : ItemH()) * sc;
         L.rects.push_back(D2D1::RectF(0, y, W, y + h));
         y += h;
     }
@@ -886,7 +917,13 @@ static void OpenLevel(Session& s, std::vector<MItem>* items, POINT anchor, const
         }
         // só o Dock no caminho (caberia na tela sem ele): o menu sobe/anda só o que falta, como no Mac, em vez de virar
         // para o outro lado do ponto (o menu do próprio Dock, aberto em cima do ícone, pularia a altura inteira)
-        if (x + w > wa.right) x = x + w <= mi.rcWork.right ? wa.right - w : anchor.x - w;
+        if (g_center) {
+            x = std::max<int>(wa.left, std::min<int>(anchor.x - w / 2, wa.right - w));
+            g_center = false;
+        } else if (g_rightAlign) {
+            x = std::max<int>(wa.left, std::min<int>(anchor.x - w, wa.right - w));
+            g_rightAlign = false;
+        } else if (x + w > wa.right) x = x + w <= mi.rcWork.right ? wa.right - w : anchor.x - w;
         if (top + h > wa.bottom) top = top + h <= mi.rcWork.bottom ? wa.bottom - h : anchor.y - h;
     } else {
         x = parentWin->right - (int)(3 * sc);
@@ -991,7 +1028,7 @@ static void OnMouseMove(Session& s, int li, POINT pt) {
     int i = HitItem(L, pt);
     {   // fileira de bolinhas: destaca a bolinha, não a linha
         RECT wr = MenuRect(L);
-        int d = i >= 0 && !(*L.items)[i].dots.empty() ? DotAt(L, (*L.items)[i], (float)(pt.x - wr.left)) : -1;
+        int d = i >= 0 && (!(*L.items)[i].dots.empty() || !(*L.items)[i].tabs.empty()) ? DotAt(L, (*L.items)[i], (float)(pt.x - wr.left)) : -1;
         if (d != L.dotHover) { L.dotHover = d; Invalidate(L); }
     }
     if (i >= 0 && !Selectable((*L.items)[i])) i = -1;
@@ -1025,11 +1062,17 @@ static void OnButtonUp(Session& s, int li, POINT pt) {
     Log(L"  clique solto no nível %d, item %d", li, i);
     if (i < 0) return;
     MItem& it = (*L.items)[i];
+    if(!it.tabs.empty()){
+        RECT wr=MenuRect(L);int d=DotAt(L,it,(float)(pt.x-wr.left));
+        if(d<0)return;
+        it.cmd=(UINT)it.tabs[d].id;s.result=&it;s.done=true;return;
+    }
     if (!it.dots.empty()) {  // clicou numa bolinha: devolve o id dela
         RECT wr = MenuRect(L);
         int d = DotAt(L, it, (float)(pt.x - wr.left));
         if (d < 0) return;
         it.cmd = (UINT)it.dots[d].id;
+        if(it.special==-10)it.special=100+it.dots[d].id;
         s.result = &it; s.done = true;
         return;
     }
@@ -1119,6 +1162,11 @@ static void DrawLevel(Session& s, int li) {
     if (Golden()) { bg = dk ? D2D1::ColorF(0.17f, 0.165f, 0.165f, 0.88f) : D2D1::ColorF(0.95f, 0.945f, 0.94f, 0.84f); }
     // Liquid Glass do Shell atrás (menu_vidro=1): a tinta forte fica no vidro, aqui só um véu para o texto
     if (L.ext) bg = dk ? D2D1::ColorF(0.12f, 0.12f, 0.13f, 0.26f) : D2D1::ColorF(0.98f, 0.98f, 0.985f, 0.30f);
+    wchar_t ownerClass[80]{};
+    if(g_ses) GetClassNameW(g_ses->owner,ownerClass,80);
+    const bool localTahoe= Tahoe()&&!Golden()&&(!wcscmp(ownerClass,L"SequoiaMesa")||!wcscmp(ownerClass,L"ShellNotificacoes")||!wcscmp(ownerClass,L"ShellBanner"));
+    const bool deskTahoe=localTahoe&&!wcscmp(ownerClass,L"SequoiaMesa");
+    if(localTahoe&&L.ext)bg.a=deskTahoe?(dk?.17f:.23f):(dk?.42f:.48f);
     const bool leo = Leopard();
     if (leo) bg = D2D1::ColorF(1, 1, 1, 0.94f);  // Leopard: sempre claro (o 10.5 não tinha modo escuro)
     ID2D1SolidColorBrush *text, *dim, *sep, *hdr, *accent, *white;
@@ -1135,7 +1183,16 @@ static void DrawLevel(Session& s, int li) {
     float W = L.rects.empty() ? 0 : L.rects[0].right;
     if (Tahoe()) {  // Liquid Glass: borda escurecida e brilho especular nos cantos (comum/vidro.h)
         D2D1_SIZE_F sz = L.comp ? D2D1::SizeF(L.mw, L.mh) : rt->GetSize();
-        vidro::Borda(rt, D2D1::RectF(0, 0, sz.width, sz.height), (L.comp ? CARD_R : 8) * sc, sc, dk);
+        vidro::Borda(rt, D2D1::RectF(0, 0, sz.width, sz.height), (L.comp ? CARD_R : 8) * sc, sc, dk,deskTahoe?.86f:localTahoe?.60f:1.f);
+        if(deskTahoe){
+            // Fine inner optical contour, separate from the actual refracted body.
+            ID2D1SolidColorBrush* contour=nullptr;
+            if(SUCCEEDED(rt->CreateSolidColorBrush(dk?D2D1::ColorF(.01f,.02f,.03f,.58f):D2D1::ColorF(.16f,.20f,.24f,.24f),&contour))){
+                float inset=2.3f*sc,rad=std::max(1.f,CARD_R*sc-inset);
+                rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(inset,inset,sz.width-inset,sz.height-inset),rad,rad),contour,.75f*sc);
+                contour->Release();
+            }
+        }
     }
     for (size_t i = 0; i < L.items->size(); i++) {
         const MItem& m = (*L.items)[i];
@@ -1146,6 +1203,19 @@ static void DrawLevel(Session& s, int li) {
             continue;
         }
         D2D1_RECT_F tr = D2D1::RectF(L.textL, r.top, W - L.textR, r.bottom);
+        if(!m.tabs.empty()){
+            float left=8*sc,tw=(W-2*left)/m.tabs.size();
+            auto strip=D2D1::RectF(left,r.top+4*sc,W-left,r.bottom-4*sc);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(strip,8*sc,8*sc),sep);
+            for(size_t k=0;k<m.tabs.size();k++){
+                auto box=D2D1::RectF(left+k*tw+2*sc,strip.top+2*sc,left+(k+1)*tw-2*sc,strip.bottom-2*sc);
+                if(m.tabs[k].active)rt->FillRoundedRectangle(D2D1::RoundedRect(box,6*sc,6*sc),accent);
+                else if((int)k==L.dotHover)rt->FillRoundedRectangle(D2D1::RoundedRect(box,6*sc,6*sc),sep);
+                float w=TextWidth(L.tf,m.tabs[k].label);box.left+=std::max(0.f,(box.right-box.left-w)/2);
+                rt->DrawTextW(m.tabs[k].label.c_str(),(UINT32)m.tabs[k].label.size(),L.tf,box,m.tabs[k].active?white:text,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            continue;
+        }
         if (!m.dots.empty()) {  // fileira de etiquetas: bolinhas coloridas, ✓ nas marcadas, anel na do mouse
             float cy = (r.top + r.bottom) / 2, rad = DOT_D / 2 * sc;
             for (size_t k = 0; k < m.dots.size(); k++) {
@@ -1167,10 +1237,10 @@ static void DrawLevel(Session& s, int li) {
             continue;
         }
         if (m.header) {
-            rt->DrawTextW(m.label.c_str(), (UINT32)m.label.size(), L.tfHdr, tr, hdr, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            bidi::Draw(g_dw,rt,m.label,L.tfHdr,tr,hdr,D2D1_DRAW_TEXT_OPTIONS_CLIP,true);
             continue;
         }
-        bool hot = (int)i == L.hover || ((int)i == L.openChild && L.hover < 0);
+        bool hot = !m.info && ((int)i == L.hover || ((int)i == L.openChild && L.hover < 0));
         if (hot && !m.disabled && leo) {  // Leopard: degradê azul de ponta a ponta, com o fio claro em cima
             D2D1_GRADIENT_STOP st[2] = { { 0, D2D1::ColorF(0.39f, 0.56f, 0.96f, 1) }, { 1, D2D1::ColorF(0.13f, 0.35f, 0.88f, 1) } };
             ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
@@ -1188,11 +1258,12 @@ static void DrawLevel(Session& s, int li) {
             rt->FillRoundedRectangle(rr, accent);
         }
         ID2D1SolidColorBrush* fg = m.disabled ? dim : (hot ? white : text);
-        rt->DrawTextW(m.label.c_str(), (UINT32)m.label.size(), L.tf, tr, fg, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (!m.shortcut.empty()) tr.right = std::max(tr.left, W - L.textR - TextWidth(L.tf,m.shortcut) - 12*sc);
+        bidi::Draw(g_dw,rt,m.label,L.tf,tr,fg,D2D1_DRAW_TEXT_OPTIONS_CLIP,true);
         if (!m.shortcut.empty()) {
             float sw = TextWidth(L.tf, m.shortcut);
             D2D1_RECT_F sr = D2D1::RectF(W - L.textR - sw, r.top, W - L.textR + 2 * sc, r.bottom);
-            rt->DrawTextW(m.shortcut.c_str(), (UINT32)m.shortcut.size(), L.tf, sr, (hot && !m.disabled) ? white : dim, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            rt->DrawTextW(m.shortcut.c_str(), (UINT32)m.shortcut.size(), L.tf, sr, m.info ? text : ((hot && !m.disabled) ? white : dim), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         float cy = (r.top + r.bottom) / 2;
         if (m.icon && !m.checked && L.tfIcon) {  // ícone do Tahoe na coluna da esquerda
@@ -1302,6 +1373,13 @@ static bool IsDying(HWND h) {
     return false;
 }
 
+static void ClearDying() {
+    while(!g_dying.empty()){
+        Level l=g_dying.back();g_dying.pop_back();
+        if(IsWindow(l.hwnd)){KillTimer(l.hwnd,T_DYING);ShowWindow(l.hwnd,SW_HIDE);}
+        FreeLevel(l);
+    }
+}
 static void KillDying(HWND h) {
     for (size_t i = 0; i < g_dying.size(); i++)
         if (g_dying[i].hwnd == h) { Level L = g_dying[i]; g_dying.erase(g_dying.begin() + i); FreeLevel(L); return; }
@@ -1313,7 +1391,9 @@ static bool FadeOutAsync(Session& s) {
     for (size_t i = 0; i < g_dying.size();)  // a janela dona fechou antes do fim: o Windows já destruiu o menu
         if (!IsWindow(g_dying[i].hwnd)) { Level L = g_dying[i]; g_dying.erase(g_dying.begin() + i); FreeLevel(L); }
         else i++;
+    // Transfer ownership only after every level is successfully prepared.
     try {
+        g_dying.reserve(g_dying.size()+s.levels.size());
         for (auto& L : s.levels) {
             auto a = g_wc.CreateScalarKeyFrameAnimation();
             a.InsertKeyFrame(1.f, 0.f, g_wc.CreateCubicBezierEasingFunction({ 0.3f, 0.f }, { 0.6f, 1.f }));
@@ -1322,9 +1402,12 @@ static bool FadeOutAsync(Session& s) {
             TellShellGlass(L, 2);  // o vidro do Shell some junto
             SetWindowLongPtrW(L.hwnd, GWL_EXSTYLE, GetWindowLongPtrW(L.hwnd, GWL_EXSTYLE) | WS_EX_TRANSPARENT);  // cliques passam
             SetTimer(L.hwnd, T_DYING, g_fadeMs + 30, nullptr);
-            g_dying.push_back(L);
         }
-    } catch (...) { return false; }
+    } catch (...) {
+        for(auto& L:s.levels){KillTimer(L.hwnd,T_DYING);ShowWindow(L.hwnd,SW_HIDE);}
+        return false;
+    }
+    for(auto& L:s.levels)g_dying.push_back(std::move(L));
     s.levels.clear();  // os recursos agora são de g_dying
     return true;
 }
@@ -1407,9 +1490,12 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 // Mostra o menu e devolve o item escolhido (ou nullptr). Loop modal próprio, como o TrackPopupMenu.
 static MItem* RunMenu(HWND owner, std::vector<MItem>& items, POINT pt) {
+    ClearDying(); // a new menu must not overlap a previous fading shadow
     Session s; s.owner = owner; s.dark = IsDarkMode() && !Leopard();  // Leopard: menus sempre claros
     g_plain = g_plainNext; g_plainNext = false;
     g_above = g_aboveNext; g_aboveNext = false;
+    g_center = g_centerNext; g_centerNext = false;
+    g_rightAlign = g_rightAlignNext; g_rightAlignNext = false;
     g_ses = &s;
     g_openTick = GetTickCount(); GetCursorPos(&g_openPt);
     OpenLevel(s, &items, pt, nullptr, 0);
@@ -1446,8 +1532,14 @@ static MItem* RunMenu(HWND owner, std::vector<MItem>& items, POINT pt) {
     CancelPending(s);
     Log(L"  menu fechado: %ls", s.result ? (L"escolheu \"" + s.result->label + L"\" id=" + std::to_wstring(s.result->cmd)).c_str()
                                          : (s.done ? L"cancelado (Esc ou clique fora)" : L"perdeu o foco"));
-    if (s.result) Blink(s);
-    if (g_demo || !FadeOutAsync(s)) FadeOut(s);  // a bancada (--demo) ainda espera, para a captura
+    if (s.result) {
+        Blink(s);
+        if(g_demo)FadeOut(s);
+        else if(!FadeOutAsync(s))for(auto& L:s.levels)ShowWindow(L.hwnd,SW_HIDE);
+    }else{
+        // Cancellation and switching menu titles are immediate, not an overlapping fade.
+        for(auto& L:s.levels)ShowWindow(L.hwnd,SW_HIDE);
+    }  // a bancada (--demo) ainda espera, para a captura
     CloseLevelsAfter(s, -1);
     g_ses = nullptr;
     return s.result;
@@ -1484,7 +1576,8 @@ static HRESULT InvokeCmd(HWND h, ShellMenu& sm, UINT cmd, POINT pt, const std::w
 static void PickFont() {
     IDWriteFontCollection* fc = nullptr;
     if (FAILED(g_dw->GetSystemFontCollection(&fc))) return;
-    for (const wchar_t* f : { L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI" }) {  // SF Pro só se instalada
+    // issue #283: no tema Mac OS X (Leopard), Lucida (a do Windows: Lucida Sans Unicode), não a SF do macOS novo
+    for (const wchar_t* f : { semaforo::Leopard() ? L"Lucida Sans Unicode" : L"SF Pro Text", L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI" }) {  // SF Pro só se instalada
         UINT32 idx; BOOL exists = FALSE;
         fc->FindFamilyName(f, &idx, &exists);
         if (exists) { g_font = f; break; }
@@ -1561,7 +1654,13 @@ void ctxmenu::WarmupAsync(const std::wstring& folder, const std::wstring& file) 
 
 ctxmenu::Result ctxmenu::Show(HWND owner, POINT pt, const std::wstring& folder,
                               const std::vector<std::wstring>& paths, bool full) {
+    return Show(owner, pt, folder, paths, full, false);
+}
+
+ctxmenu::Result ctxmenu::Show(HWND owner, POINT pt, const std::wstring& folder,
+                              const std::vector<std::wstring>& paths, bool full, bool interceptUninstall) {
     Result res;
+    std::vector<Item> extra;extra.swap(g_extraNext);
     bool bg = paths.empty();
     ShellMenu sm;
     UINT flags = CMF_NORMAL | (bg ? 0 : CMF_CANRENAME);
@@ -1579,18 +1678,51 @@ ctxmenu::Result ctxmenu::Show(HWND owner, POINT pt, const std::wstring& folder,
     auto raw = ReadMenu(sm, sm.hmenu, 0, &noText);
     DumpTree(raw, 0);
     auto items = full ? FullList(raw) : Organize(raw);
-    // itens do próprio app (ExtraNext): logo depois do primeiro grupo (Abrir / Abrir com)
-    std::vector<Item> extra; extra.swap(g_extraNext);
-    if (!extra.empty()) {
-        std::vector<MItem> add;
-        for (auto& it : extra) {
-            MItem m; m.label = it.label; m.special = 100 + it.id; m.icon = it.icon; m.disabled = it.disabled; m.shortcut = it.shortcut;
-            add.push_back(std::move(m));
+    // Only actual file-shell menus use this branch; WSM application menus use ShowItems.
+    if(!full&&Tahoe()&&!Golden()){
+        for(auto& item:items)if(item.special==1){
+            item.label=idioma::Current()==idioma::AR?L"خيارات Windows":TrPick(L"Opções do Windows",L"Windows Options");
+            item.special=0;
+            item.sub=FullList(raw);
+            if(!item.sub.empty())item.sub.push_back(Sep());
+            // Some extensions populate extended verbs only in a fresh QueryContextMenu call.
+            MItem extended;extended.label=Tr(L"Mostrar todas as opções");extended.special=1;
+            item.sub.push_back(std::move(extended));
+            break;
         }
-        size_t at = 0;
-        while (at < items.size() && !items[at].sep) at++;
-        if (at < items.size()) { add.push_back(Sep()); items.insert(items.begin() + at + 1, add.begin(), add.end()); }
-        else { items.push_back(Sep()); items.insert(items.end(), add.begin(), add.end()); }
+    }
+    wchar_t ownerCls[80]{};GetClassNameW(owner,ownerCls,80);
+    const bool desktop=!full&&!bg&&Tahoe()&&!Golden()&&!wcscmp(ownerCls,L"SequoiaMesa");
+    if(desktop){
+        std::vector<MItem> root;
+        auto native=[&](const wchar_t* verb,const wchar_t* label){
+            for(const auto& m:raw)if(!m.sep&&m.verb==verb){auto x=m;if(idioma::En()&&*label)x.label=label;root.push_back(std::move(x));return;}
+        };
+        auto separator=[&](){if(!root.empty()&&!root.back().sep)root.push_back(Sep());};
+        auto convert=[&](auto&& self,const Item& it)->MItem{
+            if(it.separator)return Sep();MItem m;m.label=it.label;m.special=it.id>0?100+it.id:0;m.icon=it.icon;m.disabled=it.disabled;m.checked=it.checked;m.swatch=it.swatch;m.dots=it.dots;
+            if(!m.dots.empty())m.special=-10;
+            for(auto& sub:it.sub)m.sub.push_back(self(self,sub));return m;
+        };
+        auto add=[&](int id){for(auto& e:extra)if(e.id==id){root.push_back(convert(convert,e));return true;}return false;};
+        native(L"open",L"Open");native(L"openas",L"Open With");separator();
+        native(L"delete",L"Move to Trash");separator();
+        native(L"properties",L"Get Info");native(L"rename",L"Rename");add(102);add(103);native(L"link",L"Make Alias");if(!add(101))native(L"preview",L"Quick Look");separator();
+        native(L"copy",L"Copy");add(104);separator();
+        add(119);add(139);separator();add(159);separator();add(105);add(106);separator();
+        MItem win;win.label=idioma::Current()==idioma::AR?L"خيارات Windows":TrPick(L"Opções do Windows",L"Windows Options");
+        auto all=FullList(raw);if(!all.empty())all.push_back(Sep());
+        MItem extended;extended.label=Tr(L"Mostrar todas as opções");extended.special=1;all.push_back(std::move(extended));
+        // Avoid clipping the full extension tree on smaller displays.
+        if(all.size()>22){for(size_t i=0;i<all.size();i+=18){MItem page;page.label=std::wstring(TrPick(L"Comandos do Windows",L"Windows commands"))+L" "+std::to_wstring(i/18+1);auto end=std::min(all.size(),i+18);page.sub.assign(all.begin()+i,all.begin()+end);CleanSeps(page.sub);if(!page.sub.empty())win.sub.push_back(std::move(page));}}
+        else win.sub=std::move(all);
+        root.push_back(std::move(win));CleanSeps(root);items=std::move(root);
+    }else if(!extra.empty()){
+        std::vector<MItem> add;
+        for(auto& it:extra){MItem m;m.label=it.label;m.special=100+it.id;m.icon=it.icon;m.disabled=it.disabled;m.shortcut=it.shortcut;add.push_back(std::move(m));}
+        size_t at=0;while(at<items.size()&&!items[at].sep)at++;
+        if(at<items.size()){add.push_back(Sep());items.insert(items.begin()+at+1,add.begin(),add.end());}
+        else{items.push_back(Sep());items.insert(items.end(),add.begin(),add.end());}
     }
     MItem* r = RunMenu(owner, items, pt);
     if (r && r->special >= 100) { res.chosen = true; res.extra = r->special - 100; g_active = nullptr; return res; }
@@ -1599,12 +1731,12 @@ ctxmenu::Result ctxmenu::Show(HWND owner, POINT pt, const std::wstring& folder,
         res.chosen = true;
         res.verb = VerbOf(sm, r->cmd);
         if (res.verb == L"rename" && !bg) res.rename = true;
-        else res.hr = InvokeCmd(owner, sm, r->cmd, pt, folder);
+        else if (!interceptUninstall || res.verb != L"uninstall") res.hr = InvokeCmd(owner, sm, r->cmd, pt, folder);
         Log(L"Executado: %ls (id %u) → %ls 0x%08X", res.verb.empty() ? L"(sem verbo)" : res.verb.c_str(), r->cmd,
             SUCCEEDED(res.hr) ? L"OK" : L"erro", (unsigned)res.hr);
     }
     g_active = nullptr;
-    if (showAll) return Show(owner, pt, folder, paths, true);  // menu novo: há extensões que só preenchem submenus uma vez
+    if (showAll) return Show(owner, pt, folder, paths, true, interceptUninstall);  // menu novo: há extensões que só preenchem submenus uma vez
     return res;
 }
 
@@ -1641,21 +1773,25 @@ HRESULT ctxmenu::InvokeVerb(HWND owner, const std::wstring& folder, const std::v
     return hr;
 }
 
-static std::vector<MItem> ToMItems(const std::vector<ctxmenu::Item>& in) {
+#include "../comum/mackeys-local.h"
+static std::vector<MItem> ToMItems(const std::vector<ctxmenu::Item>& in,int scope) {
     std::vector<MItem> out;
     for (auto& it : in) {
         if (it.separator) { out.push_back(Sep()); continue; }
         MItem m;
         m.label = it.label;
-        m.cmd = (UINT)it.id;
+        m.info = it.id == -1;
+        m.header = it.id == -2;
+        m.cmd = it.id < 0 ? 0 : (UINT)it.id;
         m.checked = it.checked;
-        m.disabled = it.disabled;
-        m.shortcut = it.shortcut;
+        m.disabled = it.disabled && !m.info;
+        m.shortcut = localkeys::Caption(it.shortcut,scope);
         m.icon = it.icon;
         m.swatch = it.swatch;
         if (it.img && it.imgPx.size() == (size_t)it.img * it.img * 4) { m.img = it.img; m.imgPx = it.imgPx; }
         m.dots = it.dots;
-        m.sub = ToMItems(it.sub);
+        m.tabs = it.tabs;
+        m.sub = ToMItems(it.sub,scope);
         out.push_back(std::move(m));
     }
     return out;
@@ -1663,7 +1799,7 @@ static std::vector<MItem> ToMItems(const std::vector<ctxmenu::Item>& in) {
 
 int ctxmenu::ShowItems(HWND owner, POINT pt, const std::vector<Item>& items) {
     QueryPerformanceCounter(&g_tShow);
-    auto mitems = ToMItems(items);
+    auto mitems = ToMItems(items,localkeys::Scope(owner));
     MItem* r = RunMenu(owner, mitems, pt);
     return r ? (int)r->cmd : 0;
 }

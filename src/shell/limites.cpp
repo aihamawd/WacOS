@@ -24,6 +24,7 @@ bool Candidate(HWND h) {
     if (shell::Nossa(h)) return false;
     if (palco::Estacionada(h)) return false;  // o Organizador Visual a deixou fora da tela de propósito
     if (GetPropW(h, L"MacJanelaAmpliada")) return false;  // ampliada pelo botão verde: já ocupa a área certa
+    if (GetPropW(h, L"WacOS.SpaceFrame.v1")) return false;  // Space-fullscreen: ocupa o monitor inteiro sem WS_MAXIMIZE
     return true;
 }
 

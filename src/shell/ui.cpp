@@ -1,11 +1,14 @@
 // Desenho comum do shell: Direct2D numa DIB de 32 bits (como o menu de contexto), acrílico,
 // fontes e os ícones próprios (pasta azul do Arquivos, lixeira).
 #include "shell.h"
+#include "../comum/icon-appearance-local.h"
+#include "../comum/graphics-recovery-local.h"
 #include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wincodec.h>
 #include "../comum/docicone.h"
+#include "../comum/semaforo.h"  // semaforo::Leopard(): a fonte do tema Mac OS X (issue #283)
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <dcomp.h>
@@ -34,7 +37,10 @@ static bool HasFamily(const wchar_t* name) {
 bool ui::Init() {
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d))) return false;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&dw))) return false;
-    for (auto f : { L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI" }) if (HasFamily(f)) { family = f; break; }
+    // issue #283: no tema Mac OS X (Leopard) todo o texto é em Lucida (Grande no Mac; a Lucida Sans Unicode do Windows
+    // é o mesmo desenho), não a SF do macOS novo
+    if (semaforo::Leopard() && HasFamily(L"Lucida Sans Unicode")) family = L"Lucida Sans Unicode";
+    else for (auto f : { L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI" }) if (HasFamily(f)) { family = f; break; }
     if (!HasFamily(L"Segoe Fluent Icons")) iconFamily = L"Segoe MDL2 Assets";
     Log(L"fonte: %ls, ícones: %ls", family.c_str(), iconFamily.c_str());
     // Fontes carregadas numa thread logo no começo: o DirectWrite abre o arquivo de cada fonte no primeiro texto
@@ -165,24 +171,30 @@ ID2D1DeviceContext* ui::Gpu() {
     if (FAILED(hr)) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, nullptr, nullptr);
     if (FAILED(hr)) { Log(L"erro: D3D11 0x%08X", (unsigned)hr); return nullptr; }
     { wchar_t nome[128]; gpu::NomeDoAdaptador(g_d3d, nome, 128); Log(L"GPU: interface em %ls%ls", nome, naTela ? L" (a placa da tela)" : L" (padrão)"); }
-    g_d3d->QueryInterface(IID_PPV_ARGS(&g_dxgi));
-    // a captura de janelas (fotogpu.cpp) escreve quadros neste dispositivo de outras threads
-    if (ID3D11Multithread* mt = nullptr; SUCCEEDED(g_d3d->QueryInterface(IID_PPV_ARGS(&mt)))) { mt->SetMultithreadProtected(TRUE); mt->Release(); }
-    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), nullptr, (void**)&g_f1);
-    g_f1->CreateDevice(g_dxgi, &g_d2dDev);
-    g_d2dDev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &g_dc);
+    hr=g_d3d->QueryInterface(IID_PPV_ARGS(&g_dxgi));
+    if(SUCCEEDED(hr)){
+        if(ID3D11Multithread* mt=nullptr;SUCCEEDED(g_d3d->QueryInterface(IID_PPV_ARGS(&mt)))){mt->SetMultithreadProtected(TRUE);mt->Release();}
+        hr=D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,__uuidof(ID2D1Factory1),nullptr,(void**)&g_f1);
+    }
+    if(SUCCEEDED(hr))hr=g_f1->CreateDevice(g_dxgi,&g_d2dDev);
+    if(SUCCEEDED(hr))hr=g_d2dDev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,&g_dc);
+    if(SUCCEEDED(hr))hr=DCompositionCreateDevice(g_dxgi,IID_PPV_ARGS(&g_dcomp));
+    if(FAILED(hr)){
+        localgraphics::Report(hr);Log(L"GPU: incomplete initialization 0x%08X; retry allowed",(unsigned)hr);
+        auto release=[](auto*& p){if(p){p->Release();p=nullptr;}};
+        release(g_dcomp);release(g_dc);release(g_d2dDev);release(g_f1);release(g_dxgi);release(g_d3d);return nullptr;
+    }
     g_dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    DCompositionCreateDevice(g_dxgi, IID_PPV_ARGS(&g_dcomp));
     return g_dc;
 }
 
-static void BindBack(ui::GpuSurface& s) {
+static bool BindBack(ui::GpuSurface& s) {
     IDXGISurface* surf = nullptr;
-    if (FAILED(s.swap->GetBuffer(0, IID_PPV_ARGS(&surf)))) return;
+    HRESULT hr=s.swap->GetBuffer(0,IID_PPV_ARGS(&surf));if(FAILED(hr)){localgraphics::Report(hr);return false;}
     auto props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                                          D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    g_dc->CreateBitmapFromDxgiSurface(surf, &props, &s.back);
-    surf->Release();
+    hr=g_dc->CreateBitmapFromDxgiSurface(surf,&props,&s.back);
+    surf->Release();if(FAILED(hr))localgraphics::Report(hr);return SUCCEEDED(hr)&&s.back;
 }
 
 ID2D1DeviceContext* ui::GpuBegin(GpuSurface& s, int w, int h, float scale) {
@@ -190,7 +202,7 @@ ID2D1DeviceContext* ui::GpuBegin(GpuSurface& s, int w, int h, float scale) {
     w = std::max(w, 1); h = std::max(h, 1);
     if (!s.swap) {
         IDXGIFactory2* fac = nullptr;
-        CreateDXGIFactory2(0, IID_PPV_ARGS(&fac));
+        HRESULT factoryHr=CreateDXGIFactory2(0,IID_PPV_ARGS(&fac));if(FAILED(factoryHr)||!fac){localgraphics::Report(factoryHr);return nullptr;}
         DXGI_SWAP_CHAIN_DESC1 d{};
         d.Width = w; d.Height = h;
         d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -202,21 +214,24 @@ ID2D1DeviceContext* ui::GpuBegin(GpuSurface& s, int w, int h, float scale) {
         d.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
         HRESULT hr = fac->CreateSwapChainForComposition(g_d3d, &d, nullptr, &s.swap);
         fac->Release();
-        if (FAILED(hr)) { Log(L"erro: swap chain 0x%08X", (unsigned)hr); return nullptr; }
-        g_dcomp->CreateTargetForHwnd(s.hwnd, TRUE, &s.target);
-        g_dcomp->CreateVisual(&s.visual);
-        s.visual->SetContent(s.swap);
-        s.target->SetRoot(s.visual);
-        g_dcomp->Commit();
+        if (FAILED(hr)) { localgraphics::Report(hr); Log(L"erro: swap chain 0x%08X", (unsigned)hr); return nullptr; }
+        hr=g_dcomp->CreateTargetForHwnd(s.hwnd,TRUE,&s.target);
+        if(SUCCEEDED(hr))hr=g_dcomp->CreateVisual(&s.visual);
+        if(SUCCEEDED(hr))hr=s.visual->SetContent(s.swap);
+        if(SUCCEEDED(hr))hr=s.target->SetRoot(s.visual);
+        if(SUCCEEDED(hr))hr=g_dcomp->Commit();
+        if(FAILED(hr)){localgraphics::Report(hr);GpuFree(s);return nullptr;}
         s.w = w; s.h = h;
-        BindBack(s);
+        if(!BindBack(s)){GpuFree(s);return nullptr;}
     } else if (s.w != w || s.h != h) {
         g_dc->SetTarget(nullptr);
         if (s.back) { s.back->Release(); s.back = nullptr; }
-        s.swap->ResizeBuffers(2, w, h, DXGI_FORMAT_UNKNOWN, 0);
-        s.w = w; s.h = h;
-        BindBack(s);
+        HRESULT hr=s.swap->ResizeBuffers(2,w,h,DXGI_FORMAT_UNKNOWN,0);
+        if(FAILED(hr)){localgraphics::Report(hr);BindBack(s);return nullptr;}
+        s.w=w;s.h=h;
+        if(!BindBack(s))return nullptr;
     }
+    if(!s.back&&!BindBack(s))return nullptr;
     g_dc->SetTarget(s.back);
     g_dc->SetDpi(96 * scale, 96 * scale);
     g_dc->BeginDraw();
@@ -227,8 +242,10 @@ ID2D1DeviceContext* ui::GpuBegin(GpuSurface& s, int w, int h, float scale) {
 
 void ui::GpuEnd(GpuSurface& s) {
     HRESULT hr = g_dc->EndDraw();
-    if (FAILED(hr)) Log(L"erro: EndDraw 0x%08X", (unsigned)hr);
-    s.swap->Present(0, 0);  // o ritmo vem do FrameClock (DwmFlush), não do Present
+    if (FAILED(hr)) {localgraphics::Report(hr);Log(L"erro: EndDraw 0x%08X", (unsigned)hr);}
+    if(FAILED(hr)){g_dc->SetTarget(nullptr);return;}
+    HRESULT present=s.swap->Present(0, 0);
+    if(FAILED(present))localgraphics::Report(present);  // o ritmo vem do FrameClock (DwmFlush), não do Present
     g_dc->SetTarget(nullptr);
 }
 
@@ -408,9 +425,13 @@ D2D1_COLOR_F ui::Accent() {
     return D2D1::ColorF(((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f, (c & 255) / 255.f, 1);
 }
 
+bool ui::IconVariantDark(const std::wstring& style){
+    const bool tahoe=liquid::On()&&!liquid::Golden();
+    return iconappearance::Dark(tahoe,style,iconappearance::Glass(style)?shell::Setting(iconappearance::Key(style),L"auto"):L"auto",Dark());
+}
 std::wstring ui::IconStyleKey() {
     std::wstring st = IconStyle();
-    return st == L"padrao" ? st : st + L"/" + shell::Setting(L"destaque", L"azul") + (Dark() ? L"/e" : L"/c");
+    return st == L"padrao" ? st : st + L"/" + shell::Setting(L"destaque", L"azul") + (IconVariantDark(st) ? L"/e" : L"/c");
 }
 
 std::wstring ui::IconStyle() {
@@ -589,7 +610,7 @@ void ui::StyleIcon(UINT w, UINT h, std::vector<BYTE>& px, const std::wstring& st
         std::wstring d = shell::Setting(L"destaque", L"azul");
         for (auto& [n, c] : acc) if (d == n) { tr = ((c >> 16) & 255) / 255.f; tg = ((c >> 8) & 255) / 255.f; tb = (c & 255) / 255.f; }
     }
-    bool dark = ui::Dark();
+    bool dark = ui::IconVariantDark(style);
     if (style == L"transparente" || style == L"tingido") { GlassIcon(w, h, px, style == L"tingido", tr, tg, tb, dark); return; }
     // Escuro: só ícone de fundo claro tem o fundo trocado (o "Live" do Ableton já é escuro, com letra branca).
     // O fundo é o que aparece perto da borda do desenho: média da claridade numa faixa a ~12% da borda.
@@ -919,20 +940,63 @@ std::wstring ui::PackIcon(const std::wstring& name) {
 
 // Corta a margem transparente e centraliza num quadrado: todos os ícones ocupam o mesmo espaço,
 // como no Mac (cada ícone do Windows vem com uma margem diferente).
+// quando o app só tem ícone pequeno (32/48 px) e se pede 256, o Windows devolve o desenho do modo "Ícones
+// extra grandes" do Explorador: uma moldura de sombra fraca (~5 px, alfa <= ~80) colada na borda, o miolo
+// transparente e o ícone pequeno no centro. A moldura encosta na borda, o corte não tirava nada e o ícone aparecia
+// minúsculo dentro de um quadro (Launchpad, Dock, Spotlight). Reconhece a moldura pelo meio de cada lado (fraca na
+// borda, vazia logo depois) e devolve a largura a pular; 0 = não é a moldura.
+static int MolduraDoWindows(UINT w, UINT h, const std::vector<BYTE>& bgra) {
+    if (w != h || w < 96 || bgra.size() < (size_t)w * h * 4) return 0;
+    int n = (int)w, t = std::max(3, (int)std::lround(n * 6.0 / 256));
+    auto A = [&](int x, int y) { return (int)bgra[((size_t)y * w + x) * 4 + 3]; };
+    for (int lado = 0; lado < 4; lado++) {
+        int maxBorda = 0, maxMiolo = 0;
+        for (int d = 0; d < n / 4; d++) {
+            int x = lado < 2 ? n / 2 : lado == 2 ? d : n - 1 - d;
+            int y = lado == 0 ? d : lado == 1 ? n - 1 - d : n / 2;
+            (d < t ? maxBorda : maxMiolo) = std::max(d < t ? maxBorda : maxMiolo, A(x, y));
+        }
+        if (maxBorda == 0 || maxBorda > 100 || maxMiolo > 8) return 0;
+    }
+    return t + 2;
+}
+
+// Amplia (bilinear, pixels pré-multiplicados) um quadrado pequeno: o estilo do Tahoe (quadrado cinza) e o desenho na
+// tela partem de um bitmap maior e ficam lisos em vez de serrilhados.
+static void Amplia(UINT& s, std::vector<BYTE>& px, UINT alvo) {
+    if (s >= alvo || s < 2) return;
+    std::vector<BYTE> out((size_t)alvo * alvo * 4);
+    float k = (float)s / alvo;
+    for (UINT y = 0; y < alvo; y++) for (UINT x = 0; x < alvo; x++) {
+        float sx = std::clamp((x + 0.5f) * k - 0.5f, 0.f, s - 1.f), sy = std::clamp((y + 0.5f) * k - 0.5f, 0.f, s - 1.f);
+        UINT ix = std::min((UINT)sx, s - 2), iy = std::min((UINT)sy, s - 2);
+        float fx = sx - ix, fy = sy - iy;
+        const BYTE* p00 = &px[((size_t)iy * s + ix) * 4];
+        const BYTE* p01 = p00 + 4; const BYTE* p10 = p00 + (size_t)s * 4; const BYTE* p11 = p10 + 4;
+        BYTE* o = &out[((size_t)y * alvo + x) * 4];
+        for (int c = 0; c < 4; c++)
+            o[c] = (BYTE)std::lround((p00[c] * (1 - fx) + p01[c] * fx) * (1 - fy) + (p10[c] * (1 - fx) + p11[c] * fx) * fy);
+    }
+    px.swap(out);
+    s = alvo;
+}
+
 void ui::TrimToSquare(UINT& w, UINT& h, std::vector<BYTE>& bgra) {
     int x0 = (int)w, y0 = (int)h, x1 = -1, y1 = -1;
-    for (int y = 0; y < (int)h; y++)
-        for (int x = 0; x < (int)w; x++)
+    int m = MolduraDoWindows(w, h, bgra);  // > 0: a moldura do Windows fica de fora
+    for (int y = m; y < (int)h - m; y++)
+        for (int x = m; x < (int)w - m; x++)
             if (bgra[((size_t)y * w + x) * 4 + 3] > 24) { x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y); }
     if (x1 < 0) return;
     int cw = x1 - x0 + 1, ch = y1 - y0 + 1, s = std::max(cw, ch);
-    if (s >= (int)w - 1 && s >= (int)h - 1) return;  // já sem margem
+    if (!m && s >= (int)w - 1 && s >= (int)h - 1) return;  // já sem margem
     std::vector<BYTE> out((size_t)s * s * 4, 0);
     int ox = (s - cw) / 2, oy = (s - ch) / 2;
     for (int y = 0; y < ch; y++)
         memcpy(&out[((size_t)(y + oy) * s + ox) * 4], &bgra[((size_t)(y + y0) * w + x0) * 4], (size_t)cw * 4);
     bgra.swap(out);
     w = h = (UINT)s;
+    if (m) { Amplia(w, bgra, 4 * w); h = w; }  // o ícone pequeno de dentro da moldura (32/48 px): 4x
 }
 
 // Pasta azul (as mesmas cores medidas do Arquivos), com símbolo opcional.

@@ -14,6 +14,9 @@
 // - tinta: "Nítido" quase sem tinta (o fundo aparece), "Tingido" mais opaco, como no 26.1.
 // Tudo isso só existe quando ligado: com o Liquid Glass desligado a árvore é a do Sequoia.
 #include "shell.h"
+#include "glass-readiness-local.h"
+#include "../comum/menu-backdrop-local.h"
+#include "../comum/graphics-recovery-local.h"
 #include "../menu/context_menu.h"
 #include "../comum/vidro.h"
 #include <dwmapi.h>
@@ -22,12 +25,14 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Numerics.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Graphics.h>
 #include <winrt/Windows.Graphics.Effects.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Composition.Desktop.h>
 #include <windows.ui.composition.interop.h>
+#include <windows.graphics.interop.h>
 #include <windows.graphics.effects.interop.h>
 #include <d3d11_4.h>
 #include <dxgi1_4.h>
@@ -111,7 +116,8 @@ const float VIBRANCE = 1.65f;  // saturação do fundo atrás do vidro (1 = como
 struct BlurFx : winrt::implements<BlurFx, IGraphicsEffect, IGraphicsEffectSource, abifx::IGraphicsEffectD2D1Interop> {
     winrt::hstring name{ L"fosco" };
     IGraphicsEffectSource src{ nullptr };
-    explicit BlurFx(IGraphicsEffectSource s) : src(std::move(s)) {}
+    float sigma=FROST;
+    explicit BlurFx(IGraphicsEffectSource s,float amount=FROST) : src(std::move(s)),sigma(amount) {}
     winrt::hstring Name() { return name; }
     void Name(winrt::hstring const& n) { name = n; }
     HRESULT __stdcall GetEffectId(GUID* id) noexcept override { *id = CLSID_D2D1GaussianBlur; return S_OK; }
@@ -122,7 +128,7 @@ struct BlurFx : winrt::implements<BlurFx, IGraphicsEffect, IGraphicsEffectSource
         try {
             winrt::Windows::Foundation::IInspectable p;
             switch (i) {
-            case D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION: p = PropertyValue::CreateSingle(FROST); break;
+            case D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION: p = PropertyValue::CreateSingle(sigma); break;
             case D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION: p = PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED); break;
             case D2D1_GAUSSIANBLUR_PROP_BORDER_MODE: p = PropertyValue::CreateUInt32(D2D1_BORDER_MODE_HARD); break;
             default: return E_INVALIDARG;
@@ -143,7 +149,8 @@ struct BlurFx : winrt::implements<BlurFx, IGraphicsEffect, IGraphicsEffectSource
 struct SatFx : winrt::implements<SatFx, IGraphicsEffect, IGraphicsEffectSource, abifx::IGraphicsEffectD2D1Interop> {
     winrt::hstring name{ L"vibra" };
     IGraphicsEffectSource src{ nullptr };
-    explicit SatFx(IGraphicsEffectSource s) : src(std::move(s)) {}
+    float saturation=VIBRANCE;
+    explicit SatFx(IGraphicsEffectSource s,float amount=VIBRANCE) : src(std::move(s)),saturation(amount) {}
     winrt::hstring Name() { return name; }
     void Name(winrt::hstring const& n) { name = n; }
     HRESULT __stdcall GetEffectId(GUID* id) noexcept override { *id = CLSID_D2D1Saturation; return S_OK; }
@@ -152,7 +159,7 @@ struct SatFx : winrt::implements<SatFx, IGraphicsEffect, IGraphicsEffectSource, 
     HRESULT __stdcall GetProperty(UINT i, ABI::Windows::Foundation::IPropertyValue** v) noexcept override {
         if (i != D2D1_SATURATION_PROP_SATURATION) return E_INVALIDARG;
         try {
-            *v = winrt::Windows::Foundation::PropertyValue::CreateSingle(VIBRANCE).as<ABI::Windows::Foundation::IPropertyValue>().detach();
+            *v = winrt::Windows::Foundation::PropertyValue::CreateSingle(saturation).as<ABI::Windows::Foundation::IPropertyValue>().detach();
             return S_OK;
         } catch (...) { return E_FAIL; }
     }
@@ -196,6 +203,10 @@ struct Entry {
     wuc::CompositionDrawingSurface surf{ nullptr };
     wuc::CompositionSurfaceBrush surfBrush{ nullptr };
     int surfW = 0, surfH = 0;
+    bool menuHost = false;                    // menus sample the live DWM backdrop, not a reconstructed desktop
+    wuc::CompositionBrush menuBrush{ nullptr };
+    bool menuOptical=false;
+    RECT menuSampleRect{};
     bool real = false;                       // esta peça está usando o vidro real agora
     std::vector<backdrop::Piece> pieces;     // várias peças numa janela (módulos da Central)
     // sem o vidro real, o fosco de cada peça (pares fosco + tinta, recortados no formato da peça; PecasSemReal)
@@ -258,6 +269,23 @@ wuc::CompositionBrush MakeFrost() {
     return g_comp.CreateHostBackdropBrush();
 }
 
+// Menus are already blur-only materials, not displacement lenses. Use the
+// compositor's actual behind-window pixels, without saturation or a captured image.
+wuc::CompositionBrush MakeMenuFrost(){
+    static wuc::CompositionEffectFactory fx{nullptr};
+    static bool tried=false;
+    if(!tried){
+        tried=true;
+        try{fx=g_comp.CreateEffectFactory(winrt::make<BlurFx>(wuc::CompositionEffectSourceParameter(L"fundo")));}catch(...){}
+    }
+    if(fx)try{
+        auto b=fx.CreateBrush();
+        b.SetSourceParameter(L"fundo",g_comp.CreateHostBackdropBrush());
+        return b;
+    }catch(...){}
+    return g_comp.CreateHostBackdropBrush();
+}
+
 winrt::Windows::UI::Color Col(float r, float g, float b, float a) {
     auto c8 = [](float v) { return (uint8_t)std::lround(std::clamp(v, 0.f, 1.f) * 255); };
     return { c8(a), c8(r), c8(g), c8(b) };
@@ -297,11 +325,51 @@ void SetLiquidVisible(Entry& e, bool on) {
     if (e.baseBrush && e.hostBrush) e.blur.Brush(on ? e.baseBrush : e.hostBrush);
 }
 
-namespace rg { void Use(Entry& e, bool want); void Redraw(Entry& e); void SetActive(bool on); extern bool active; extern bool semCaptura; }  // vidro real (mais abaixo)
+namespace rg { bool MenuLens(Entry& e); void Use(Entry& e, bool want); void Redraw(Entry& e); void SetActive(bool on); extern bool active; extern bool semCaptura; }  // vidro real (mais abaixo)
+
+// Geometria de entalhe (Notch da Ilha Dinâmica): orelhas côncavas no topo (rt) e cantos arredondados na base (rb).
+ID2D1PathGeometry* NotchPath(ID2D1Factory* f, D2D1_RECT_F p, float rt, float rb) {
+    ID2D1PathGeometry* g = nullptr;
+    if (!f || FAILED(f->CreatePathGeometry(&g))) return nullptr;
+    float L = p.left, R = p.right, T = p.top, B = p.bottom;
+    rt = std::clamp(rt, 0.f, std::max(0.f, (R - L) / 4));
+    rb = std::clamp(rb, 0.f, std::min(std::max(0.f, B - T - rt), std::max(0.f, (R - L - 2 * rt) / 2)));
+    ID2D1GeometrySink* s = nullptr;
+    if (FAILED(g->Open(&s)) || !s) { g->Release(); return nullptr; }
+    s->BeginFigure({ L, T }, D2D1_FIGURE_BEGIN_FILLED);
+    s->AddQuadraticBezier(D2D1::QuadraticBezierSegment({ L + rt, T }, { L + rt, T + rt }));
+    s->AddLine({ L + rt, B - rb });
+    s->AddQuadraticBezier(D2D1::QuadraticBezierSegment({ L + rt, B }, { L + rt + rb, B }));
+    s->AddLine({ R - rt - rb, B });
+    s->AddQuadraticBezier(D2D1::QuadraticBezierSegment({ R - rt, B }, { R - rt, B - rb }));
+    s->AddLine({ R - rt, T + rt });
+    s->AddQuadraticBezier(D2D1::QuadraticBezierSegment({ R - rt, T }, { R, T }));
+    s->EndFigure(D2D1_FIGURE_END_CLOSED);
+    s->Close(); s->Release();
+    return g;
+}
+
+struct D2DGeoSource : winrt::implements<D2DGeoSource, winrt::Windows::Graphics::IGeometrySource2D, ABI::Windows::Graphics::IGeometrySource2DInterop> {
+    ID2D1Geometry* g = nullptr;
+    explicit D2DGeoSource(ID2D1Geometry* geo) : g(geo) { if (g) g->AddRef(); }
+    ~D2DGeoSource() { if (g) g->Release(); }
+    HRESULT __stdcall GetGeometry(ID2D1Geometry** out) noexcept override {
+        if (!out) return E_POINTER;
+        *out = g;
+        if (g) g->AddRef();
+        return g ? S_OK : E_FAIL;
+    }
+    HRESULT __stdcall TryGetGeometryUsingFactory(ID2D1Factory*, ID2D1Geometry** out) noexcept override {
+        return GetGeometry(out);
+    }
+};
 
 // Sem o vidro real (modo jogo, VM, captura recusada) e com várias peças, o fosco era um só, do tamanho da janela: o
 // Spotlight do Golden Gate virava um retângulo grande em volta da barra e do painel, que deviam flutuar separados
 // (22/11/2026). Aqui cada peça ganha o seu fosco e a sua tinta, recortados nos cantos dela. ativo = false: esconde.
+// Clear material: tint is independent of the lens. Preserve stronger text-panel floors.
+float PieceTintFloor(float frost) { return g_style.golden && frost <= 4.f ? .30f : .70f; }
+float OpticalBlur(float frost) { return std::max((g_style.golden ? 3.2f : 2.f) + 11.f*g_style.tintK, frost); }
 void PecasSemReal(Entry& e, bool ativo) {
     if (!ativo) {
         for (auto& v : e.pecasFosco) v.IsVisible(false);
@@ -315,6 +383,7 @@ void PecasSemReal(Entry& e, bool ativo) {
         e.pecasFosco.push_back(v);
     }
     D2D1_COLOR_F pt = backdrop::AdjustTint(e.pieceTint);
+    if(e.pieceFrost>0)pt.a=std::max(pt.a,e.pieceTint.a*PieceTintFloor(e.pieceFrost));
     for (size_t i = 0; i < e.pecasFosco.size(); i++) {
         auto& v = e.pecasFosco[i];
         size_t k = i / 2;
@@ -323,10 +392,23 @@ void PecasSemReal(Entry& e, bool ativo) {
         float pw = pc.r.right - pc.r.left, ph = pc.r.bottom - pc.r.top;
         v.Offset({ pc.r.left, pc.r.top, 0 });
         v.Size({ pw, ph });
-        auto geo = g_comp.CreateRoundedRectangleGeometry();
-        geo.Size({ pw, ph });
-        geo.CornerRadius({ pc.radius, pc.radius });
-        v.Clip(g_comp.CreateGeometricClip(geo));
+        bool clipped = false;
+        if (pc.notch && ui::d2d) {
+            if (ID2D1PathGeometry* pg = NotchPath(ui::d2d, D2D1::RectF(0, 0, pw, ph), pc.notchRt, pc.notchRb)) {
+                try {
+                    auto src = winrt::make<D2DGeoSource>(pg);
+                    v.Clip(g_comp.CreateGeometricClip(g_comp.CreatePathGeometry(wuc::CompositionPath(src))));
+                    clipped = true;
+                } catch (...) {}
+                pg->Release();
+            }
+        }
+        if (!clipped) {
+            auto geo = g_comp.CreateRoundedRectangleGeometry();
+            geo.Size({ pw, ph });
+            geo.CornerRadius({ pc.radius, pc.radius });
+            v.Clip(g_comp.CreateGeometricClip(geo));
+        }
         if (i % 2 == 0) v.Brush(e.blur.Brush());                                     // o fosco
         else v.Brush(g_comp.CreateColorBrush(Col(pt.r, pt.g, pt.b, pt.a)));          // a tinta da peça
         v.IsVisible(true);
@@ -347,8 +429,10 @@ void Apply(Entry& e) {
 
     bool liquid = st.liquid && !st.reduce;
     PecasSemReal(e, false);
+    wchar_t wcls[40]{}; GetClassNameW(e.hwnd, wcls, 40);
+    const bool isVeil = !wcscmp(wcls, L"ShellCentralVeu");
     if (!liquid) {
-        SetLiquidVisible(e, false); rg::Use(e, false);
+        e.menuOptical=false;SetLiquidVisible(e, false); rg::Use(e, false);
         // issue #71: no fosco (Sequoia, Leopard, "Reduzir transparência") as peças também ganham o fosco e a tinta só
         // nelas; antes o fosco cobria a janela inteira (a folga do brilho da Siri virava um retângulo)
         if (!e.pieces.empty() && !std::any_of(e.pieces.begin(), e.pieces.end(), [](const backdrop::Piece& p) { return p.goo; }))
@@ -358,7 +442,28 @@ void Apply(Entry& e) {
     BuildLiquid(e);
     SetLiquidVisible(e, true);
     // vidro real (captura + refração) quando ligado; senão fica o fosco do MakeFrost
-    rg::Use(e, st.real);
+    rg::Use(e, st.real && !e.menuHost);
+    if (isVeil) {
+        // Control Center water-sheet optical veil: never draw a border/rim, and never fall back to DWM's 30px acrylic smoke.
+        e.tintBrush.Color(Col(0, 0, 0, 0));
+        e.sheen.IsVisible(false);
+        e.rim.IsVisible(false);
+        e.blur.IsVisible(e.real);
+        return;
+    }
+    if(e.menuHost){
+        // For a new non-overlapping popup, refract the actual pre-open pixels.
+        // Never feed a visible menu back into the capture or tint it twice.
+        e.menuOptical=st.real&&shell::Setting(L"menu_vidro",L"0")==L"1"&&rg::MenuLens(e);
+        if(e.menuOptical&&e.pieces.size()==1){
+            e.blur.Brush(e.surfBrush);
+            e.geo.CornerRadius({e.pieces[0].radius,e.pieces[0].radius});
+            e.tintBrush.Color(Col(0,0,0,0));
+            e.sheen.IsVisible(false);e.rim.IsVisible(false);return;
+        }
+        if(!e.menuBrush)e.menuBrush=MakeMenuFrost();
+        e.blur.Brush(e.menuBrush);
+    }
     if (!e.pieces.empty()) {  // várias peças: a tinta e o contorno são de cada peça (desenhados por quem pediu)
         e.tintBrush.Color(Col(0, 0, 0, 0));
         e.sheen.IsVisible(false);
@@ -367,11 +472,12 @@ void Apply(Entry& e) {
         // Sem o vidro real (captura de janelas indisponível: VM, área remota) e com uma peça só do tamanho da
         // janela (alertas, progresso): o fosco ganha os cantos e a tinta da peça. Sem isto era um retângulo
         // reto e sem tinta (visto na VM em 11/11/2026).
-        if (!e.real && e.pieces.size() == 1 && !e.pieces[0].goo) {
+        if (!e.real && e.pieces.size() == 1 && !e.pieces[0].goo && !e.pieces[0].notch) {
             const auto& p = e.pieces[0];
             if (p.r.left <= 1 && p.r.top <= 1 && p.r.right >= e.w - 1 && p.r.bottom >= e.h - 1) {
                 e.geo.CornerRadius({ p.radius, p.radius });
                 D2D1_COLOR_F pt = backdrop::AdjustTint(e.pieceTint);
+                if(e.pieceFrost>0)pt.a=std::max(pt.a,e.pieceTint.a*std::min(1.f,PieceTintFloor(e.pieceFrost)+0.6f*g_style.tintK));
                 e.tintBrush.Color(Col(pt.r, pt.g, pt.b, pt.a));
             } else PecasSemReal(e, true);
         } else if (!e.real && !std::any_of(e.pieces.begin(), e.pieces.end(), [](const backdrop::Piece& p) { return p.goo; })) PecasSemReal(e, true);
@@ -388,7 +494,7 @@ void Apply(Entry& e) {
     // no resto (Dock ampliando, painel crescendo) só as geometrias acompanham o tamanho
     bool clear = !st.tinted;
     wchar_t key[160];
-    swprintf_s(key, L"%d%d%d%.2f%.2f%.2f", (int)dark, (int)clear, (int)st.real, k, std::round(band * 2) / 2, px);
+    swprintf_s(key, L"%d%d%d%.2f%.2f%.2f", (int)dark, (int)clear, (int)e.real, k, std::round(band * 2) / 2, px);
     if (e.rimKey != key) {
         e.rimKey = key;
         // Tahoe (capturas da Apple): sem reflexo branco no alto; a borda é só um fio de luz fino e fraco
@@ -410,18 +516,20 @@ void Apply(Entry& e) {
         };
         // borda escura bem fina por fora
         // vidro real: a borda da Apple é só luz (sem contorno escuro); no fosco, o contorno ajuda a separar
-        add(0.5f * px, 1 * px, g_comp.CreateColorBrush(Col(0, 0, 0, st.real ? (dark ? 0.18f : 0.03f) : (dark ? 0.38f : 0.10f))));
-        // fio de luz: um pouco mais claro em cima e embaixo, quase some dos lados (borda do Dock do Tahoe)
-        auto spec = g_comp.CreateLinearGradientBrush();
-        spec.StartPoint({ 0, 0 });
-        spec.EndPoint({ 0, 1 });
-        float hi = dark ? 0.24f : 0.42f, lo = dark ? 0.06f : 0.12f;
-        if (st.real) { hi *= 0.3f; lo *= 0.3f; }  // o vidro real já desenha o brilho especular (SpecFor)
-        AddStop(spec, 0.00f, Col(1, 1, 1, hi));
-        AddStop(spec, 0.35f, Col(1, 1, 1, lo));
-        AddStop(spec, 0.65f, Col(1, 1, 1, lo));
-        AddStop(spec, 1.00f, Col(1, 1, 1, hi * 0.75f));
-        add(0.5f * px, 1.0f * px, spec);
+        add(0.5f * px, 1 * px, g_comp.CreateColorBrush(Col(0, 0, 0, e.real ? (dark ? 0.12f : 0.04f) : (dark ? 0.38f : 0.10f))));
+        // When real glass is active, SpecFor() renders the full directional -45°/+135° 3D bevel specular;
+        // do not overlay a second vertical top/bottom line that fills in the perpendicular dead zones.
+        if (!e.real) {
+            auto spec = g_comp.CreateLinearGradientBrush();
+            spec.StartPoint({ 0, 0 });
+            spec.EndPoint({ 1, 1 });
+            float hi = dark ? 0.34f : 0.48f, lo = dark ? 0.02f : 0.04f;
+            AddStop(spec, 0.00f, Col(1, 1, 1, hi));
+            AddStop(spec, 0.38f, Col(1, 1, 1, lo));
+            AddStop(spec, 0.62f, Col(1, 1, 1, lo));
+            AddStop(spec, 1.00f, Col(1, 1, 1, hi * 0.72f));
+            add(0.5f * px, 1.0f * px, spec);
+        }
         // halo interno: a luz que a lente concentra na borda, mais forte em cima, some para o centro
         const int GLOW = 0;  // sem halo interno (a referência não tem)
         float gw = band / GLOW;
@@ -479,6 +587,9 @@ UINT texW, texH;
 RECT mon{};                // tela principal (px)
 HWND msgWnd;
 bool showInCapture;        // a Captura de Tela pediu as peças visíveis
+std::atomic<bool> refreshDirty{true};
+std::atomic<bool> opening{false};
+HWND preparing=nullptr; // only during a synchronous first-frame composition
 std::atomic<bool> capDirty{ false };  // chegou quadro novo ou janela mexeu: montar o fundo de novo
 // janela mexeu/mudou de ordem, peça nova: monta e redesenha todas as áreas. Só quadro novo de uma janela:
 // só as áreas (e as peças) que ficam na frente dela
@@ -511,6 +622,12 @@ std::map<std::wstring, int> st_frameBy;               // quadros por classe de j
 // mudando (Lively: ~58 quadros/s, o tempo todo) remonta o vidro a 30/s, não a 60: o vidro parado sobre um papel de
 // parede animado custava uma montagem a cada quadro da tela e roubava a fluidez das animações
 std::atomic<bool> st_nonDesk{ true };
+// Issue #276: com um papel de parede animado (Wallpaper Engine) a placa de vídeo fica ocupada, e cada montagem do
+// vidro real esperava por ela: 6 travadas de mais de 1 s em 4 min (até 5 s; medido por quem reportou). Quando só o
+// papel de parede mudou, o ritmo se ajusta sozinho: a montagem demorou, a próxima espera mais (até 1 s); voltou a
+// ser rápida, o ritmo sobe de novo até 30/s. Janela mexendo ou conteúdo de app atrás do vidro seguem a 60/s.
+double g_papelGap = 33;     // ms entre montagens quando só o papel de parede mudou
+bool g_pollSoPapel = false; // a montagem pedida agora é só pelo papel de parede
 std::mutex st_mx;
 void Dump();
 double CapturasMb(size_t& n);  // memória de vídeo segura pelas capturas (2 quadros por janela)
@@ -545,30 +662,27 @@ LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         posted = false;
         // janela mexendo: até 60 por segundo; só conteúdo mudando (vídeo, texto rolando atrás do Dock): também até 60 (30 deixava o vidro atrasado)
         // (frameDirty, ver Poll)
-        if (w == 1) frameDirty = true; else capDirty = true;
+        if (w == 1) frameDirty = true; else {capDirty = true;refreshDirty=true;}
         static double last = 0;
-        bool soPapel = w == 1 && !capDirty && !st_nonDesk.load();  // só o papel de parede animado: 30 por segundo
-        double gap = soPapel ? 33.0 : 15.5;
-        if (anim::Now() - last >= gap) { last = anim::Now(); st_nonDesk = false; Poll(w != 1); }
-        else SetTimer(h, T_RG + 1, soPapel ? 33 : 16, nullptr);  // cedo demais: monta no próximo tique (uma vez só)
+        bool soPapel = w == 1 && !capDirty && !st_nonDesk.load();  // só o papel de parede animado: até 30 por segundo
+        double gap = soPapel ? g_papelGap : 15.5;
+        if (anim::Now() - last >= gap) { last = anim::Now(); g_pollSoPapel = soPapel; st_nonDesk = false; Poll(w != 1); }
+        else SetTimer(h, T_RG + 1, soPapel ? (UINT)g_papelGap : 16, nullptr);  // cedo demais: monta no próximo tique (uma vez só)
         return 0;
     }
     // o que ficou pendente; o temporizador só existe enquanto há algo (antes acordava 60 vezes/s sempre)
     if (m == WM_TIMER && w == T_RG + 1) {
         KillTimer(h, T_RG + 1);
+        g_pollSoPapel = !capDirty && !st_nonDesk.load();
         st_nonDesk = false;
         Poll(false);
-        if (frameDirty || capDirty) SetTimer(h, T_RG + 1, 16, nullptr);
+        if (frameDirty || capDirty || refreshDirty) SetTimer(h, T_RG + 1, g_pollSoPapel && !capDirty && !refreshDirty ? (UINT)g_papelGap : 16, nullptr);
         return 0;
     }
     if (m == WM_TIMER && w == T_RG && g_busy) return 0;
     if (m == WM_TIMER && w == T_RG) {  // rede de segurança: janelas que se moveram sem aviso; janelas novas do Shell
-        if (semCaptura && active) {
-            Log(L"vidro real: nenhuma janela pôde ser capturada (fundo preto); voltando ao vidro fosco até o Shell reiniciar");
-            g_style.real = false;
-            SetActive(false);
-            return 0;
-        }
+        // Keep the capture worker alive during temporary failures. Each failed HWND
+        // already has a 5-second retry cooldown; show frosted glass while probing.
         static int tick = 0;
         if (tick++ % 8 == 0) ApplyAffinity();  // ~2 s (as janelas novas do Shell são raras)
         if (tick % 40 == 0) {  // a cada 10 s: o que o vidro fez (diagnóstico de CPU)
@@ -742,7 +856,12 @@ std::shared_ptr<WinCap> StartCap(HWND h) {
         });
         c->session.StartCapture();
         return c;
+    } catch (winrt::hresult_error const& e) {
+        wchar_t cl[64]={}; GetClassNameW(h,cl,64);
+        Log(L"vidro real: WGC %ls HRESULT=0x%08X %ls",cl,(unsigned)e.code(),e.message().c_str());
+        return nullptr;
     } catch (...) {
+        Log(L"vidro real: WGC unexpected exception");
         return nullptr;
     }
 }
@@ -762,37 +881,29 @@ std::vector<HWND> pending;
 
 winrt::com_ptr<ID2D1Bitmap1> g_papel;  // o papel de parede da mesa, por baixo do fundo (issue #31; Compose)
 std::vector<RECT> GlassAreas();
+bool wasReady=false;
+glasshealth::State captureHealth;
+std::vector<HWND> wantedApps; // may include warm/off-glass windows; classify against the current regions
+bool DesktopSource(HWND h){
+ wchar_t cl[64]{};GetClassNameW(h,cl,64);
+ return !wcscmp(cl,L"SequoiaMesa")||!wcscmp(cl,L"Progman")||!wcscmp(cl,L"WorkerW")||
+        !wcscmp(cl,L"Shell_TrayWnd")||!wcscmp(cl,L"Shell_SecondaryTrayWnd");
+}
 bool capJaFuncionou = false;  // alguma montagem já teve janela com quadro (a captura funciona neste PC)
-bool appRecusada = false;     // a captura de uma janela de app (não a mesa nem a barra do Windows) foi recusada
 
 void RefreshWindows() {
-    {   // sem captura nenhuma (todas recusadas, nenhuma aberta) por 3 s: também desiste
-        // Com o papel de parede por baixo (g_papel) o fundo não fica preto: logo ao iniciar, sem app aberto, as únicas
-        // janelas são a mesa e a barra do Windows (recusadas sempre), e o vidro desistia até reiniciar num PC em que a
-        // captura funciona (issue #52, GTX 1080 Ti). Aí espera uma janela de app de verdade ser recusada.
-        static DWORD semCaps = 0;
-        if (!caps.empty() || capFailed.empty() || (g_papel && !appRecusada)) semCaps = 0;
-        else if (!semCaps) semCaps = GetTickCount();
-        else if (GetTickCount() - semCaps > 3000 && !capJaFuncionou) semCaptura = true;
-    }
     std::vector<std::pair<HWND, std::shared_ptr<WinCap>>> got;
     { std::lock_guard<std::mutex> lk(readyMx); got.swap(ready); }
     for (auto& [h, c] : got) {
         pending.erase(std::remove(pending.begin(), pending.end(), h), pending.end());
         if (!c) {
             if (!capFailed.count(h)) { wchar_t cl[64] = {}; GetClassNameW(h, cl, 64); Log(L"vidro real: captura recusada para %ls", cl); }
-            {   // a mesa (o papel de parede) é o fundo de quase tudo: sem ela o vidro fica preto onde não há janela atrás
-                wchar_t cl[64] = {}; GetClassNameW(h, cl, 64);
-                if (wcscmp(cl, L"SequoiaMesa") && wcscmp(cl, L"Progman") && wcscmp(cl, L"WorkerW") && wcscmp(cl, L"Shell_TrayWnd") &&
-                    wcscmp(cl, L"Shell_SecondaryTrayWnd")) appRecusada = true;
-                if (!capJaFuncionou && !g_papel && (!wcscmp(cl, L"SequoiaMesa") || !wcscmp(cl, L"Progman") || !wcscmp(cl, L"WorkerW"))) semCaptura = true;
-            }
             capFailed[h] = GetTickCount();
         }
     }
     std::vector<HWND> want;
-    bool anyGlass = false;
-    for (auto& [hh, e] : g_entries) if (e.real && IsWindowVisible(e.hwnd)) { anyGlass = true; break; }
+    bool anyGlass = preparing!=nullptr;
+    for (auto& [hh, e] : g_entries) if (!e.menuHost && e.hasSet && e.w>=1 && e.h>=1 && IsWindowVisible(e.hwnd)) { anyGlass = true; break; }
     if (anyGlass) {
         // Cada captura segura 2 quadros do tamanho da janela na memória de vídeo (numa tela 3440x1440, ~40 MB por janela
         // maximizada; com 10 janelas, ~400 MB, que no vídeo integrado saem da RAM). As 6 de cima ficam sempre (o Alt+Tab traz
@@ -804,6 +915,13 @@ void RefreshWindows() {
         EnumWindows([](HWND h, LPARAM lp) -> BOOL {
             auto* cx = (Ctx*)lp;
             if (!IsWindowVisible(h) || IsIconic(h) || Cloaked(h)) return TRUE;
+            wchar_t cls[48]{};GetClassNameW(h,cls,48);
+            // An external-process WacOS popup is not an application background.
+            // Never feed menu pixels (including a fading popup) into another glass surface.
+            if(menubackdrop::Exclude(cls))return TRUE;
+            // Explorer's transient desktop switcher is not backdrop content.
+            // The installed trace records WGC rejecting this class mid-slide.
+            if(!wcscmp(cls,L"VirtualDesktopHotkeySwitcher"))return TRUE;
             DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
             // papel de parede animado (Lively...): a nossa mesa ficou transparente (só os ícones) e o papel de
             // parede é uma janela dentro da mesa do Windows (Progman), logo abaixo. O vidro pega as duas: a Progman
@@ -818,6 +936,9 @@ void RefreshWindows() {
                 wchar_t c[32] = {}; GetClassNameW(h, c, 32);
                 if (wcscmp(c, L"SequoiaMesa")) return TRUE;
                 mesa = true;
+                // Static desktop already has a CPU wallpaper snapshot. WGC rejects this surface
+                // on this device; avoid retrying it forever. Layered/live wallpaper stays supported.
+                if(!(GetWindowLongPtrW(h,GWL_EXSTYLE)&WS_EX_LAYERED))return FALSE;
             }
             if (cx->out->size() >= 10 && !mesa) return TRUE;  // cheio: só falta a mesa, que fica sempre (embaixo de tudo)
             // camadas transparentes por cima de tudo (sombras de janelas, o overlay da NVIDIA): não são conteúdo
@@ -850,7 +971,25 @@ void RefreshWindows() {
         }, (LPARAM)&cx);
         DeleteObject(cx.covered); DeleteObject(cx.tmp); DeleteObject(cx.screen);
         std::reverse(want.begin(), want.end());
+    }else{
+        // Keep only one foreground application warm, never the entire desktop stack.
+        static HWND lastWarm=nullptr;
+        HWND fg=GetAncestor(GetForegroundWindow(),GA_ROOT);DWORD pid=0;
+        GetWindowThreadProcessId(fg,&pid);
+        wchar_t cls[48]{};GetClassNameW(fg,cls,48);
+        if(pid&&pid!=GetCurrentProcessId()&&!apps::IsShellWindow(fg)&&!menubackdrop::Exclude(cls))lastWarm=fg;
+        HWND h=lastWarm;RECT r{},clip{};DWORD affinity=0;
+        wchar_t warmCls[48]{};GetClassNameW(h,warmCls,48);
+        if(h&&!menubackdrop::Exclude(warmCls)&&IsWindow(h)&&IsWindowVisible(h)&&!IsIconic(h)&&!Cloaked(h)&&!IsHungAppWindow(h)&&
+            !(GetWindowLongPtrW(h,GWL_EXSTYLE)&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT))&&
+            (!GetWindowDisplayAffinity(h,&affinity)||!affinity)){
+            r=Bounds(h);
+            if(IntersectRect(&clip,&r,&mon)&&r.right-r.left>=64&&r.bottom-r.top>=64&&
+               (uint64_t)(r.right-r.left)*(r.bottom-r.top)<=3840ull*2160)want.push_back(h);
+        }
     }
+    wantedApps.clear();
+    for(HWND h:want)if(!DesktopSource(h))wantedApps.push_back(h);
     bool changed = false;
     std::vector<std::shared_ptr<WinCap>> next;
     std::vector<HWND> toStart;
@@ -860,12 +999,15 @@ void RefreshWindows() {
         if (!c) for (auto& [gh, gc] : got) if (gh == h && gc) { c = gc; changed = true; break; }
         if (!c) {
             auto f = capFailed.find(h);
-            bool failedRecently = f != capFailed.end() && GetTickCount() - f->second < 5000;
-            if (!failedRecently && std::find(pending.begin(), pending.end(), h) == pending.end()) { pending.push_back(h); toStart.push_back(h); }
+            wchar_t cl[64]={};GetClassNameW(h,cl,64);
+            bool desktop=!wcscmp(cl,L"SequoiaMesa")||!wcscmp(cl,L"Progman")||!wcscmp(cl,L"WorkerW")||!wcscmp(cl,L"Shell_TrayWnd")||!wcscmp(cl,L"Shell_SecondaryTrayWnd");
+            bool failedRecently = f != capFailed.end() && GetTickCount() - f->second < (desktop?60000:5000);
+            if (!opening && !failedRecently && std::find(pending.begin(), pending.end(), h) == pending.end()) { pending.push_back(h); toStart.push_back(h); }
             continue;
         }
         RECT wr; GetWindowRect(h, &wr);
         if (!EqualRect(&wr, &c->rect)) changed = true;  // mexeu (sem quadro novo: o conteúdo é o mesmo)
+        if(!anyGlass)c->relevant=false;
         next.push_back(c);
     }
     for (auto& [gh, gc] : got) if (gc && std::find(next.begin(), next.end(), gc) == next.end()) gc->Close();  // não precisa mais
@@ -875,13 +1017,18 @@ void RefreshWindows() {
     if (changed) { capDirty = true; allDirty = true; }
     if (capFailed.size() > 256) capFailed.clear();
     if (!toStart.empty()) {
+        std::reverse(toStart.begin(),toStart.end()); // foreground first, composition order unchanged
+        opening=true;
         std::thread([toStart] {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             for (HWND h : toStart) {
                 auto c = StartCap(h);
                 { std::lock_guard<std::mutex> lk(readyMx); ready.emplace_back(h, c); }
+                refreshDirty=true;
                 if (!posted.exchange(true)) PostMessageW(msgWnd, WM_RG_FRAME, 0, 0);
             }
+            opening=false;refreshDirty=true;
+            if(!posted.exchange(true))PostMessageW(msgWnd,WM_RG_FRAME,0,0);
             winrt::uninit_apartment();
         }).detach();
     }
@@ -928,14 +1075,19 @@ LONG MarginFor(const Entry& e, const RECT& r) {
     }
     const float k = std::clamp(g_style.refraction, 0.f, 1.f);
     const float dmax = std::min(H * 0.8f, 60 * px) * (0.4f + 1.0f * k);
-    const float sigma = std::max(0.6f + 11.f * g_style.tintK, e.pieceFrost) * px;
+    float sigma = OpticalBlur(e.pieceFrost) * px;
+    wchar_t cls[40]{};GetClassNameW(e.hwnd,cls,40);
+    if(g_style.liquid&&!g_style.golden&&!wcscmp(cls,L"ShellNotificacoesFundo")){
+        sigma=std::max(sigma,8.5f*px);
+        return std::clamp((LONG)std::ceil(3*sigma+(9.f+10.f*k)*px+4),8L,112L);
+    }
     return std::clamp((LONG)std::ceil(3 * sigma + dmax + 4), (LONG)8, COMPOSE_MARGIN);
 }
 std::vector<RECT> GlassAreas() {
     std::vector<RECT> v;
     RECT all{ 0, 0, (LONG)texW, (LONG)texH };
     for (auto& [hh, e] : g_entries) {
-        if (!e.real || !IsWindowVisible(e.hwnd) || CoveredByFullscreen(e.hwnd)) continue;
+        if (e.menuHost || !e.hasSet || e.w<1 || e.h<1 || (!IsWindowVisible(e.hwnd)&&e.hwnd!=preparing) || CoveredByFullscreen(e.hwnd)) continue;
         RECT r; GetWindowRect(e.hwnd, &r);
         OffsetRect(&r, -mon.left, -mon.top);
         const LONG mg = MarginFor(e, r);
@@ -947,6 +1099,25 @@ std::vector<RECT> GlassAreas() {
     }
     return v;
 }
+// For capture health, a warm window touching only padding/gutters is not a
+// required source. Sampling margins remain unchanged for the optical renderer.
+std::vector<RECT> GlassContentAreas() {
+    std::vector<RECT> result;
+    const RECT screenRect{0,0,(LONG)texW,(LONG)texH};
+    for (auto& [hh,e] : g_entries) {
+        if(e.menuHost||!e.hasSet||e.w<1||e.h<1||(!IsWindowVisible(e.hwnd)&&e.hwnd!=preparing)||CoveredByFullscreen(e.hwnd))continue;
+        RECT wr{}; if(!GetWindowRect(e.hwnd,&wr))continue;
+        OffsetRect(&wr,-mon.left,-mon.top);
+        auto add=[&](RECT r){RECT out{};if(IntersectRect(&out,&r,&screenRect))result.push_back(out);};
+        if(e.pieces.empty()) add(wr);
+        else for(const auto& pc:e.pieces) {
+            RECT r{wr.left+(LONG)std::floor(pc.r.left),wr.top+(LONG)std::floor(pc.r.top),
+                   wr.left+(LONG)std::ceil(pc.r.right),wr.top+(LONG)std::ceil(pc.r.bottom)};
+            RECT clipped{}; if(IntersectRect(&clipped,&r,&wr))add(clipped);
+        }
+    }
+    return result;
+}
 bool Inside(const RECT& r, const std::vector<RECT>& areas) {
     for (auto& a : areas) { RECT x; if (IntersectRect(&x, &r, &a) && EqualRect(&x, &r)) return true; }
     return false;
@@ -955,6 +1126,7 @@ bool Inside(const RECT& r, const std::vector<RECT>& areas) {
 bool Composed(HWND h) {
     RECT r; GetWindowRect(h, &r);
     OffsetRect(&r, -mon.left, -mon.top);
+    auto e=g_entries.find(h);if(e!=g_entries.end()){auto mg=MarginFor(e->second,r);InflateRect(&r,mg,mg);}
     RECT all{ 0, 0, (LONG)texW, (LONG)texH };
     IntersectRect(&r, &r, &all);
     return IsRectEmpty(&r) || Inside(r, composed);
@@ -970,16 +1142,17 @@ void PapelAtual() {
     std::vector<BYTE> px;
     void* key = g_papelKey;
     RECT tela{};
-    if (!mesa::Papel(key, w, h, tela, px)) { g_papel = nullptr; g_papelKey = nullptr; return; }
-    g_papelTela = tela;
-    if (key == g_papelKey && g_papel) return;
-    g_papel = nullptr;
+    if (!mesa::Papel(key, w, h, tela, px)) return; // retain last valid wallpaper during transient failure
+    if (key == g_papelKey && g_papel) {g_papelTela=tela;return;}
+    winrt::com_ptr<ID2D1Bitmap1> next;
     auto bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    if (SUCCEEDED(util->CreateBitmap(D2D1::SizeU(w, h), px.data(), w * 4, &bp, g_papel.put()))) {
+    if (SUCCEEDED(util->CreateBitmap(D2D1::SizeU(w, h), px.data(), w * 4, &bp, next.put()))) {
+        g_papel=std::move(next);
+        g_papelTela=tela;
         g_papelKey = key;
         allDirty = true;  // monta de novo com ele (nesta mesma montagem)
         Log(L"vidro real: papel de parede da mesa por baixo do fundo (%dx%d)", w, h);
-    } else g_papelKey = nullptr;
+    }
 }
 // 9 pontos do quadro da mesa (cópia mínima para a CPU): todos quase pretos = a captura veio preta
 bool QuadroPreto(ID3D11Texture2D* t, UINT w, UINT h) {
@@ -1009,7 +1182,10 @@ bool QuadroPreto(ID3D11Texture2D* t, UINT w, UINT h) {
 void Compose() {
     if (!target) return;
     std::vector<RECT> areas = GlassAreas();
-    composed = areas;
+    // Geometry changes (including shrinking/hiding the Dock or a panel) require
+    // a complete health sample. A region drawn last frame is not a new region.
+    if(areas.size()!=composed.size()||!std::equal(areas.begin(),areas.end(),composed.begin(),
+        [](const RECT&a,const RECT&b){return EqualRect(&a,&b)!=FALSE;}))allDirty=true;
     { std::lock_guard<std::mutex> lk(areasMx); areasSnap = areas; }
     for (auto& c : caps) {  // quem está atrás de alguma peça: só o quadro novo dessas monta o fundo de novo
         RECT b = Bounds(c->h), x;
@@ -1018,7 +1194,7 @@ void Compose() {
         for (auto& a : areas) if (IntersectRect(&x, &b, &a)) { rel = true; break; }
         c->relevant = rel;
     }
-    if (areas.empty()) return;
+    if(areas.empty()){composed.clear();lastDirty.clear();captureHealth.NoSample();return;}
     if (!allDirty) {  // só quadros novos de janelas longe das peças: nada a montar (nem abrir o desenho)
         bool any = false;
         for (auto& c : caps) {
@@ -1037,7 +1213,22 @@ void Compose() {
     util->SetTransform(D2D1::Matrix3x2F::Identity());
     std::vector<winrt::com_ptr<ID2D1Bitmap1>> keep;
     PapelAtual();
-    bool all = allDirty.exchange(false);
+    bool all=allDirty.exchange(false);
+    bool needsApp=false,appDrawn=false,desktopDrawn=false;
+    const auto contentAreas=GlassContentAreas();
+    for(HWND h:wantedApps){
+        if(!IsWindow(h)||!IsWindowVisible(h)||IsIconic(h)||Cloaked(h))continue;
+        RECT r=Bounds(h);OffsetRect(&r,-mon.left,-mon.top);
+        if(glasshealth::Relevant(r,contentAreas)){needsApp=true;break;}
+    }
+    // A valid wallpaper is sufficient for glass regions not intersecting an app.
+    // Verify that the bitmap covers the regions, rather than just existing.
+    if(g_papel){
+        RECT paper=g_papelTela;OffsetRect(&paper,-mon.left,-mon.top);
+        desktopDrawn=std::all_of(areas.begin(),areas.end(),[&](const RECT&r){
+            return r.left>=paper.left&&r.top>=paper.top&&r.right<=paper.right&&r.bottom<=paper.bottom;
+        });
+    }
     lastDirty.clear();
     for (auto& area : areas) {
     if (!all) {  // só quadro novo: esta área só se alguma janela atrás dela mudou
@@ -1091,6 +1282,11 @@ void Compose() {
             util->DrawBitmap(bmp.get(), D2D1::RectF(x, y, x + cs.Width, y + cs.Height), 1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
                              D2D1::RectF(0, 0, (float)cs.Width, (float)cs.Height));
             keep.push_back(bmp);
+            if(DesktopSource(c->h))desktopDrawn=true;
+            else {
+                RECT content=wr; OffsetRect(&content,-mon.left,-mon.top);
+                if(glasshealth::Relevant(content,contentAreas))appDrawn=true;
+            }
             c->rect = wr;
         } catch (...) {}
     }
@@ -1098,17 +1294,21 @@ void Compose() {
     }
     for (auto& c : caps) c->fresh = false;
     HRESULT hr = util->EndDraw();
+    if(FAILED(hr)){
+        localgraphics::Report(hr);
+        composed.clear();lastDirty.clear();allDirty=true;capDirty=true;
+    }else if(all)composed=areas;
     util->SetTarget(nullptr);
-    {   // nenhuma janela entregou quadro (captura de janelas recusada: VM, área remota, política): o fundo do vidro
-        // ficaria PRETO (Dock, barra de menus e painéis pretos). Depois de 3 s assim, o vidro real desiste e volta o fosco.
-        static DWORD vazio = 0;
-        // Só desiste se a captura NUNCA funcionou: com ela já funcionando, um fundo vazio é passageiro (a Captura
-        // de Tela, um jogo em tela cheia ou o bloqueio cobrindo tudo) e antes desligava o vidro até reiniciar.
-        if (!keep.empty()) { vazio = 0; capJaFuncionou = true; }
-        else if (g_papel && !appRecusada) vazio = 0;  // o papel de parede está por baixo: o fundo não é preto (issue #52)
-        else if (!vazio) vazio = GetTickCount();
-        else if (GetTickCount() - vazio > 3000 && !capJaFuncionou) semCaptura = true;
-    }
+    // The former test used a global "wantNonDesktop" and this pass's keep list.
+    // A warm foreground window outside every glass area made a perfectly valid
+    // wallpaper-only composition fail, and a partial redraw could do the same.
+    // Only complete compositions may change capture readiness.
+    bool pendingBefore=captureHealth.pending,readyBefore=captureHealth.Ready();
+    captureHealth.Observe(GetTickCount64(),all,SUCCEEDED(hr),needsApp,appDrawn,desktopDrawn);
+    if(all&&(pendingBefore!=captureHealth.pending||readyBefore!=captureHealth.Ready()))
+        Log(L"glass health: areas=%zu relevantApp=%d appDrawn=%d desktopDrawn=%d pending=%d ready=%d hr=0x%08X",
+            areas.size(),needsApp,appDrawn,desktopDrawn,captureHealth.pending,captureHealth.Ready(),(unsigned)hr);
+    capJaFuncionou=captureHealth.ever;semCaptura=captureHealth.fallback;
     static size_t lastN = (size_t)-1;
     if (caps.size() != lastN || FAILED(hr)) {  // só quando muda o número de janelas (antes logava ~1,5 vez por segundo)
         lastN = caps.size();
@@ -1121,6 +1321,7 @@ void Compose() {
 void CALLBACK OnWinChange(HWINEVENTHOOK, DWORD ev, HWND h, LONG obj, LONG child, DWORD, DWORD) {
     if (!active || !h) return;
     if (ev != EVENT_SYSTEM_FOREGROUND && (obj != OBJID_WINDOW || child != CHILDID_SELF || GetAncestor(h, GA_ROOT) != h)) return;
+    refreshDirty=true;capDirty=true;allDirty=true;
     if (!posted.exchange(true)) PostMessageW(msgWnd, WM_RG_FRAME, 0, 0);
 }
 
@@ -1177,21 +1378,41 @@ void Poll(bool refresh) {
     static HWINEVENTHOOK ch = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER, nullptr, OnWinChange, 0, 0, WINEVENT_OUTOFCONTEXT | shell::SemProprio());
     static bool mv = (jogo::GanchoPosicao(OnWinChange, WINEVENT_OUTOFCONTEXT | shell::SemProprio()), true);  // sai no modo jogo (jogo.cpp)
     (void)fg; (void)ch; (void)mv;
-    if (g_busy) { capDirty = true; return; }  // chamada de dentro dela mesma: o temporizador pega depois
+    if(!active)return;
+    if (g_busy) { capDirty = true;if(refresh)refreshDirty=true; return; }  // chamada de dentro dela mesma: o temporizador pega depois
     g_busy = true;
     struct Done { ~Done() { g_busy = false; } } done;
     double t0 = anim::Now();
+    bool pendingRefresh=refreshDirty.exchange(false);
+    refresh=refresh||pendingRefresh;
     if (refresh) RefreshWindows();
-    {  // uma peça apareceu ou cresceu para fora da área montada
-        for (auto& a : GlassAreas()) if (!Inside(a, composed)) { capDirty = true; allDirty = true; break; }
+    {
+        auto areas=GlassAreas();
+        if(areas.size()!=composed.size()||!std::equal(areas.begin(),areas.end(),composed.begin(),
+            [](const RECT&a,const RECT&b){return EqualRect(&a,&b)!=FALSE;})){
+            capDirty=true;allDirty=true;
+        }
+    }
+    if(refresh&&(!capJaFuncionou||captureHealth.pending||semCaptura||caps.empty())){
+        static ULONGLONG lastIdleProbe=0;auto now=GetTickCount64();
+        if(now-lastIdleProbe>=1000){
+            lastIdleProbe=now;capDirty=true;allDirty=true;
+        }
     }
     bool go = capDirty.exchange(false);
-    if (!go && frameDirty && anim::Now() - lastFrameCompose >= 15) go = true;
+    const bool soPapel = !go && g_pollSoPapel;
+    if (!go && frameDirty && anim::Now() - lastFrameCompose >= (soPapel ? g_papelGap - 1 : 15)) go = true;
     if (!go) return;
     frameDirty = false;
     lastFrameCompose = anim::Now();
     st_composes++;
     Compose();
+    bool ready=capJaFuncionou&&!semCaptura;
+    if(ready!=wasReady) {
+        wasReady=ready;
+        Log(L"vidro real: %ls",ready?L"capture recovered; refraction restored":L"capture temporarily unavailable; frosted fallback with retries");
+        for(auto& [hh,e]:g_entries) { try { Apply(e); } catch(...) {} }
+    }
     for (auto& [hh, e] : g_entries) {
         if (!e.real || !IsWindowVisible(e.hwnd)) continue;
         RECT r; GetWindowRect(e.hwnd, &r);
@@ -1204,6 +1425,16 @@ void Poll(bool refresh) {
     double ms = anim::Now() - t0;
     st_msSoma += ms; st_msMax = std::max(st_msMax, ms);
     if (ms > 12 && slow++ < 20) Log(L"vidro real: montagem lenta, %.1f ms", ms);
+    if (soPapel) {  // issue #276: o ritmo do papel de parede animado segue o tempo da montagem
+        double antes = g_papelGap;
+        if (ms > 25) g_papelGap = std::min(1000.0, std::max(g_papelGap * 2, ms * 4));
+        else if (ms < 10) g_papelGap = std::max(33.0, g_papelGap * 0.85);
+        static DWORD ultimoLog = 0;
+        if ((antes < 200) != (g_papelGap < 200) && GetTickCount() - ultimoLog > 60000) {
+            ultimoLog = GetTickCount();
+            Log(L"vidro real: papel de parede animado %ls (montagem %.0f ms, uma a cada %.0f ms)", g_papelGap >= 200 ? L"em ritmo lento" : L"em ritmo normal", ms, g_papelGap);
+        }
+    } else if (ms > 250) g_papelGap = std::max(g_papelGap, 250.0);  // a placa está engasgada: o papel de parede espera
 }
 
 bool Init() {
@@ -1259,12 +1490,12 @@ bool Init() {
 
 bool semCaptura = false;  // a captura de janelas não funciona aqui: o vidro real fica desligado (senão tudo fica preto)
 void SetActive(bool on) {
-    if (on && semCaptura) return;
+    // A capture failure is recoverable; keep the worker available.
     if (on && !Init()) return;
     if (!ok || on == active) return;
     active = on;
     try {
-        if (on) { SetTimer(msgWnd, T_RG, 250, nullptr); SetTimer(msgWnd, T_RG + 1, 16, nullptr); }
+        if (on) { captureHealth={};composed.clear();wasReady=false; capJaFuncionou=false; semCaptura=false; capDirty=true; allDirty=true; SetTimer(msgWnd, T_RG, 250, nullptr); SetTimer(msgWnd, T_RG + 1, 16, nullptr); }
         else { KillTimer(msgWnd, T_RG); KillTimer(msgWnd, T_RG + 1); StopCaps(); }
     } catch (...) {}
     ApplyAffinity();
@@ -1307,21 +1538,23 @@ float SnellAt(float t) {
 // mais fraco (a luz que atravessa e volta), e dos lados quase some. Um fio nítido na beirada e um brilho suave
 // que entra um pouco no vidro (a curvatura). Branco pré-multiplicado, desenhado por cima da peça.
 std::map<std::wstring, ID2D1Bitmap*> specs;
-ID2D1Bitmap* SpecFor(int w, int h, float rad, float px, bool dark) {
+ID2D1Bitmap* SpecFor(int w, int h, float rad, float px, bool dark,int material=0) {
     wchar_t key[96];
-    swprintf_s(key, L"%d|%d|%.1f|%.2f|%d", w, h, rad, px, (int)dark);
+    swprintf_s(key, L"%d|%d|%.1f|%.2f|%d|%d", w, h, rad, px, (int)dark,material);
     auto it = specs.find(key);
     if (it != specs.end()) return it->second;
     if (specs.size() > 48) { for (auto& [k, b] : specs) if (b) b->Release(); specs.clear(); }
     std::vector<UINT32> out((size_t)w * h);
     float hx = w / 2.f, hy = h / 2.f, r = std::min({ rad, hx, hy });
-    // fio fino como o do Dock real do macOS 26 (print do usuário, 16/11/2026): antes o brilho entrava até 12 px no
-    // vidro e a borda parecia uma linha grossa; agora no máximo 4 px, e bem mais fraco
-    float band = std::clamp(std::min(w, h) * 0.08f, 2 * px, 6 * px);
-    // a luz vem de cima (Dock real do macOS 26 sobre preto, 16/11/2026: fio 78 em cima, 91 embaixo, ~13 dos lados;
-    // antes vinha da diagonal e acendia o lado esquerdo)
-    const float Lx = 0.f, Ly = -1.f;
-    float gain = dark ? 0.80f : 0.85f;
+    // 3D curved glass wall thickness band: sharp ~1px outer chamfer peak + soft 2-4px directional inward leak.
+    float band = std::clamp(std::min(w, h) * 0.10f, 3.f * px, 8.f * px);
+    // Diagonal -45 deg key light (top-left) + +135 deg exit catchlight (bottom-right),
+    // fading smoothly along straight edges and dissolving to near-zero at perpendicular dead zones.
+    const float Lx = -0.70710678f, Ly = -0.70710678f;
+    float gain = dark ? 0.78f : 0.84f;
+    if (material == 1) gain = dark ? 0.92f : 0.96f;
+    else if (material == 2) gain = 0.54f;
+    const float amb = (material == 1) ? 0.04f : 0.03f;
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             float px_ = x + 0.5f - hx, py = y + 0.5f - hy;
@@ -1340,11 +1573,21 @@ ID2D1Bitmap* SpecFor(int w, int h, float rad, float px, bool dark) {
             if (cov <= 0) continue;
             float d = std::max(0.f, -sdf);
             if (d > band) continue;
-            float soft = 1 - d / band; soft *= soft * soft;
-            float edge = 0.8f * std::exp(-d / (0.55f * px)) + 0.16f * soft;
+            // Combine surface-normal alignment with positional corner focus along the -45°/+135° light axis
+            // so wide pills/bars/widgets peak at top-left & bottom-right shoulders and taper cleanly along straight sides.
             float a = nx * Lx + ny * Ly;
-            float ang = 0.04f + 0.85f * std::pow(std::max(a, 0.f), 2.f) + 1.0f * std::pow(std::max(-a, 0.f), 2.f);  // embaixo um pouco mais forte, como no Mac
-            float al = std::clamp(cov * edge * ang * gain, 0.f, 1.f);
+            float ux = px_ / std::max(1.f, hx), uy = py / std::max(1.f, hy);
+            float pos = (ux * Lx + uy * Ly) * 0.70710678f;  // +1 at top-left, 0 on off-diagonal, -1 at bottom-right
+            float posKey = std::pow(std::clamp((pos + 0.35f) / 1.15f, 0.f, 1.f), 1.35f);
+            float posFill = std::pow(std::clamp((-pos + 0.35f) / 1.15f, 0.f, 1.f), 1.35f);
+            float keyLobe = std::pow(std::max(a, 0.f), 2.2f) * (0.28f + 0.72f * posKey);
+            float fillLobe = std::pow(std::max(-a, 0.f), 2.2f) * (0.28f + 0.72f * posFill);
+            float dir = keyLobe + (material == 1 ? 0.76f : 0.70f) * fillLobe;
+            // Sharp outer chamfer (~1px) + directional inward glass-thickness leak (2-4px, only where light strikes)
+            float chamfer = std::exp(-d / (0.55f * px));
+            float leak = std::exp(-d / (2.35f * px));
+            float intensity = chamfer * (amb + 0.96f * dir) + leak * ((material == 2 ? 0.14f : 0.20f) * std::pow(std::clamp(dir, 0.f, 1.f), 1.15f));
+            float al = std::clamp(cov * intensity * gain, 0.f, 1.f);
             BYTE v = (BYTE)std::lround(al * 255);
             out[(size_t)y * w + x] = ((UINT32)v << 24) | ((UINT32)v << 16) | ((UINT32)v << 8) | v;
         }
@@ -1355,9 +1598,9 @@ ID2D1Bitmap* SpecFor(int w, int h, float rad, float px, bool dark) {
     return b;
 }
 
-ID2D1Bitmap* MapFor(int w, int h, float rad, float bezel, float dmax, float scale) {
+ID2D1Bitmap* MapFor(int w, int h, float rad, float bezel, float dmax, float scale,int material=0) {
     wchar_t key[96];
-    swprintf_s(key, L"%d|%d|%.1f|%.1f|%.1f", w, h, rad, bezel, dmax);
+    swprintf_s(key, L"%d|%d|%.1f|%.1f|%.1f|%d", w, h, rad, bezel, dmax,material);
     auto it = maps.find(key);
     if (it != maps.end()) return it->second;
     if (maps.size() > 64) { for (auto& [k, b] : maps) if (b) b->Release(); maps.clear(); }
@@ -1378,7 +1621,15 @@ ID2D1Bitmap* MapFor(int w, int h, float rad, float bezel, float dmax, float scal
             if (px_ < 0) nx = -nx;
             if (py < 0) ny = -ny;
             float t = std::clamp(-sdf / bezel, 0.f, 1.f);
-            float mag = dmax * SnellAt(t);
+            float response=SnellAt(t);
+            if(material){
+                // Blend the Snell response with a broad smooth shoulder:
+                // nonzero displacement across the optical edge, zero in the center.
+                float u=1.f-t;
+                float shoulder=u*u*(3.f-2.f*u);
+                response=material==1?.55f*response+.45f*shoulder:.72f*response+.28f*shoulder;
+            }
+            float mag = dmax * response;
             float dx = -nx * mag, dy = -ny * mag;  // lê para dentro
             BYTE R = (BYTE)std::clamp((int)std::lround((0.5f + dx / scale) * 255), 0, 255);
             BYTE G = (BYTE)std::clamp((int)std::lround((0.5f + dy / scale) * 255), 0, 255);
@@ -1394,7 +1645,7 @@ ID2D1Bitmap* MapFor(int w, int h, float rad, float bezel, float dmax, float scal
 // Desenha uma peça: a tela atrás de [sx, sy, sx + w, sy + h] (px da tela capturada) em (ox, oy) do dc
 // Os efeitos do vidro ficam guardados (por contexto de desenho) em vez de criados a cada peça a cada quadro: eram 5
 // (10 com a aberração cromática) por peça, ~60 vezes por segundo com uma janela mudando atrás do vidro (17/11/2026)
-struct FxCache { ID2D1DeviceContext* dc = nullptr; ID2D1Effect* e[10]{}; } g_fx;
+struct FxCache { ID2D1DeviceContext* dc = nullptr; ID2D1Effect* e[11]{}; } g_fx;
 ID2D1Effect* Fx(ID2D1DeviceContext* dc, int i, REFCLSID id) {
     if (g_fx.dc != dc) {
         for (auto& e : g_fx.e) if (e) { e->Release(); e = nullptr; }
@@ -1405,7 +1656,9 @@ ID2D1Effect* Fx(ID2D1DeviceContext* dc, int i, REFCLSID id) {
     return g_fx.e[i];
 }
 
-void DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, float w, float h, float rad, float px, D2D1_COLOR_F tint, bool withTint, float minFrost = 0) {
+// Existing renderer, with restrained optical profiles for Tahoe's controls, Dock, and readable banners.
+enum class OpticalProfile { Default, Control, Notification, ContextMenu, Dock };
+bool DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, float w, float h, float rad, float px, D2D1_COLOR_F tint, bool withTint, float minFrost = 0,bool menuMaterial=false,ID2D1Bitmap* source=nullptr,OpticalProfile profile=OpticalProfile::Default) {
     const auto& st = g_style;
     float k = std::clamp(st.refraction, 0.f, 1.f);
     // Filtro glassBackground do macOS 26 (guia macOS26-Theme-Reference, seção 29, lido da árvore de camadas):
@@ -1415,32 +1668,109 @@ void DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, f
     float H = std::min(w, h);
     float bezel = std::clamp(H * 0.25f, 4 * px, 20 * px);
     float dmax = std::min(H * 0.8f, 60 * px) * (0.4f + 1.0f * k);
+    // Menu refraction is deliberately restrained and achromatic. Preserve the
+    // sampled application color instead of amplifying saturation or fringes.
+    if(menuMaterial){bezel=std::min(bezel,10*px);dmax=std::min(dmax,(8.f+12.f*k)*px);}
+    if(profile==OpticalProfile::ContextMenu){bezel=std::min(7.f*px,H*.18f);dmax=(7.f+9.f*k)*px;}
+    const bool slider=profile==OpticalProfile::Control&&w/h>3.5f&&h/px>=48.f;
+    if(profile==OpticalProfile::Control){
+        // Clear material: preserve the Dock's refractive perimeter, with
+        // a short optical band appropriate for independent small controls.
+        bezel=std::clamp(H*.24f,5.f*px,18.f*px);
+        dmax=std::min(H*.72f,46.f*px)*(.45f+.85f*k);
+    }
+    if(profile==OpticalProfile::Notification){bezel=std::min(bezel,12.f*px);dmax=std::min(dmax,(9.f+10.f*k)*px);}
     float scale = 2 * dmax + 2;
+    bool refracted=false;
+    auto* input=source?source:screen;
     // Transparência (vidro_tinta): 0 = quase nítido, 0,5 = o do Tahoe, 1 = bem fosco
     // macOS 27 Golden Gate: mesmo no mínimo o vidro continua fosco (o controle vai de "quase transparente" a opaco;
     // vídeo do MacVince e capturas do 512 Pixels: o fundo sempre aparece bem desfocado)
-    float sigma = std::max(0.6f + 11.f * st.tintK, minFrost) * px;
+    float sigma = OpticalBlur(menuMaterial?std::min(minFrost,6.f):minFrost) * px;
+    if(profile==OpticalProfile::Notification)sigma=std::max(sigma,8.5f*px);
+    if(profile==OpticalProfile::ContextMenu)sigma=std::max(sigma,5.5f*px);
+    if(profile==OpticalProfile::Control)sigma=std::max(sigma,(slider?3.8f:4.2f)*px);
+    if(profile==OpticalProfile::Dock)sigma=std::clamp(sigma*0.62f,2.6f*px,6.2f*px);
     float m = 3 * sigma + dmax + 2;
     ID2D1Effect *crop = Fx(dc, 0, CLSID_D2D1Crop), *blur = Fx(dc, 1, CLSID_D2D1GaussianBlur), *sat = Fx(dc, 2, CLSID_D2D1Saturation),
-                *disp = Fx(dc, 3, CLSID_D2D1DisplacementMap), *mapT = Fx(dc, 4, CLSID_D2D12DAffineTransform);
+                *disp = Fx(dc, 3, CLSID_D2D1DisplacementMap), *mapT = Fx(dc, 4, CLSID_D2D12DAffineTransform),
+                *tone = Fx(dc, 10, CLSID_D2D1ColorMatrix);
     // o mapa só depende da distância até a borda: num painel crescendo (Spotlight digitando), um mapa por degrau de
     // 32 px esticado até o tamanho exato (diferença invisível) em vez de um mapa novo (~5 ms) a cada quadro
     const int STEP = 32;
     int mw = (int)std::ceil(w), mh = (int)std::ceil(h);
     int qw = mw > 2 * STEP ? (mw + STEP - 1) / STEP * STEP : mw, qh = mh > 2 * STEP ? (mh + STEP - 1) / STEP * STEP : mh;
-    ID2D1Bitmap* map = MapFor(qw, qh, rad, bezel, dmax, scale);
-    if (crop && blur && sat && disp && mapT && map) {
-        crop->SetInput(0, screen);
+    // Fixed CC modules use their true optical dimensions, not a stretched
+    // larger SDF whose rim would be detached from the visible boundary.
+    if(profile==OpticalProfile::Control&&w/px<=310.f&&h/px<=160.f){qw=mw;qh=mh;}
+    const int material=profile==OpticalProfile::Control?1:(profile==OpticalProfile::Notification||profile==OpticalProfile::ContextMenu)?2:0;
+    ID2D1Bitmap* map = MapFor(qw, qh, rad, bezel, dmax, scale,material);
+    if (input && crop && blur && sat && disp && mapT && map) {
+        crop->SetInput(0, input);
+        refracted=true;
         crop->SetValue(D2D1_CROP_PROP_RECT, D2D1::Vector4F(sx - m, sy - m, sx + w + m, sy + h + m));
         crop->SetValue(D2D1_CROP_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
         blur->SetInputEffect(0, crop);
         blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, std::max(0.01f, sigma));
         blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
         sat->SetInputEffect(0, blur);
-        sat->SetValue(D2D1_SATURATION_PROP_SATURATION, 1.8f);  // "saturate(180%)"
+        sat->SetValue(D2D1_SATURATION_PROP_SATURATION, menuMaterial ? (profile==OpticalProfile::ContextMenu?1.13f:1.f) : profile==OpticalProfile::Control ? 1.58f : profile==OpticalProfile::Notification ? 1.10f : st.golden ? 1.35f + .45f*st.tintK : 1.72f);
+        // Apple glassBackground luminance compression (colorMatrix): preserve vivid wallpaper colors (0.68x + 0.09)
+        // while keeping pure #FFFFFF below ~0.76 so white controls stay legible and #000000 lifts softly.
+        ID2D1Effect* opticalSrc = sat;
+        if (tone && !menuMaterial && (profile == OpticalProfile::Control || profile == OpticalProfile::Default || profile == OpticalProfile::Dock)) {
+            float g = 1.f, fr = 0.f, fg = 0.f, fb = 0.f;
+            if (profile == OpticalProfile::Control) {
+                g = st.tinted ? 0.56f : 0.68f;
+                fr = 0.08f; fg = 0.09f; fb = 0.11f;
+                if (st.tinted) {
+                    D2D1_COLOR_F ac = ui::Accent();
+                    fr += (ac.r * 0.35f - fr) * 0.30f;
+                    fg += (ac.g * 0.35f - fg) * 0.30f;
+                    fb += (ac.b * 0.35f - fb) * 0.30f;
+                }
+            } else if (profile == OpticalProfile::Dock) {
+                // Tahoe Dock: crystal-clear optical glass with zero milky white wash in both Dark & Light modes.
+                const bool dk = ui::Dark();
+                g = dk ? (st.tinted ? 0.58f : 0.72f) : (st.tinted ? 0.68f : 0.84f);
+                fr = dk ? 0.010f : 0.040f;
+                fg = dk ? 0.012f : 0.044f;
+                fb = dk ? 0.016f : 0.052f;
+                if (st.tinted) {
+                    D2D1_COLOR_F ac = ui::Accent();
+                    float mix = dk ? 0.24f : 0.18f;
+                    fr += (ac.r * (dk ? 0.26f : 0.38f) - fr) * mix;
+                    fg += (ac.g * (dk ? 0.26f : 0.38f) - fg) * mix;
+                    fb += (ac.b * (dk ? 0.26f : 0.38f) - fb) * mix;
+                }
+            } else {
+                const bool dk = ui::Dark();
+                g = dk ? (st.tinted ? 0.56f : 0.64f) : (st.tinted ? 0.62f : 0.70f);
+                fr = dk ? 0.025f : 0.18f;
+                fg = dk ? 0.028f : 0.19f;
+                fb = dk ? 0.036f : 0.21f;
+                if (st.tinted) {
+                    D2D1_COLOR_F ac = ui::Accent();
+                    float mix = dk ? 0.22f : 0.16f;
+                    fr += (ac.r * (dk ? 0.30f : 0.45f) - fr) * mix;
+                    fg += (ac.g * (dk ? 0.30f : 0.45f) - fg) * mix;
+                    fb += (ac.b * (dk ? 0.30f : 0.45f) - fb) * mix;
+                }
+            }
+            D2D1_MATRIX_5X4_F tm = D2D1::Matrix5x4F(
+                g, 0, 0, 0,
+                0, g, 0, 0,
+                0, 0, g, 0,
+                0, 0, 0, 1,
+                fr, fg, fb, 0);
+            tone->SetInputEffect(0, sat);
+            tone->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, tm);
+            tone->SetValue(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, TRUE);
+            opticalSrc = tone;
+        }
         mapT->SetInput(0, map);
         mapT->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, D2D1::Matrix3x2F::Scale((float)mw / qw, (float)mh / qh) * D2D1::Matrix3x2F::Translation(sx, sy));
-        disp->SetInputEffect(0, sat);
+        disp->SetInputEffect(0, opticalSrc);
         disp->SetInputEffect(1, mapT);
         disp->SetValue(D2D1_DISPLACEMENTMAP_PROP_SCALE, scale);
         disp->SetValue(D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT, D2D1_CHANNEL_SELECTOR_R);
@@ -1454,14 +1784,14 @@ void DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, f
         ID2D1Effect *d2 = cromatico ? Fx(dc, 5, CLSID_D2D1DisplacementMap) : nullptr, *d3 = cromatico ? Fx(dc, 6, CLSID_D2D1DisplacementMap) : nullptr,
                     *m1 = cromatico ? Fx(dc, 7, CLSID_D2D1ColorMatrix) : nullptr, *m2 = cromatico ? Fx(dc, 8, CLSID_D2D1ColorMatrix) : nullptr,
                     *m3 = cromatico ? Fx(dc, 9, CLSID_D2D1ColorMatrix) : nullptr;
-        if (cromatico && d2 && d3 && m1 && m2 && m3) {
-            const float K = 0.10f;  // quanto o vermelho e o azul se afastam do verde
+        if (!menuMaterial && (profile==OpticalProfile::Default || profile==OpticalProfile::Control || profile==OpticalProfile::Dock) && cromatico && d2 && d3 && m1 && m2 && m3) {
+            const float K = profile==OpticalProfile::Control ? 0.045f : 0.10f;  // quanto o vermelho e o azul se afastam do verde
             ID2D1Effect* ds[3] = { disp, d2, d3 };
             float sc3[3] = { scale * (1 + K), scale, scale * (1 - K) };
             ID2D1Effect* ms[3] = { m1, m2, m3 };
             for (int k = 0; k < 3; k++) {
                 if (k) {
-                    ds[k]->SetInputEffect(0, sat);
+                    ds[k]->SetInputEffect(0, opticalSrc);
                     ds[k]->SetInputEffect(1, mapT);
                     ds[k]->SetValue(D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT, D2D1_CHANNEL_SELECTOR_R);
                     ds[k]->SetValue(D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT, D2D1_CHANNEL_SELECTOR_G);
@@ -1478,7 +1808,67 @@ void DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, f
                 dc->DrawImage(ms[k], D2D1::Point2F(ox, oy), D2D1::RectF(sx, sy, sx + w, sy + h), D2D1_INTERPOLATION_MODE_LINEAR,
                               k == 0 ? D2D1_COMPOSITE_MODE_SOURCE_OVER : D2D1_COMPOSITE_MODE_PLUS);
             }
-        } else dc->DrawImage(disp, D2D1::Point2F(ox, oy), D2D1::RectF(sx, sy, sx + w, sy + h), D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            // Dual-zone meniscus lens for Controls: frosted interior (6.5-7.5px), clearer refractive outer bevel (1.8px).
+            if(profile==OpticalProfile::Control&&w>24*px&&h>24*px){
+                ID2D1Factory* f=nullptr;dc->GetFactory(&f);
+                ID2D1RoundedRectangleGeometry *outer=nullptr,*inner=nullptr;
+                ID2D1PathGeometry* ring=nullptr;ID2D1GeometrySink* sink=nullptr;
+                const float inset=std::min(4.5f*px,H*.15f);
+                if(f&&SUCCEEDED(f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(D2D1::RectF(ox,oy,ox+w,oy+h),rad,rad),&outer))&&
+                    SUCCEEDED(f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(D2D1::RectF(ox+inset,oy+inset,ox+w-inset,oy+h-inset),std::max(0.f,rad-inset),std::max(0.f,rad-inset)),&inner))&&
+                    SUCCEEDED(f->CreatePathGeometry(&ring))&&SUCCEEDED(ring->Open(&sink))){
+                    HRESULT hr=outer->CombineWithGeometry(inner,D2D1_COMBINE_MODE_EXCLUDE,nullptr,.25f,sink);
+                    HRESULT end=sink->Close();
+                    if(SUCCEEDED(hr)&&SUCCEEDED(end)){
+                        blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,1.2f*px);
+                        disp->SetValue(D2D1_DISPLACEMENTMAP_PROP_SCALE,scale);
+                        dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(),ring,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,D2D1::IdentityMatrix(),.78f),nullptr);
+                        dc->DrawImage(disp,D2D1::Point2F(ox,oy),D2D1::RectF(sx,sy,sx+w,sy+h),D2D1_INTERPOLATION_MODE_LINEAR,D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                        dc->PopLayer();
+                        blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,std::max(0.01f,sigma));
+                    }
+                }
+                if(sink)sink->Release();if(ring)ring->Release();if(inner)inner->Release();if(outer)outer->Release();if(f)f->Release();
+            }
+        } else {
+            dc->DrawImage(disp,D2D1::Point2F(ox,oy),D2D1::RectF(sx,sy,sx+w,sy+h),D2D1_INTERPOLATION_MODE_LINEAR,D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            // Regular glass has a frosted body but a clearer, refractive edge.
+            // Use the SAME displacement field on a second lower-sigma sample,
+            // masked to an inner perimeter band (not a painted outline).
+            if(profile==OpticalProfile::Notification&&w>24*px&&h>24*px){
+                ID2D1Factory* f=nullptr;dc->GetFactory(&f);
+                ID2D1RoundedRectangleGeometry *outer=nullptr,*inner=nullptr;
+                ID2D1PathGeometry* ring=nullptr;ID2D1GeometrySink* sink=nullptr;
+                const float inset=std::min(3.5f*px,H*.10f);
+                if(f&&SUCCEEDED(f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(D2D1::RectF(ox,oy,ox+w,oy+h),rad,rad),&outer))&&
+                    SUCCEEDED(f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(D2D1::RectF(ox+inset,oy+inset,ox+w-inset,oy+h-inset),std::max(0.f,rad-inset),std::max(0.f,rad-inset)),&inner))&&
+                    SUCCEEDED(f->CreatePathGeometry(&ring))&&SUCCEEDED(ring->Open(&sink))){
+                    HRESULT hr=outer->CombineWithGeometry(inner,D2D1_COMBINE_MODE_EXCLUDE,nullptr,.25f,sink);
+                    HRESULT end=sink->Close();
+                    if(SUCCEEDED(hr)&&SUCCEEDED(end)){
+                        blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,std::max(3.5f*px,sigma*.48f));
+                        dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(),ring,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,D2D1::IdentityMatrix(),.48f),nullptr);
+                        dc->DrawImage(disp,D2D1::Point2F(ox,oy),D2D1::RectF(sx,sy,sx+w,sy+h));
+                        dc->PopLayer();
+                        blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,sigma);
+                    }
+                }
+                if(sink)sink->Release();if(ring)ring->Release();if(inner)inner->Release();if(outer)outer->Release();if(f)f->Release();
+            }
+        }
+    } else if (input && crop && blur) {
+        crop->SetInput(0,input);
+        crop->SetValue(D2D1_CROP_PROP_RECT,D2D1::Vector4F(sx-m,sy-m,sx+w+m,sy+h+m));
+        crop->SetValue(D2D1_CROP_PROP_BORDER_MODE,D2D1_BORDER_MODE_HARD);
+        blur->SetInputEffect(0,crop);
+        blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,sigma);
+        blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,D2D1_BORDER_MODE_HARD);
+        dc->DrawImage(blur,D2D1::Point2F(ox,oy),D2D1::RectF(sx,sy,sx+w,sy+h));
+    } else {
+        // D2D resource failure: a visible neutral material beats a transparent hole.
+        ID2D1SolidColorBrush* fallback=nullptr;
+        dc->CreateSolidColorBrush(ui::Dark()?D2D1::ColorF(.16f,.16f,.18f,.65f):D2D1::ColorF(.92f,.92f,.94f,.65f),&fallback);
+        if(fallback){dc->FillRectangle(D2D1::RectF(ox,oy,ox+w,oy+h),fallback);fallback->Release();}
     }
     if (withTint) {
         ID2D1SolidColorBrush* b = nullptr;
@@ -1487,22 +1877,190 @@ void DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, f
         // senão o texto fica sobre o fundo quase nítido e não dá para ler
         // (17/11/2026, o usuário: o painel de Apps sobre uma página branca ficou branco, nomes ilegíveis): no mínimo 70 %
         // da tinta normal; daí para cima segue o slider
-        if (minFrost > 0) t.a = std::max(t.a, tint.a * std::min(1.f, 0.70f + 0.6f * g_style.tintK));
+        if (minFrost > 0) t.a = std::max(t.a, tint.a * std::min(1.f, PieceTintFloor(minFrost) + 0.6f * g_style.tintK));
+        if(profile==OpticalProfile::Control&&!st.reduce)t.a*=.30f;
+        if(profile==OpticalProfile::Control&&slider&&!st.reduce)t.a*=.82f;
         dc->CreateSolidColorBrush(t, &b);
         if (b) { dc->FillRectangle(D2D1::RectF(ox, oy, ox + w, oy + h), b); b->Release(); }
     }
-    {   // véu branco de 5% por dentro (rgba(255,255,255,0.05) do estudo; a referência é mais clara por dentro)
-        ID2D1SolidColorBrush* v = nullptr;
-        dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.05f * std::min(1.f, 2 * g_style.tintK)), &v);  // some com a transparência no mínimo (no Golden Gate fica)
-        if (v) { dc->FillRectangle(D2D1::RectF(ox, oy, ox + w, oy + h), v); v->Release(); }
+    {   // véu branco de 5% por dentro (zero haze on Dock Dark Mode; whisper-clear on Dock Light Mode)
+        float veilA = profile == OpticalProfile::Dock ? (ui::Dark() ? 0.0f : 0.008f)
+                    : (profile == OpticalProfile::Notification ? 0.005f : (ui::Dark() && profile == OpticalProfile::Default ? 0.004f : 0.015f) + 0.035f * std::min(1.f, 2 * g_style.tintK));
+        if (veilA > 0.0005f) {
+            ID2D1SolidColorBrush* v = nullptr;
+            dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, veilA), &v);
+            if (v) { dc->FillRectangle(D2D1::RectF(ox, oy, ox + w, oy + h), v); v->Release(); }
+        }
     }
-    if (noise) {  // ruído de 2,5%: some com os degraus de cor do desfoque
+    if (noise && !menuMaterial) {  // ruído de 2,5%: some com os degraus de cor do desfoque
         ID2D1BitmapBrush* nb = nullptr;
-        dc->CreateBitmapBrush(noise, D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP), D2D1::BrushProperties(0.025f), &nb);
+        dc->CreateBitmapBrush(noise, D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP), D2D1::BrushProperties(profile==OpticalProfile::Notification || profile==OpticalProfile::Control ? .008f : st.golden ? 0.010f : 0.025f), &nb);
         if (nb) { dc->FillRectangle(D2D1::RectF(ox, oy, ox + w, oy + h), nb); nb->Release(); }
     }
-    if (ID2D1Bitmap* sp = withTint ? nullptr : SpecFor((int)std::ceil(w), (int)std::ceil(h), rad, px, ui::Dark()))  // brilho especular da borda (as peças: quem desenha por cima faz o liquid::Rim)
-        dc->DrawBitmap(sp, D2D1::RectF(ox, oy, ox + std::ceil(w), oy + std::ceil(h)), 1, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    if (ID2D1Bitmap* sp = (!withTint||material) ? SpecFor((int)std::ceil(w), (int)std::ceil(h), rad, px, ui::Dark(),material) : nullptr)  // brilho especular da borda (as peças: quem desenha por cima faz o liquid::Rim)
+        dc->DrawBitmap(sp, D2D1::RectF(ox, oy, ox + std::ceil(w), oy + std::ceil(h)), profile==OpticalProfile::Control?.94f:profile==OpticalProfile::Notification?.56f:profile==OpticalProfile::ContextMenu?.85f:1.f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    return refracted;
+}
+
+// Control Center backdrop veil: thin layer of water on clear glass (gentle ~2.6px optical blur +
+// subtle smooth radial water-sheet distortion) sampled directly from the live unblurred screen capture,
+// completely avoiding Windows DWM HostBackdropBrush's 30px smoky acrylic fog.
+ID2D1Bitmap* VeilMapFor(int w, int h, float dmax, float scale) {
+    wchar_t key[64];
+    swprintf_s(key, L"veil|%d|%d|%.1f", w, h, dmax);
+    auto it = maps.find(key);
+    if (it != maps.end()) return it->second;
+    if (maps.size() > 64) { for (auto& [k, b] : maps) if (b) b->Release(); maps.clear(); }
+    std::vector<UINT32> buf((size_t)w * h);
+    const float cx = w * 0.74f, cy = h * 0.40f;
+    const float rx = std::max(1.f, w * 0.64f), ry = std::max(1.f, h * 0.50f);
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            float dxn = (x + 0.5f - cx) / rx;
+            float dyn = (y + 0.5f - cy) / ry;
+            float u = std::sqrt(dxn * dxn + dyn * dyn);
+            // Smooth water-sheet envelope: gentle outward optical ripple peaking near the CC field, 0 before edge
+            float t = std::clamp((u - 0.08f) / 0.84f, 0.f, 1.f);
+            float env = (1.f - t * t * (3.f - 2.f * t));
+            // Subtle organic water meniscus slope (peaks in mid-field, zero at center & zero at outer boundary)
+            float wave = std::sin(u * 3.14159f) * env;
+            float inv = u > 1e-4f ? 1.f / u : 0.f;
+            float sx_ = dxn * inv * dmax * wave;
+            float sy_ = dyn * inv * dmax * wave;
+            BYTE R = (BYTE)std::clamp((int)std::lround((0.5f + sx_ / scale) * 255), 0, 255);
+            BYTE G = (BYTE)std::clamp((int)std::lround((0.5f + sy_ / scale) * 255), 0, 255);
+            buf[(size_t)y * w + x] = 0xFF000000u | (R << 16) | (G << 8) | 128;
+        }
+    }
+    ID2D1Bitmap* b = nullptr;
+    util->CreateBitmap(D2D1::SizeU(w, h), buf.data(), w * 4, D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &b);
+    maps[key] = b;
+    return b;
+}
+
+void DrawVeil(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, float w, float h, float px) {
+    if (!screen || w < 2 || h < 2) return;
+    // Still clear water layer on a clear glass sheet: clean optical softening (7.5px, NOT 30px DWM smoke)
+    // + calm radial water-sheet refraction (9px meniscus shift) with crystal-clear color preservation.
+    const float sigma = 7.5f * px;
+    const float dmax = 9.0f * px;
+    const float scale = 2.f * dmax + 2.f;
+    const float m = std::ceil(3.f * sigma + dmax + 4.f);
+    ID2D1Effect *crop = Fx(dc, 0, CLSID_D2D1Crop), *blur = Fx(dc, 1, CLSID_D2D1GaussianBlur),
+                *sat = Fx(dc, 2, CLSID_D2D1Saturation), *disp = Fx(dc, 3, CLSID_D2D1DisplacementMap),
+                *mapT = Fx(dc, 4, CLSID_D2D12DAffineTransform);
+    int qw = std::max(16, ((int)std::ceil(w / 4.f) + 7) / 8 * 8);
+    int qh = std::max(16, ((int)std::ceil(h / 4.f) + 7) / 8 * 8);
+    ID2D1Bitmap* map = VeilMapFor(qw, qh, dmax, scale);
+    if (!crop || !blur || !sat || !disp || !mapT || !map) return;
+
+    crop->SetInput(0, screen);
+    crop->SetValue(D2D1_CROP_PROP_RECT, D2D1::Vector4F(sx - m, sy - m, sx + w + m, sy + h + m));
+    crop->SetValue(D2D1_CROP_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
+    blur->SetInputEffect(0, crop);
+    blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, sigma);
+    blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
+    sat->SetInputEffect(0, blur);
+    sat->SetValue(D2D1_SATURATION_PROP_SATURATION, 1.10f);
+    mapT->SetInput(0, map);
+    mapT->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
+                   D2D1::Matrix3x2F::Scale(w / qw, h / qh) * D2D1::Matrix3x2F::Translation(sx, sy));
+    disp->SetInputEffect(0, sat);
+    disp->SetInputEffect(1, mapT);
+    disp->SetValue(D2D1_DISPLACEMENTMAP_PROP_SCALE, scale);
+    disp->SetValue(D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT, D2D1_CHANNEL_SELECTOR_R);
+    disp->SetValue(D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT, D2D1_CHANNEL_SELECTOR_G);
+
+    // Smooth radial opacity mask covering the CC column & gaps, feathering seamlessly to 0.0 inside left/bottom edges
+    D2D1_GRADIENT_STOP stops[5] = {
+        { 0.00f, D2D1::ColorF(1, 1, 1, 0.96f) },
+        { 0.44f, D2D1::ColorF(1, 1, 1, 0.86f) },
+        { 0.72f, D2D1::ColorF(1, 1, 1, 0.36f) },
+        { 0.92f, D2D1::ColorF(1, 1, 1, 0.04f) },
+        { 0.98f, D2D1::ColorF(1, 1, 1, 0.00f) }
+    };
+    ID2D1GradientStopCollection* gsc = nullptr;
+    ID2D1RadialGradientBrush* mask = nullptr;
+    if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 5, &gsc)) &&
+        SUCCEEDED(dc->CreateRadialGradientBrush(
+            D2D1::RadialGradientBrushProperties(D2D1::Point2F(ox + w * 0.72f, oy + h * 0.42f), D2D1::Point2F(0, 0), w * 0.70f, h * 0.56f),
+            gsc, &mask))) {
+        dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 1.0f, mask), nullptr);
+        dc->DrawImage(disp, D2D1::Point2F(ox, oy), D2D1::RectF(sx, sy, sx + w, sy + h), D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        dc->PopLayer();
+    }
+    if (mask) mask->Release();
+    if (gsc) gsc->Release();
+}
+
+bool MenuLens(Entry& e){
+    RECT card{};if(!GetWindowRect(e.hwnd,&card))return false;
+    if(e.menuOptical&&e.surfBrush&&EqualRect(&card,&e.menuSampleRect))return true;
+    if(IsWindowVisible(e.hwnd)||!ok||!util||!gfx||g_busy||e.pieces.size()!=1)return false;
+    const auto& p=e.pieces[0];
+    int w=card.right-card.left,h=card.bottom-card.top;
+    if(w<2||h<2||p.goo||p.r.left>1||p.r.top>1||p.r.right<e.w-1||p.r.bottom<e.h-1||
+       std::abs(w-e.w)>1||std::abs(h-e.h)>1)return false;
+    MONITORINFO mi{sizeof(mi)};
+    if(!GetMonitorInfoW(MonitorFromRect(&card,MONITOR_DEFAULTTONEAREST),&mi))return false;
+    RECT clipped{};if(!IntersectRect(&clipped,&card,&mi.rcMonitor)||!EqualRect(&clipped,&card))return false;
+    float px=GetDpiForWindow(e.hwnd)/96.f;if(px<=0)px=1;
+    int margin=(int)std::ceil((3*OpticalBlur(std::min(e.pieceFrost,6.f))+22)*px);
+    RECT sample=card;InflateRect(&sample,margin,margin);IntersectRect(&sample,&sample,&mi.rcMonitor);
+    int sw=sample.right-sample.left,sh=sample.bottom-sample.top;
+    if(sw<2||sh<2||(uint64_t)sw*sh>1500000)return false;
+    // Parent/other fading menus must not be baked into the new lens.
+    struct Overlap{HWND self;RECT r;bool blocked=false;} overlap{e.hwnd,sample};
+    EnumWindows([](HWND h,LPARAM lp)->BOOL{
+        auto& o=*reinterpret_cast<Overlap*>(lp);
+        if(h==o.self||!IsWindowVisible(h))return TRUE;
+        wchar_t cls[64]{};GetClassNameW(h,cls,64);
+        if(!menubackdrop::Exclude(cls))return TRUE;
+        RECT r{},x{};if(GetWindowRect(h,&r)&&IntersectRect(&x,&r,&o.r)){o.blocked=true;return FALSE;}
+        return TRUE;
+    },reinterpret_cast<LPARAM>(&overlap));
+    if(overlap.blocked)return false;
+    auto started=GetTickCount64();
+    BITMAPINFO bi{};bi.bmiHeader={sizeof(BITMAPINFOHEADER),sw,-sh,1,32,BI_RGB};
+    HDC screenDC=GetDC(nullptr);if(!screenDC)return false;
+    HDC mem=CreateCompatibleDC(screenDC);void* bits=nullptr;
+    HBITMAP dib=mem?CreateDIBSection(screenDC,&bi,DIB_RGB_COLORS,&bits,nullptr,0):nullptr;
+    winrt::com_ptr<ID2D1Bitmap> image;
+    if(dib&&bits){
+        HGDIOBJ old=SelectObject(mem,dib);
+        if(old&&old!=HGDI_ERROR){
+            if(BitBlt(mem,0,0,sw,sh,screenDC,sample.left,sample.top,SRCCOPY|CAPTUREBLT)){
+                auto* bytes=(BYTE*)bits;
+                for(size_t i=3,n=(size_t)sw*sh*4;i<n;i+=4)bytes[i]=255;
+                util->CreateBitmap(D2D1::SizeU(sw,sh),bits,sw*4,
+                    D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED)),image.put());
+            }
+            SelectObject(mem,old);
+        }
+        SecureZeroMemory(bits,(size_t)sw*sh*4);
+    }
+    if(dib)DeleteObject(dib);if(mem)DeleteDC(mem);ReleaseDC(nullptr,screenDC);
+    if(!image||GetTickCount64()-started>100)return false;
+    try{
+        auto surface=gfx.CreateDrawingSurface({(float)w,(float)h},
+             winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+             winrt::Windows::Graphics::DirectX::DirectXAlphaMode::Premultiplied);
+        auto si=surface.as<ABI::Windows::UI::Composition::ICompositionDrawingSurfaceInterop>();
+        ID2D1DeviceContext* dc=nullptr;POINT off{};
+        if(FAILED(si->BeginDraw(nullptr,__uuidof(ID2D1DeviceContext),(void**)&dc,&off))||!dc)return false;
+        dc->Clear(D2D1::ColorF(0,0,0,0));
+        bool rendered=DrawPiece(dc,(float)off.x,(float)off.y,(float)(card.left-sample.left),(float)(card.top-sample.top),
+              e.w,e.h,p.radius,px,e.pieceTint,true,e.pieceFrost,true,image.get());
+        dc->Release();HRESULT hr=si->EndDraw();
+        // The effect cache must not retain the private sampled pixels.
+        if(g_fx.e[0])g_fx.e[0]->SetInput(0,nullptr);
+        if(!rendered||FAILED(hr)||GetTickCount64()-started>180)return false;
+        auto brush=g_comp.CreateSurfaceBrush(surface);
+        brush.Stretch(wuc::CompositionStretch::None);brush.HorizontalAlignmentRatio(0);brush.VerticalAlignmentRatio(0);
+        e.surf=surface;e.surfBrush=brush;e.surfW=w;e.surfH=h;e.menuSampleRect=card;
+        Log(L"menu glass: actual pre-open lens %dx%d in %llu ms",w,h,GetTickCount64()-started);
+        return true;
+    }catch(...){if(g_fx.e[0])g_fx.e[0]->SetInput(0,nullptr);return false;}
 }
 
 void Redraw(Entry& e) {
@@ -1510,7 +2068,12 @@ void Redraw(Entry& e) {
     if (!active || !screen || !e.surf) return;
     if (CoveredByFullscreen(e.hwnd)) return;  // atrás do app em tela cheia: ninguém vê; redesenha quando ele sair
     // peça nova ou que se mexeu para fora da área montada: monta o fundo de novo (a montagem redesenha todas)
-    if (!g_busy && IsWindowVisible(e.hwnd) && !Composed(e.hwnd)) { capDirty = true; allDirty = true; Poll(); return; }
+    if (!g_busy && !Composed(e.hwnd)) {
+        capDirty=true;allDirty=true;
+        if(IsWindowVisible(e.hwnd)){Poll();return;}
+        // Prepare the hidden region before showing a panel; never keep it in the active set.
+        preparing=e.hwnd;Poll();preparing=nullptr;
+    }
     RECT r; GetWindowRect(e.hwnd, &r);
     e.lastRect = r;
     float px = GetDpiForWindow(e.hwnd) / 96.f;
@@ -1521,8 +2084,19 @@ void Redraw(Entry& e) {
     if (FAILED(si->BeginDraw(nullptr, __uuidof(ID2D1DeviceContext), (void**)&dc, &off)) || !dc) return;
     dc->Clear(D2D1::ColorF(0, 0, 0, 0));
     float wx = (float)(r.left - mon.left), wy = (float)(r.top - mon.top);
-    if (e.pieces.empty()) {
-        DrawPiece(dc, (float)off.x, (float)off.y, wx, wy, e.w, e.h, e.radius, px, e.tintIn, false);
+    wchar_t cls[40]{};GetClassNameW(e.hwnd,cls,40);
+    bool menuMaterial=!wcscmp(cls,L"ShellMenuVidro")||!wcscmp(cls,L"ShellMenuMac");
+    OpticalProfile profile=OpticalProfile::Default;
+    if(g_style.liquid&&!g_style.golden){
+        if(!wcscmp(cls,L"ShellCentralFundo"))profile=OpticalProfile::Control;
+        else if(!wcscmp(cls,L"ShellDockFundo"))profile=OpticalProfile::Dock;
+        else if(!wcscmp(cls,L"ShellNotificacoesFundo"))profile=OpticalProfile::Notification;
+        else if(!wcscmp(cls,L"ShellMenuVidro")&&GetPropW(e.hwnd,L"WacOSDesktopMenu"))profile=OpticalProfile::ContextMenu;
+    }
+    if (!wcscmp(cls, L"ShellCentralVeu")) {
+        DrawVeil(dc, (float)off.x, (float)off.y, wx, wy, e.w, e.h, px);
+    } else if (e.pieces.empty()) {
+        DrawPiece(dc, (float)off.x, (float)off.y, wx, wy, e.w, e.h, e.radius, px, e.tintIn, false, 0, menuMaterial, nullptr, profile);
     } else {
         ID2D1Factory* f = nullptr; dc->GetFactory(&f);
         for (auto& p : e.pieces) {
@@ -1532,6 +2106,8 @@ void Redraw(Entry& e) {
                 std::vector<D2D1_ELLIPSE> cs = p.circ;
                 for (auto& c : cs) { c.point.x += off.x; c.point.y += off.y; }
                 g = vidro::Gosma(f, D2D1::RectF(off.x + p.cap.left, off.y + p.cap.top, off.x + p.cap.right, off.y + p.cap.bottom), p.capR, cs.data(), (int)cs.size(), p.broken);
+            } else if (p.notch) {  // Ilha Dinâmica em estilo Notch: orelhas côncavas em cima e cantos redondos embaixo
+                g = NotchPath(f, D2D1::RectF(off.x + p.r.left, off.y + p.r.top, off.x + p.r.right, off.y + p.r.bottom), p.notchRt, p.notchRb);
             } else {
                 ID2D1RoundedRectangleGeometry* rg = nullptr;
                 f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(D2D1::RectF(off.x + p.r.left, off.y + p.r.top, off.x + p.r.right, off.y + p.r.bottom), p.radius, p.radius), &rg);
@@ -1539,7 +2115,7 @@ void Redraw(Entry& e) {
             }
             if (!g) continue;
             dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), g, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE), nullptr);
-            DrawPiece(dc, off.x + p.r.left, off.y + p.r.top, wx + p.r.left, wy + p.r.top, pw, ph, p.radius, px, e.pieceTint, true, e.pieceFrost);
+            DrawPiece(dc, off.x + p.r.left, off.y + p.r.top, wx + p.r.left, wy + p.r.top, pw, ph, p.radius, px, e.pieceTint, true, e.pieceFrost,menuMaterial,nullptr,profile);
             dc->PopLayer();
             g->Release();
         }
@@ -1551,7 +2127,7 @@ void Redraw(Entry& e) {
 
 // liga o vidro real numa peça (ou volta ao fosco): a superfície do tamanho da janela vira o fundo
 void Use(Entry& e, bool want) {
-    want = want && ok && active;
+    want = want && !e.menuHost && ok && active && capJaFuncionou && !semCaptura;
     if (want && e.w >= 1 && e.h >= 1) {
         int W = (int)std::ceil(e.w), H = (int)std::ceil(e.h);
         try {
@@ -1592,8 +2168,10 @@ bool backdrop::Liquid() { return g_style.liquid && !g_style.reduce; }
 
 void backdrop::Restart() {
     Log(L"vidro real: reiniciado pelo usuário (estava %ls%ls)", rg::active ? L"ligado" : L"desligado", rg::semCaptura ? L", desistido" : L"");
+    rg::captureHealth={};
     rg::semCaptura = false;
     rg::capJaFuncionou = false;
+    rg::capFailed.clear();rg::refreshDirty=true;
     if (rg::active) rg::SetActive(false);  // fecha todas as capturas; o Reload abre de novo
     Reload();
 }
@@ -1609,9 +2187,9 @@ void backdrop::Reload() {
     s.tintK = (float)_wtof(shell::Setting(L"vidro_tinta", L"0.5").c_str());
     s.refraction = std::clamp(s.refraction, 0.f, 1.f);
     s.tintK = std::clamp(s.tintK, 0.f, 1.f);
-    s.real = s.liquid && !s.reduce && shell::Setting(L"vidro_real", L"1") == L"1" && !rg::semCaptura;  // aparece nas gravações (montado pelas janelas)
+    s.real = s.liquid && !s.reduce && shell::Setting(L"vidro_real", L"1") == L"1";  // aparece nas gravações (montado pelas janelas)
     // modo jogo (jogo.cpp): o vidro real remontava o fundo a cada quadro do jogo atrás das peças; fica o vidro comum
-    if (jogo::Ativo()) s.real = false;
+    if (jogo::VidroPausado()) s.real = false;
     rg::g_semRitmo = shell::Setting(L"vidro_ritmo", L"1") == L"0";
     // modo leve (leve.cpp: PC fraco ou na bateria): também sem o vidro real, e o fosco sem o desfoque extra (MakeFrost)
     leve::Atualizar();
@@ -1622,11 +2200,20 @@ void backdrop::Reload() {
     {
         bool pedido = s.liquid && !s.reduce && shell::Setting(L"vidro_real", L"1") == L"1";
         static int ultimo = -1;
-        int motivo = !pedido || s.real ? 0 : rg::semCaptura ? 1 : jogo::Ativo() ? 2 : 3;
+        int motivo = !pedido || s.real ? 0 : rg::semCaptura ? 1 : jogo::VidroPausado() ? 2 : 3;
         if (motivo != ultimo && motivo)
             Log(L"vidro real: ligado nos ajustes, mas fica fosco (%ls)",
                 motivo == 1 ? L"a captura de janelas falhou nesta sessão" : motivo == 2 ? L"modo jogo" : L"modo leve ligado");
         ultimo = motivo;
+    }
+    {   // issues #138 e #140: com "Efeitos de transparência" do Windows desligado, o desfoque do DWM (HostBackdropBrush) vira
+        // uma cor sólida: o fosco do Dock, da barra, das notificações e dos painéis fica sólido, e parecia defeito do vidro
+        DWORD v = 1, n = sizeof(v);
+        bool semTransp = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                                      L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &v, &n) == ERROR_SUCCESS && v == 0;
+        static int ultimoT = -1;
+        if ((int)semTransp != ultimoT && semTransp) Log(L"vidro: \"Efeitos de transparência\" do Windows está desligado: o fosco fica sólido");
+        ultimoT = semTransp;
     }
     if (leveMudou && g_comp)  // o fosco é refeito com a receita nova (Apply põe na peça)
         for (auto& [h, e] : g_entries) if (e.liquidBuilt) { try { e.baseBrush = MakeFrost(); } catch (...) {} }
@@ -1678,6 +2265,13 @@ float backdrop::AdjustAlpha(float a) {
 
 D2D1_COLOR_F backdrop::AdjustTint(D2D1_COLOR_F c) {
     c.a = AdjustAlpha(c.a);
+    if (g_style.liquid && g_style.tinted && c.a > 0.001f) {
+        D2D1_COLOR_F ac = ui::Accent();
+        float mix = ui::Dark() ? 0.24f : 0.16f;
+        c.r += (ac.r - c.r) * mix;
+        c.g += (ac.g - c.g) * mix;
+        c.b += (ac.b - c.b) * mix;
+    }
     return c;
 }
 
@@ -1694,6 +2288,7 @@ bool backdrop::Attach(HWND h) {
         DwmSetWindowAttribute(h, 17 /*DWMWA_USE_HOSTBACKDROPBRUSH*/, &on, sizeof(on));
         Entry e;
         e.hwnd = h;
+        wchar_t cls[48]{};GetClassNameW(h,cls,48);e.menuHost=menubackdrop::Host(cls);
         auto interop = g_comp.as<abi::ICompositorDesktopInterop>();
         winrt::check_hresult(interop->CreateDesktopWindowTarget(h, FALSE,
             reinterpret_cast<abi::IDesktopWindowTarget**>(winrt::put_abi(e.target))));
@@ -1864,14 +2459,38 @@ winrt::Windows::UI::Composition::CompositionBrush backdrop::Frost() {
     return MakeFrost();
 }
 
+winrt::Windows::UI::Composition::CompositionBrush backdrop::VeilFrost(float sigma) {
+    if (!g_comp) return nullptr;
+    static std::map<int, wuc::CompositionEffectFactory> fx;
+    int key = std::max(1, (int)std::lround(sigma * 10.f));
+    auto it = fx.find(key);
+    if (it == fx.end()) {
+        wuc::CompositionEffectFactory f{ nullptr };
+        try {
+            f = g_comp.CreateEffectFactory(winrt::make<BlurFx>(wuc::CompositionEffectSourceParameter(L"fundo"), sigma));
+        } catch (...) {}
+        it = fx.emplace(key, f).first;
+    }
+    if (it->second) {
+        try {
+            auto b = it->second.CreateBrush();
+            b.SetSourceParameter(L"fundo", g_comp.CreateHostBackdropBrush());
+            return b;
+        } catch (...) {}
+    }
+    return g_comp.CreateHostBackdropBrush();
+}
+
 // O mesmo fosco + vibrância para quem tem o próprio compositor (ex.: os cartões da Central de Notificações).
 winrt::Windows::UI::Composition::CompositionBrush backdrop::FrostFor(winrt::Windows::UI::Composition::Compositor const& c) {
-    static std::map<void*, wuc::CompositionEffectFactory> fx;
+    static std::map<std::pair<void*,bool>, wuc::CompositionEffectFactory> fx;
     if (!c) return nullptr;
     try {
-        auto it = fx.find(winrt::get_abi(c));
-        if (it == fx.end())
-            it = fx.emplace(winrt::get_abi(c), c.CreateEffectFactory(winrt::make<SatFx>(winrt::make<BlurFx>(wuc::CompositionEffectSourceParameter(L"fundo"))))).first;
+        const bool tahoe=g_style.liquid&&!g_style.golden;
+        auto key=std::make_pair((void*)winrt::get_abi(c),tahoe);
+        auto it=fx.find(key);
+        if(it==fx.end())
+            it=fx.emplace(key,c.CreateEffectFactory(winrt::make<SatFx>(winrt::make<BlurFx>(wuc::CompositionEffectSourceParameter(L"fundo"),tahoe?19.f:FROST),tahoe?1.12f:VIBRANCE))).first;
         auto f = it->second;
         auto b = f.CreateBrush();
         b.SetSourceParameter(L"fundo", c.CreateHostBackdropBrush());
@@ -1882,7 +2501,110 @@ winrt::Windows::UI::Composition::CompositionBrush backdrop::FrostFor(winrt::Wind
     return c.CreateHostBackdropBrush();
 }
 
-bool backdrop::Real() { return g_style.real && rg::active; }
+bool backdrop::SampleLuma(HWND h,std::vector<float>& values) {
+    // One 12 x 24 GPU tile, only requested by the open Control Center poll.
+    // Never wait for a GPU readback; unavailable samples retain the previous foreground.
+    using namespace rg;
+    constexpr UINT CW=12,CH=24;
+    static winrt::com_ptr<ID3D11Texture2D> sampleTile,readTile;
+    static winrt::com_ptr<ID2D1Bitmap1> smallBitmap;
+    static bool pending=false;
+    static HWND prior=nullptr;
+    static RECT sampled{};
+    if(!Real()||!tex||!util||!ctx||g_busy||!IsWindowVisible(h)||!Composed(h))return false;
+    RECT wr{}; if(!GetWindowRect(h,&wr))return false;
+    OffsetRect(&wr,-mon.left,-mon.top);
+    if(wr.left<0||wr.top<0||wr.right>(LONG)texW||wr.bottom>(LONG)texH||IsRectEmpty(&wr))return false;
+    bool got=false;
+    if(pending){
+        D3D11_MAPPED_SUBRESOURCE m{};
+        HRESULT hr=ctx->Map(readTile.get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m);
+        if(hr==DXGI_ERROR_WAS_STILL_DRAWING)return false;
+        pending=false;
+        if(SUCCEEDED(hr)){
+            if(prior==h&&EqualRect(&sampled,&wr)){
+                values.resize(CW*CH);
+                for(UINT y=0;y<CH;++y)for(UINT x=0;x<CW;++x){
+                    auto* p=(const BYTE*)m.pData+y*m.RowPitch+x*4;
+                    values[y*CW+x]=(0.0722f*p[0]+0.7152f*p[1]+0.2126f*p[2])/255.f;
+                }
+                got=true;
+            }
+            ctx->Unmap(readTile.get(),0);
+        }
+    }
+    if(!smallBitmap){
+        try{
+            D3D11_TEXTURE2D_DESC d{};d.Width=CW;d.Height=CH;d.MipLevels=1;d.ArraySize=1;
+            d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;d.SampleDesc.Count=1;d.Usage=D3D11_USAGE_DEFAULT;
+            d.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+            winrt::check_hresult(d3d->CreateTexture2D(&d,nullptr,sampleTile.put()));
+            auto surface=sampleTile.as<IDXGISurface>();
+            auto bp=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET,D2D1::PixelFormat(d.Format,D2D1_ALPHA_MODE_PREMULTIPLIED));
+            winrt::check_hresult(util->CreateBitmapFromDxgiSurface(surface.get(),&bp,smallBitmap.put()));
+            d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            winrt::check_hresult(d3d->CreateTexture2D(&d,nullptr,readTile.put()));
+        }catch(...){smallBitmap=nullptr;sampleTile=nullptr;readTile=nullptr;return got;}
+    }
+    util->SetTarget(smallBitmap.get());util->BeginDraw();util->SetTransform(D2D1::Matrix3x2F::Identity());
+    util->DrawBitmap(screen,D2D1::RectF(0,0,(float)CW,(float)CH),1,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+        D2D1::RectF((float)wr.left,(float)wr.top,(float)wr.right,(float)wr.bottom));
+    const HRESULT hr=util->EndDraw();util->SetTarget(nullptr);
+    if(SUCCEEDED(hr)){ctx->CopyResource(readTile.get(),sampleTile.get());sampled=wr;prior=h;pending=true;}
+    return got;
+}
+
+bool backdrop::SampleDockLuma(HWND h, std::vector<float>& values) {
+    // Dedicated 16x4 non-blocking GPU luminance sample behind the Dock (independent of Control Center's SampleLuma).
+    using namespace rg;
+    constexpr UINT CW = 16, CH = 4;
+    static winrt::com_ptr<ID3D11Texture2D> sampleTile, readTile;
+    static winrt::com_ptr<ID2D1Bitmap1> smallBitmap;
+    static bool pending = false;
+    static RECT sampled{};
+    if (!Real() || !tex || !util || !ctx || g_busy || !IsWindowVisible(h) || !Composed(h)) return false;
+    RECT wr{}; if (!GetWindowRect(h, &wr)) return false;
+    OffsetRect(&wr, -mon.left, -mon.top);
+    if (wr.left < 0 || wr.top < 0 || wr.right > (LONG)texW || wr.bottom > (LONG)texH || IsRectEmpty(&wr)) return false;
+    bool got = false;
+    if (pending) {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        HRESULT hr = ctx->Map(readTile.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return false;
+        pending = false;
+        if (SUCCEEDED(hr)) {
+            if (EqualRect(&sampled, &wr)) {
+                values.resize(CW * CH);
+                for (UINT y = 0; y < CH; ++y) for (UINT x = 0; x < CW; ++x) {
+                    auto* p = (const BYTE*)m.pData + y * m.RowPitch + x * 4;
+                    values[y * CW + x] = (0.0722f * p[0] + 0.7152f * p[1] + 0.2126f * p[2]) / 255.f;
+                }
+                got = true;
+            }
+            ctx->Unmap(readTile.get(), 0);
+        }
+    }
+    if (!smallBitmap) {
+        try {
+            D3D11_TEXTURE2D_DESC d{}; d.Width = CW; d.Height = CH; d.MipLevels = 1; d.ArraySize = 1;
+            d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
+            d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            winrt::check_hresult(d3d->CreateTexture2D(&d, nullptr, sampleTile.put()));
+            auto surface = sampleTile.as<IDXGISurface>();
+            auto bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(d.Format, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            winrt::check_hresult(util->CreateBitmapFromDxgiSurface(surface.get(), &bp, smallBitmap.put()));
+            d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            winrt::check_hresult(d3d->CreateTexture2D(&d, nullptr, readTile.put()));
+        } catch (...) { smallBitmap = nullptr; sampleTile = nullptr; readTile = nullptr; return got; }
+    }
+    util->SetTarget(smallBitmap.get()); util->BeginDraw(); util->SetTransform(D2D1::Matrix3x2F::Identity());
+    util->DrawBitmap(screen, D2D1::RectF(0, 0, (float)CW, (float)CH), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+        D2D1::RectF((float)wr.left, (float)wr.top, (float)wr.right, (float)wr.bottom));
+    const HRESULT hr = util->EndDraw(); util->SetTarget(nullptr);
+    if (SUCCEEDED(hr)) { ctx->CopyResource(readTile.get(), sampleTile.get()); sampled = wr; pending = true; }
+    return got;
+}
+bool backdrop::Real() { return g_style.real && rg::active && rg::capJaFuncionou && !rg::semCaptura; }
 
 void backdrop::Detach(HWND h) {
     auto it = g_entries.find(h);
@@ -1908,20 +2630,24 @@ void backdrop::CaptureVisible(bool show) {
     DwmFlush();
 }
 
-void backdrop::SetPieces(HWND h, float w, float hgt, const std::vector<Piece>& pieces, D2D1_COLOR_F tint, float minFrost) {
+void backdrop::SetPieces(HWND h,float w,float hgt,const std::vector<Piece>& pieces,D2D1_COLOR_F tint,float minFrost){
+    SetPiecesStable(h,w,hgt,pieces,tint,minFrost,false);
+}
+void backdrop::SetPiecesStable(HWND h,float w,float hgt,const std::vector<Piece>& pieces,D2D1_COLOR_F tint,float minFrost,bool stable) {
     auto it = g_entries.find(h);
     if (it == g_entries.end()) return;
     auto& e = it->second;
-    bool same = e.hasSet && e.w == w && e.h == hgt && e.pieces.size() == pieces.size() && !memcmp(&e.pieceTint, &tint, sizeof(tint)) &&
+    bool same = e.hasSet && e.w == w && e.h == hgt && e.pieceFrost==minFrost && e.pieces.size() == pieces.size() && !memcmp(&e.pieceTint, &tint, sizeof(tint)) &&
                 std::equal(pieces.begin(), pieces.end(), e.pieces.begin(), [](const Piece& a, const Piece& b) {
                     return !memcmp(&a.r, &b.r, sizeof(a.r)) && a.radius == b.radius && a.goo == b.goo && !memcmp(&a.cap, &b.cap, sizeof(a.cap)) &&
-                           a.capR == b.capR && a.broken == b.broken && a.circ.size() == b.circ.size() &&
+                           a.capR == b.capR && a.broken == b.broken && a.notch == b.notch && a.notchRt == b.notchRt && a.notchRb == b.notchRb &&
+                           a.circ.size() == b.circ.size() &&
                            (a.circ.empty() || !memcmp(a.circ.data(), b.circ.data(), a.circ.size() * sizeof(D2D1_ELLIPSE)));
                 });
     if (same) {
         // vidro real: redesenha sempre com o fundo atual. Antes só se a janela tivesse andado, e o seletor do
         // Alt+Tab, que reabre no mesmo lugar, aparecia com o fundo da última vez (a janela antiga atrás)
-        if (e.real) try { rg::Redraw(e); } catch (...) {}
+        if (e.real&&!stable) try { rg::Redraw(e); } catch (...) {}
         return;
     }
     e.w = w; e.h = hgt; e.radius = 0; e.tintIn = D2D1::ColorF(0, 0, 0, 0); e.hasSet = true;

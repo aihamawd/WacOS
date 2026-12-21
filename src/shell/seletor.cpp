@@ -52,7 +52,7 @@ void Collect() {
     std::vector<App*> order;
     auto add = [&](App* a) { if (a && std::find(order.begin(), order.end(), a) == order.end()) order.push_back(a); };
     for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
-        if (!IsWindowVisible(h) || IsIconic(h)) continue;
+        if (!IsWindowVisible(h) || IsIconic(h) || apps::OnOtherSpace(h)) continue;
         DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
         if (pid == GetCurrentProcessId()) continue;  // Dock, barra de menus, widgets...: não são o "app anterior"
         App* a = apps::OfWindow(h);

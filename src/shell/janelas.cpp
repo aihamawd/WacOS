@@ -11,6 +11,7 @@
 //     avisa); programa com janela sem borda cobrindo o monitor (jogo em "tela cheia sem borda") fica fora de vez.
 // A decisão é guardada por processo; a DLL confere de novo ao carregar e recusa entrar em jogo.
 #include "shell.h"
+#include "compatibility-local.h"
 #include "../comum/jogos.h"
 #include "../comum/gancho_mapa.h"
 #include <shellapi.h>
@@ -34,8 +35,15 @@ std::map<DWORD, Permissao> g_procOk; // processo -> permitido (chromium: Chromiu
 std::vector<std::wstring> g_extra;   // exclusões do usuário
 const UINT HOST_HOOK = WM_APP + 1, HOST_QUIT = WM_APP + 2;
 
-// Jogos, launchers, anti-cheat e partes do próprio Windows: nunca recebem a DLL
+// Jogos, launchers, anti-cheat, partes do próprio Windows e apps cuja janela a DLL quebra: nunca recebem a DLL
 const wchar_t* EXCLUDED_EXE[] = {
+    // apps Qt e de jogo cuja janela a DLL quebra (PRs #224 e #225 do 404-Page-Found, 28/11/2026):
+    // Premiere Pro (issue #219): atalhos de teclado (espaço, Ctrl+S) e o fechar da barra paravam;
+    // VLC (issue #220): barra quebrada e o duplo clique não ia para a tela cheia com a janela pequena;
+    // GeForce NOW (issues #195 e #197): os botões do Windows apareciam na barra e o jogo abria numa janela pequena
+    L"adobe premiere pro.exe", L"vlc.exe", L"geforcenow.exe",
+    // PeaZip (issue #281, Lazarus/LCL): fechava com a barra do Mac; o usuário tinha de sair do WacOS para usar
+    L"peazip.exe", L"pea.exe",
     L"explorer.exe", L"dwm.exe", L"shell.exe", L"arquivos.exe", L"ajustes.exe", L"monitoratividade.exe", L"terminal.exe", L"calculadora.exe", L"notas.exe",
     L"wacosshell.exe", L"wacosfinder.exe", L"wacossettings.exe", L"wacosactivitymonitor.exe", L"wacosterminal.exe", L"wacoscalculator.exe", L"wacosnotes.exe", L"wacoswindow32host.exe", L"searchhost.exe", L"startmenuexperiencehost.exe",
     L"snippingtool.exe", L"screenclippinghost.exe",  // Ferramenta de Captura (gravação de tela parava: prints do Discord, 19/11/2026)
@@ -143,9 +151,23 @@ void LoadExtra() {
 }
 
 // Um app está em tela cheia exclusiva (Direct3D) ou em modo apresentação/jogo: nenhum gancho novo agora.
+// QUNS_BUSY vem também quando a janela da frente é a NOSSA mesa ou outra janela do Shell que cobre a tela (o Windows
+// acha que é um app em tela cheia): aí o gancho nunca entrava nos apps abertos a partir da mesa (issue #248). Janela do
+// próprio Shell na frente não conta. Quando bloqueia, o log diz (uma vez por minuto) o estado e quem está na frente.
 bool TelaCheiaExclusiva() {
     QUERY_USER_NOTIFICATION_STATE q{};
-    return SUCCEEDED(SHQueryUserNotificationState(&q)) && (q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_BUSY || q == QUNS_PRESENTATION_MODE);
+    if (FAILED(SHQueryUserNotificationState(&q)) || !(q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_BUSY || q == QUNS_PRESENTATION_MODE)) return false;
+    HWND fg = GetForegroundWindow();
+    DWORD fpid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &fpid);
+    if (q == QUNS_BUSY && (!fg || fpid == GetCurrentProcessId())) return false;
+    static ULONGLONG ultimo = 0;
+    if (GetTickCount64() - ultimo > 60000) {
+        ultimo = GetTickCount64();
+        wchar_t cls[64] = {}; if (fg) GetClassNameW(fg, cls, 64);
+        Log(L"janelas: nada novo agora: tela cheia/apresentação (estado %d, frente: %ls, processo %lu)", (int)q, cls, fpid);
+    }
+    return true;
 }
 
 bool CobreMonitor(HWND h) {
@@ -219,6 +241,7 @@ Permissao Allowed(HWND h, DWORD pid, bool* is32) {
     // Xbox/jogos da Loja continuam fora (anti-cheat)
     if (full.find(L"\\windowsapps\\") != std::wstring::npos && (full.find(L"microsoft.gaming") != std::wstring::npos || full.find(L"xbox") != std::wstring::npos)) { r.ok = false; por = L"Xbox"; }
     for (auto e : EXCLUDED_EXE) if (exe == e) r.ok = false;
+    if(compatibility::NativeChrome(exe))r.ok=false;
     // os apps do WacOS: os que usam esta barra carregam a DLL eles mesmos (src\comum\barra_mac.h), com ou sem o
     // Shell; os outros desenham a própria. O gancho aqui punha uma segunda cópia por cima
     // (também as cópias renomeadas na hora de instalar, "inst-...-wacosfinder.exe")

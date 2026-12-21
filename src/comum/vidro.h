@@ -29,15 +29,19 @@ inline void Borda(ID2D1RenderTarget* rt, D2D1_RECT_F r, float rad, float px, boo
         line->Release();
     }
     float w = r.right - r.left, h = r.bottom - r.top;
-    float span = std::min(w, h) * 0.5f + std::max(w, h) * 0.18f;  // até onde o brilho de cada canto chega
-    float gain = (dark ? 0.75f : 0.95f) * k;
-    // reflexo dos cantos bem mais fraco e o fio em volta mais por igual: no macOS 26 a borda é um fio fino quase
-    // uniforme (prints do usuário, 16/11/2026); antes o canto de cima à esquerda acendia forte
-    // dois degradês: do canto de cima à esquerda (luz) e do de baixo à direita (reflexo), sumindo para o meio
+    float span = std::min(w, h) * 0.52f + std::max(w, h) * 0.22f;  // smooth diagonal taper along straight edges
+    float gain = (dark ? 0.85f : 0.96f) * k;
+    // Directional -45° key strike (top-left) + +135° opposing exit crescent (bottom-right),
+    // fading smoothly to near-zero in perpendicular dead zones (matching WWDC25 3D glass thickness optics).
     auto corner = [&](float x0, float y0, float x1, float y1, float a) -> ID2D1LinearGradientBrush* {
-        D2D1_GRADIENT_STOP st[3] = { { 0, D2D1::ColorF(1, 1, 1, a) }, { 0.45f, D2D1::ColorF(1, 1, 1, a * 0.28f) }, { 1, D2D1::ColorF(1, 1, 1, 0) } };
+        D2D1_GRADIENT_STOP st[4] = {
+            { 0.00f, D2D1::ColorF(1, 1, 1, a) },
+            { 0.30f, D2D1::ColorF(1, 1, 1, a * 0.54f) },
+            { 0.68f, D2D1::ColorF(1, 1, 1, a * 0.14f) },
+            { 1.00f, D2D1::ColorF(1, 1, 1, 0) }
+        };
         ID2D1GradientStopCollection* sc = nullptr;
-        if (FAILED(rt->CreateGradientStopCollection(st, 3, &sc))) return nullptr;
+        if (FAILED(rt->CreateGradientStopCollection(st, 4, &sc))) return nullptr;
         ID2D1LinearGradientBrush* b = nullptr;
         rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ x0, y0 }, { x1, y1 }), sc, &b);
         sc->Release();
@@ -52,23 +56,23 @@ inline void Borda(ID2D1RenderTarget* rt, D2D1_RECT_F r, float rad, float px, boo
         if (len > 0.5f) { ux = -vx / len; uy = -vy / len; } else { ux = uy = 0.70711f; }
         kx = cx - ux * (w / 2); ky = cy - uy * (h / 2);
     } else { ux = uy = 0.70711f; }
-    ID2D1LinearGradientBrush* lit = spec > 0.001f ? corner(kx, ky, kx + ux * d, ky + uy * d, 0.42f * gain * spec) : nullptr;
+    ID2D1LinearGradientBrush* lit = spec > 0.001f ? corner(kx, ky, kx + ux * d, ky + uy * d, 0.72f * gain * spec) : nullptr;
     float bx = 2 * ((r.left + r.right) / 2) - kx, by = 2 * ((r.top + r.bottom) / 2) - ky;
-    ID2D1LinearGradientBrush* back = spec > 0.001f ? corner(bx, by, bx - ux * d, by - uy * d, 0.20f * gain * spec) : nullptr;
-    // aros de 1 px de fora para dentro: o primeiro é o fio nítido, o segundo um resto bem fraco do brilho.
-    // Eram 5 aros (a borda parecia uma linha grossa); o macOS 26 tem só um fio fino (print do usuário, 16/11/2026)
-    const int N = 2;
-    for (int i = 0; i < N; i++) {
-        float in = (1.0f + i) * px;
-        float a = i == 0 ? 0.85f : 0.10f;
+    ID2D1LinearGradientBrush* back = spec > 0.001f ? corner(bx, by, bx - ux * d, by - uy * d, 0.52f * gain * spec) : nullptr;
+    // Outer sharp chamfer (~1px) + tight directional inward light leak (2-3px) ONLY on struck arcs
+    const float insets[3] = { 0.65f * px, 1.55f * px, 2.55f * px };
+    const float strokes[3] = { 1.0f * px, 1.5f * px, 2.0f * px };
+    const float alphas[3] = { 0.94f, 0.22f, 0.07f };
+    for (int i = 0; i < 3; i++) {
+        float in = insets[i];
         D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in), std::max(0.f, rad - in), std::max(0.f, rad - in));
-        if (lit) { lit->SetOpacity(a); rt->DrawRoundedRectangle(rr, lit, px); }
-        if (back) { back->SetOpacity(a); rt->DrawRoundedRectangle(rr, back, px); }
+        if (lit) { lit->SetOpacity(alphas[i]); rt->DrawRoundedRectangle(rr, lit, strokes[i]); }
+        if (back) { back->SetOpacity(alphas[i]); rt->DrawRoundedRectangle(rr, back, strokes[i]); }
     }
-    {   // fio bem fraco em volta toda (o vidro nunca fica sem borda nos lados)
+    {   // Near-zero ambient continuity so perpendicular dead zones dissolve naturally
         ID2D1SolidColorBrush* amb = nullptr;
-        if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, (clara ? (dark ? 0.24f : 0.42f) : (dark ? 0.16f : 0.22f)) * k), &amb))) {
-            float in = 1.0f * px;
+        if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, (clara ? (dark ? 0.035f : 0.055f) : (dark ? 0.03f : 0.045f)) * k), &amb))) {
+            float in = 0.65f * px;
             rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in), std::max(0.f, rad - in), std::max(0.f, rad - in)), amb, px);
             amb->Release();
         }

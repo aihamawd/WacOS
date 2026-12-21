@@ -6,5 +6,6 @@
 namespace backdrop {
 winrt::Windows::UI::Composition::Compositor Compositor();     // nullptr antes do primeiro Attach
 winrt::Windows::UI::Composition::CompositionBrush Frost();    // pincel novo: fundo da janela com o fosco do Tahoe
+winrt::Windows::UI::Composition::CompositionBrush VeilFrost(float sigma = 4.5f); // desfoque progressivo variável atrás da Central
 winrt::Windows::UI::Composition::CompositionBrush FrostFor(winrt::Windows::UI::Composition::Compositor const& c);  // idem, noutro compositor
 }

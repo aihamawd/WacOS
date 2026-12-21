@@ -1,4 +1,4 @@
-﻿// Mission Control: as janelas da mesa atual espalhadas sem se sobrepor (miniaturas vivas do DWM,
+// Mission Control: as janelas da mesa atual espalhadas sem se sobrepor (miniaturas vivas do DWM,
 // perto de onde já estavam), a barra de Mesas no topo e o Dock por cima, como no macOS Sequoia.
 // As Mesas são as áreas de trabalho virtuais do Windows (trocar e criar com Win+Ctrl+setas/D).
 // Abrir e fechar são feitos pelo compositor do Windows (DirectComposition): o papel de parede e o
@@ -8,11 +8,18 @@
 #include "shell.h"
 #include <thread>
 #include <mutex>
+#include <map>
 #include <dwmapi.h>
 #include <dcomp.h>
+#include <d2d1effects.h>
+#include <cmath>
 #include <shobjidl.h>
 #include <algorithm>
 #include "../comum/idioma.h"
+#include "tahoe-layout-local.h"
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
 
 namespace {
 
@@ -59,6 +66,7 @@ IDWriteTextFormat *g_tfDesk, *g_tfTitle, *g_tfPlus;
 // Arrastar uma janela até uma Mesa da faixa de cima leva a janela para lá (como no Mac). A janela segue o
 // ponteiro e encolhe chegando perto da faixa; solta na Mesa, ela voa até a miniatura e some dali.
 int g_drag = -1;            // janela pressionada
+bool g_lDown;               // o botão esquerdo desceu nesta janela (um "subir" vindo de fora não é clique, issue #99)
 bool g_dragging;            // já mexeu (senão é um clique)
 D2D1_POINT_2F g_dragStart{}, g_dragGrab{};  // onde apertou; ponto da janela sob o ponteiro (0..1)
 D2D1_RECT_F g_dragBase{};   // tamanho da janela quando começou a arrastar (px)
@@ -67,9 +75,117 @@ struct Fly { HWND h; HTHUMBNAIL th; RECT src; D2D1_RECT_F from, to; double t0; }
 std::vector<Fly> g_fly;     // janelas indo para outra Mesa
 const double FLY_MS = 380;
 
-struct Desk { std::wstring name; };
+struct Desk { std::wstring name; GUID id{}; bool isAppSpace = false; std::wstring wallPath; D2D1_RECT_F fromRect{}, toRect{}; bool hasAnimRect = false; };
+struct OtherMini {int desk;HTHUMBNAIL thumb;RECT frame;std::wstring label;ID2D1Bitmap* cached=nullptr;};
+std::vector<OtherMini> g_otherMinis;
+void ClearOtherMinis(){for(auto& x:g_otherMinis){if(x.thumb)DwmUnregisterThumbnail(x.thumb);if(x.cached)x.cached->Release();}g_otherMinis.clear();}
 std::vector<Desk> g_desks;
 int g_cur = 0;
+
+struct WallCacheEntry { std::wstring path; ID2D1Bitmap* bmp = nullptr; std::vector<BYTE> px; UINT w = 0, h = 0; bool loading = false, failed = false; };
+std::map<std::wstring, WallCacheEntry> g_wallCache;
+std::mutex g_wallCacheMx;
+void Paint();
+void ClearWallCache() {
+    std::lock_guard<std::mutex> lk(g_wallCacheMx);
+    for (auto& kv : g_wallCache) {
+        if (kv.second.bmp) { kv.second.bmp->Release(); kv.second.bmp = nullptr; }
+        kv.second.px.clear(); kv.second.px.shrink_to_fit();
+        kv.second.loading = false; kv.second.failed = false;
+    }
+    g_wallCache.clear();
+}
+ID2D1Bitmap* DeskWallBitmap(const std::wstring& path) {
+    if (path.empty()) return g_deskWall ? g_deskWall : g_wall;
+    bool needSpawn = false;
+    {
+        std::lock_guard<std::mutex> lk(g_wallCacheMx);
+        auto& e = g_wallCache[path];
+        e.path = path;
+        if (e.bmp) return e.bmp;
+        if (!e.px.empty()) {
+            e.bmp = ui::Bitmap(ui::Gpu(), e.w, e.h, e.px);
+            e.px.clear(); e.px.shrink_to_fit();
+            if (e.bmp) return e.bmp;
+            e.failed = true;
+        }
+        if (!e.loading && !e.failed) { e.loading = true; needSpawn = true; }
+    }
+    if (needSpawn) {
+        std::wstring wp = path;
+        std::thread([wp] {
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+            HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            UINT ww = 0, wh = 0; std::vector<BYTE> px;
+            bool ok = ui::LoadPng(wp, ww, wh, px);
+            if (ok) { ui::Downscale(ww, wh, px, 1024); px.shrink_to_fit(); }
+            if (SUCCEEDED(ci)) CoUninitialize();
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            {
+                std::lock_guard<std::mutex> lk(g_wallCacheMx);
+                auto it = g_wallCache.find(wp);
+                if (it != g_wallCache.end()) {
+                    it->second.loading = false;
+                    if (ok) { it->second.px = std::move(px); it->second.w = ww; it->second.h = wh; }
+                    else it->second.failed = true;
+                }
+            }
+            shell::NaInterface([] { if (g_open && !g_closing) Paint(); });
+        }).detach();
+    }
+    return g_deskWall ? g_deskWall : g_wall;
+}
+
+double g_stripAnimAt = 0;
+constexpr float STRIP_ANIM_MS = 220.f;
+float StripProgress() {
+    if (!g_stripAnimAt || anim::reduceMotion) return 1.f;
+    return anim::EaseOut(std::clamp((float)((anim::Now() - g_stripAnimAt) / STRIP_ANIM_MS), 0.f, 1.f));
+}
+struct RemovingDesk { D2D1_RECT_F from{}, to{}; double at = 0; ID2D1Bitmap* wall = nullptr; bool active = false; };
+RemovingDesk g_removingDesk;
+
+int g_deskDrag = -1;
+bool g_deskDragging = false;
+int g_deskDropIdx = -1;
+float g_deskDragStartX = 0, g_deskDragCurX = 0;
+
+ID2D1Bitmap* g_mcSlideOut = nullptr;
+int g_mcSlideDir = 0;
+double g_mcSlideAt = 0;
+constexpr float MC_SLIDE_MS = 260.f;
+float McSlideProgress() {
+    if (!g_mcSlideDir || anim::reduceMotion) return 1.f;
+    return std::clamp((float)((anim::Now() - g_mcSlideAt) / MC_SLIDE_MS), 0.f, 1.f);
+}
+float McSlideOffsetPx() {
+    if (!g_mcSlideDir || McSlideProgress() >= 1.f) return 0.f;
+    float t = anim::EaseOut(McSlideProgress());
+    return g_mcSlideDir * (float)(g_mon.right - g_mon.left) * (t - 1.f);
+}
+double g_insertAt=0; int g_insertIndex=-1;
+D2D1_RECT_F g_insertFrom{};
+constexpr float INSERT_MS=340.f;
+float g_addFrom=0,g_addTo=0;
+double g_addAt=0;
+constexpr float ADD_PREVIEW_MS=180.f; // provisional, not measured Apple timing
+float AddPreviewProgress() {
+    if(anim::reduceMotion)return 1.f;
+    return std::clamp((float)((anim::Now()-g_addAt)/ADD_PREVIEW_MS),0.f,1.f);
+}
+float AddPreviewAmount() {
+    return g_addFrom+(g_addTo-g_addFrom)*anim::EaseOut(AddPreviewProgress());
+}
+void SetAddPreview(bool show) {
+    float target=show?1.f:0.f;
+    if(target==g_addTo)return;
+    g_addFrom=AddPreviewAmount();g_addTo=target;g_addAt=anim::Now();
+    ui::FrameClock(g_wnd,WM_MC_FRAME,true);
+}
+float InsertProgress(){
+    if(g_insertIndex<0||anim::reduceMotion)return 1.f;
+    return anim::EaseOut(std::clamp((float)((anim::Now()-g_insertAt)/INSERT_MS),0.f,1.f));
+}
 std::wstring g_appId, g_appName;  // Exposé do app: só as janelas deste app (vazio = Mission Control)
 bool g_appNext;  // ToggleApp pediu: a abertura que vem é o Exposé do app
 // a faixa de Mesas (no Exposé do app ela não existe; no Leopard também não: o Exposé do 10.5 só espalha as janelas)
@@ -123,16 +239,29 @@ void LoadDesks() {
     BYTE ids[16 * 32]; DWORD cb = sizeof(ids);
     BYTE cur[16]; DWORD cc = sizeof(cur);
     bool hasCur = RegGetValueW(HKEY_CURRENT_USER, key, L"CurrentVirtualDesktop", RRF_RT_REG_BINARY, nullptr, cur, &cc) == ERROR_SUCCESS && cc == 16;
+    int deskNum = 1;
     if (RegGetValueW(HKEY_CURRENT_USER, key, L"VirtualDesktopIDs", RRF_RT_REG_BINARY, nullptr, ids, &cb) == ERROR_SUCCESS && cb >= 16) {
         for (DWORD i = 0; i + 16 <= cb; i += 16) {
             GUID g; memcpy(&g, ids + i, 16);
             wchar_t gs[64]; StringFromGUID2(g, gs, 64);
             std::wstring sub = std::wstring(key) + L"\\Desktops\\" + gs;
+            bool isApp = mesas::IsAppSpace(g);
             wchar_t name[128] = {}; DWORD nb = sizeof(name);
-            std::wstring n = RegGetValueW(HKEY_CURRENT_USER, sub.c_str(), L"Name", RRF_RT_REG_SZ, nullptr, name, &nb) == ERROR_SUCCESS && name[0]
-                                 ? name : Tr(L"Mesa ") + std::to_wstring(i / 16 + 1);
+            bool hasCustom = RegGetValueW(HKEY_CURRENT_USER, sub.c_str(), L"Name", RRF_RT_REG_SZ, nullptr, name, &nb) == ERROR_SUCCESS && name[0];
+            bool isDefaultName = !hasCustom;
+            if (!isApp && hasCustom) {
+                std::wstring s(name);
+                if (s.rfind(L"Desktop ", 0) == 0 || s.rfind(L"Mesa ", 0) == 0) isDefaultName = true;
+            }
+            std::wstring n = isApp ? (hasCustom ? std::wstring(name) : Tr(L"App Space"))
+                                   : (isDefaultName ? (Tr(L"Mesa ") + std::to_wstring(deskNum++)) : std::wstring(name));
             if (hasCur && !memcmp(cur, ids + i, 16)) g_cur = (int)g_desks.size();
-            g_desks.push_back({ n });
+            Desk d{};
+            d.name = n;
+            d.id = g;
+            d.isAppSpace = isApp;
+            d.wallPath = mesas::WallpaperForDesktop(g);
+            g_desks.push_back(std::move(d));
         }
     }
     if (g_desks.empty()) g_desks.push_back({ Tr(L"Mesa 1") });
@@ -169,7 +298,116 @@ bool Wanted(HWND h, IVirtualDesktopManager* vdm) {
     return IntersectRect(&x, &r, &g_mon) != FALSE;
 }
 
+void CollectOtherMinis(){
+    ClearOtherMinis();
+    if(!Bar()||mesa::Standalone())return;
+    IVirtualDesktopManager* vdm=nullptr;
+    if(FAILED(CoCreateInstance(CLSID_VirtualDesktopManager,nullptr,CLSCTX_ALL,IID_PPV_ARGS(&vdm)))||!vdm)return;
+    for(HWND h=GetTopWindow(nullptr);h&&g_otherMinis.size()<48;h=GetWindow(h,GW_HWNDNEXT)){
+        DWORD cloak=0;DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloak,sizeof(cloak));
+        if((!IsWindowVisible(h)&&!(cloak&2))||IsIconic(h)||apps::IsShellWindow(h)||shell::Nossa(h)||GetWindow(h,GW_OWNER)||!GetWindowTextLengthW(h))continue;
+        if(GetWindowLongPtrW(h,GWL_EXSTYLE)&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE))continue;
+        GUID id{};if(FAILED(vdm->GetWindowDesktopId(h,&id)))continue;
+        int index=-1;for(int i=0;i<(int)g_desks.size();++i)if(IsEqualGUID(id,g_desks[i].id)){index=i;break;}
+        if(index<0||index==g_cur)continue;
+        RECT r{};if(FAILED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r))))GetWindowRect(h,&r);
+        RECT clip{};if(!IntersectRect(&clip,&r,&g_mon)||r.right-r.left<60||r.bottom-r.top<40)continue;
+        HTHUMBNAIL th=nullptr;std::vector<BYTE> px;UINT w=0,height=0;ID2D1Bitmap* cached=nullptr;
+        if(mesas::Preview(h,px,w,height))cached=ui::Bitmap(ui::Gpu(),w,height,px);
+        // Cloaked off-desktop windows do not have reliable DWM content. Use cached pixels or a visible card.
+        std::wstring label=g_desks[index].name;if(auto* app=apps::OfWindow(h);app&&!app->name.empty())label=app->name;
+        g_otherMinis.push_back({index,th,r,label,cached});
+    }
+    vdm->Release();
+}
+float BarHeightPx(float bar);
+struct AppBadge{HWND overlay=nullptr;int size=0;};
+std::map<HWND,AppBadge> g_appBadges;
+bool TahoeBadges(){return liquid::On()&&!liquid::Golden()&&Bar();}
+void ClearAppBadges(){
+    for(auto& kv:g_appBadges)if(kv.second.overlay)DestroyWindow(kv.second.overlay);
+    g_appBadges.clear();
+}
+bool BuildAppBadge(HWND source,AppBadge& badge,float sc){
+    UINT w=0,h=0;std::vector<BYTE> pixels;bool mac=false;
+    if(auto* a=apps::OfWindow(source)){
+        apps::EnsureIcon(*a,128);w=a->iw;h=a->ih;pixels=a->icon;mac=a->mac;
+    }
+    if(!w||!h||pixels.empty()){
+        auto id=apps::IdOfWindow(source);
+        if(id.rfind(L"aumid:",0)==0)id=L"shell:AppsFolder\\"+id.substr(6);
+        if(id.empty()||!ui::ShellImage(id,128,w,h,pixels,true))return false;
+    }
+    if(!w||!h||pixels.size()!=size_t(w)*h*4)return false;
+    // Use the existing themed icon pixels (including personal icon overrides).
+    float visible=32.f*sc,full=mac?visible/.805f:visible;
+    int n=std::max(16,int(std::ceil(full+6*sc)));
+    float k=full/std::max(w,h),dw=w*k,dh=h*k;
+    std::vector<BYTE> rgba(size_t(n)*n*4,0);
+    // Bilinear sampling of premultiplied pixels; done once per overview.
+    for(int y=0;y<n;++y)for(int x=0;x<n;++x){
+        float sx=(x+.5f-(n-dw)*.5f)/k-.5f,sy=(y+.5f-(n-dh)*.5f)/k-.5f;
+        if(sx<-.5f||sy<-.5f||sx>w-.5f||sy>h-.5f)continue;
+        sx=std::clamp(sx,0.f,float(w-1));sy=std::clamp(sy,0.f,float(h-1));
+        UINT x0=UINT(sx),y0=UINT(sy),x1=std::min(x0+1,w-1),y1=std::min(y0+1,h-1);
+        float u=sx-x0,v=sy-y0;
+        auto dest=(size_t(y)*n+x)*4;
+        for(int c=0;c<4;++c)rgba[dest+c]=BYTE(std::clamp((1-v)*((1-u)*pixels[(size_t(y0)*w+x0)*4+c]+u*pixels[(size_t(y0)*w+x1)*4+c])+v*((1-u)*pixels[(size_t(y1)*w+x0)*4+c]+u*pixels[(size_t(y1)*w+x1)*4+c]),0.f,255.f));
+    }
+    // Under-icon soft shadow from the source alpha, preserving transparent edges.
+    std::vector<BYTE> out(rgba);
+    for(int y=0;y<n;++y)for(int x=0;x<n;++x){
+        float a=0,weight=0;for(int yy=-2;yy<=2;++yy)for(int xx=-2;xx<=2;++xx){
+            int sx=x+xx,sy=y+yy-2;if(sx<0||sy<0||sx>=n||sy>=n)continue;
+            float wt=1.f/(1+xx*xx+yy*yy);a+=rgba[(size_t(sy)*n+sx)*4+3]*wt;weight+=wt;
+        }
+        size_t i=(size_t(y)*n+x)*4;
+        if(weight>0)out[i+3]=BYTE(std::min(255.f,float(rgba[i+3])+a/weight*.24f*(1-rgba[i+3]/255.f)));
+    }
+    HWND overlay=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
+        L"STATIC",L"",WS_POPUP,0,0,n,n,g_wnd,nullptr,GetModuleHandleW(nullptr),nullptr);
+    if(!overlay)return false;
+    BITMAPINFO bi{};bi.bmiHeader={sizeof(BITMAPINFOHEADER),n,-n,1,32,BI_RGB};
+    void* bits=nullptr;HDC mem=CreateCompatibleDC(nullptr);
+    HBITMAP dib=mem?CreateDIBSection(mem,&bi,DIB_RGB_COLORS,&bits,nullptr,0):nullptr;
+    bool ok=false;
+    if(dib&&bits){memcpy(bits,out.data(),out.size());auto old=SelectObject(mem,dib);
+        POINT src{0,0};SIZE size{n,n};BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
+        ok=UpdateLayeredWindow(overlay,nullptr,nullptr,&size,mem,&src,0,&blend,ULW_ALPHA)!=FALSE;
+        SelectObject(mem,old);}
+    if(dib)DeleteObject(dib);if(mem)DeleteDC(mem);
+    if(!ok){DestroyWindow(overlay);return false;}
+    badge={overlay,n};return true;
+}
+void PlaceAppBadges(){
+    if(!TahoeBadges()||!g_open||g_closing||!IsWindowVisible(g_wnd)){
+        for(auto& kv:g_appBadges)if(kv.second.overlay)ShowWindow(kv.second.overlay,SW_HIDE);
+        return;
+    }
+    for(auto it=g_appBadges.begin();it!=g_appBadges.end();){
+        if(std::none_of(g_wins.begin(),g_wins.end(),[&](const Win& w){return w.h==it->first;})){
+            if(it->second.overlay)DestroyWindow(it->second.overlay);it=g_appBadges.erase(it);
+        }else ++it;
+    }
+    // Delay first exposure until overview opening has nearly settled.
+    if(anim::Now()-g_openAt<180&&!anim::reduceMotion)return;
+    float sc=Sc();
+    for(auto& w:g_wins){
+        auto it=g_appBadges.find(w.h);
+        if(it==g_appBadges.end()){AppBadge b{};BuildAppBadge(w.h,b,sc);it=g_appBadges.emplace(w.h,b).first;}
+        auto& badge=it->second;if(!badge.overlay)continue;
+        auto r=Current(w);
+        float off=McSlideOffsetPx();
+        int x=g_mon.left+int(std::lround((r.left+r.right)*.5f+off))-badge.size/2;
+        int y=g_mon.top+int(std::lround(r.bottom+1.f*sc))-badge.size/2;
+        if(r.right-r.left<30*sc||r.bottom<BarHeightPx(BarNow())||y+badge.size>g_mon.bottom||r.right+off<0||r.left+off>W()){
+            ShowWindow(badge.overlay,SW_HIDE);continue;
+        }
+        SetWindowPos(badge.overlay,HWND_TOPMOST,x,y,badge.size,badge.size,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    }
+}
 void Collect() {
+    ClearAppBadges();
     for (auto& w : g_wins) { if (w.th) DwmUnregisterThumbnail(w.th); if (w.mini) DwmUnregisterThumbnail(w.mini); }
     g_wins.clear();
     IVirtualDesktopManager* vdm = nullptr;
@@ -222,6 +460,19 @@ void Layout(float bar) {
     std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return cy(x) < cy(y); });
     auto ww = [&](size_t i) { return (float)(g_wins[i].frame.right - g_wins[i].frame.left); };
     auto wh = [&](size_t i) { return (float)(g_wins[i].frame.bottom - g_wins[i].frame.top); };
+    if(liquid::On()&&!liquid::Golden()&&Bar()&&aw>0&&ah>0&&n<=128){
+        // Preserve the natural relative size of each window. Optimize the common scale
+        // over variable-width rows; do not constrain every thumbnail to an equal cell.
+        std::vector<tahoe_layout::Size> sizes;
+        for(auto i:order)sizes.push_back({ww(i),wh(i)});
+        auto packed=tahoe_layout::Pack(sizes,aw,ah,gap);
+        if(packed.size()==n){
+            for(size_t i=0;i<n;++i){auto q=packed[i];
+                g_wins[order[i]].to={area.left+q.l,area.top+q.t,area.left+q.r,area.top+q.b};
+            }
+            return;
+        }
+    }
     int bestRows = 1; float bestScore = -1;
     for (int rows = 1; rows <= (int)n; rows++) {
         int cols = (int)((n + rows - 1) / rows);
@@ -314,11 +565,12 @@ void UpdateThumbs() {
         p.fSourceClientAreaOnly = FALSE;
         DwmUpdateThumbnailProperties(w.mini, &p);
     }
+    float slideOff = McSlideOffsetPx();
     for (auto& w : g_wins) {
         D2D1_RECT_F c = Current(w);
         DWM_THUMBNAIL_PROPERTIES p{};
         p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
-        p.rcDestination = { (LONG)std::lround(c.left), (LONG)std::lround(c.top), (LONG)std::lround(c.right), (LONG)std::lround(c.bottom) };
+        p.rcDestination = { (LONG)std::lround(c.left + slideOff), (LONG)std::lround(c.top), (LONG)std::lround(c.right + slideOff), (LONG)std::lround(c.bottom) };
         p.rcSource = w.src;
         p.fVisible = !g_compAnim;
         p.opacity = 255;
@@ -335,13 +587,69 @@ D2D1_RECT_F DeskLabelRect(int i, float sc) {  // barra fina: nomes centralizados
     for (int k = 0; k < i; k++) x += ui::TextWidth(g_tfDesk, g_desks[k].name) + 28;
     return { x, 10, x + ui::TextWidth(g_tfDesk, g_desks[i].name) + 24, 38 };
 }
-D2D1_RECT_F DeskThumbRect(int i, float sc) {  // barra aberta: miniaturas das mesas
-    float tw = 180, th = tw * H() / W(), gap = 24;
-    float total = g_desks.size() * tw + (g_desks.size() - 1) * gap;
-    float x = W() / sc / 2 - total / 2 + i * (tw + gap);
-    return { x, 26, x + tw, 26 + th };
+// A single layout for painting, thumbnails, and hit testing.
+float DeskWidth(int count,float sc){
+    return std::clamp((W()/sc-148.f-24.f*std::max(0,count-1))/std::max(1,count),48.f,180.f);
+}
+D2D1_RECT_F DeskSlot(int i,int count,float sc){
+    float tw=DeskWidth(count,sc),th=tw*H()/W(),gap=24;
+    float total=count*tw+(count-1)*gap;
+    float x=W()/sc/2-total/2+i*(tw+gap);
+    return {x,26,x+tw,26+th};
 }
 D2D1_RECT_F PlusRect(float sc) { return { W() / sc - 58, 8, W() / sc - 18, 48 }; }
+struct StripSnapshot { std::vector<std::pair<GUID, D2D1_RECT_F>> rects; };
+StripSnapshot CaptureStripSnapshot(float sc);
+void ApplyStripSnapshot(const StripSnapshot& snap, float sc, int newIdx = -1, const D2D1_RECT_F& newFrom = {});
+
+D2D1_RECT_F DeskThumbRect(int i, float sc) {
+    int count=(int)g_desks.size();
+    auto target=DeskSlot(i,count,sc);
+    if (g_deskDrag >= 0 && g_deskDragging && count > 1) {
+        if (i == g_deskDrag) {
+            float halfW = (target.right - target.left) * 0.5f;
+            float cx = std::clamp(g_deskDragCurX, halfW + 16.f, W() / sc - halfW - 16.f);
+            return { cx - halfW, target.top - 4.f, cx + halfW, target.bottom - 4.f };
+        }
+        int vis = i;
+        if (g_deskDrag < g_deskDropIdx && i > g_deskDrag && i <= g_deskDropIdx) vis = i - 1;
+        else if (g_deskDrag > g_deskDropIdx && i >= g_deskDropIdx && i < g_deskDrag) vis = i + 1;
+        return DeskSlot(vis, count, sc);
+    }
+    float st = StripProgress();
+    if (st < 1.f && i >= 0 && i < count && g_desks[i].hasAnimRect) {
+        return Lerp(g_desks[i].fromRect, target, st);
+    }
+    if(g_insertIndex<0||g_insertIndex!=count-1)return target;
+    float t=InsertProgress();
+    return Lerp(i==g_insertIndex?g_insertFrom:DeskSlot(i,count-1,sc),target,t);
+}
+StripSnapshot CaptureStripSnapshot(float sc) {
+    StripSnapshot snap;
+    for (int i = 0; i < (int)g_desks.size(); i++) snap.rects.push_back({ g_desks[i].id, DeskThumbRect(i, sc) });
+    return snap;
+}
+void ApplyStripSnapshot(const StripSnapshot& snap, float sc, int newIdx, const D2D1_RECT_F& newFrom) {
+    int count = (int)g_desks.size();
+    for (int i = 0; i < count; i++) {
+        g_desks[i].toRect = DeskSlot(i, count, sc);
+        bool found = false;
+        for (const auto& kv : snap.rects) {
+            if (IsEqualGUID(kv.first, g_desks[i].id)) {
+                g_desks[i].fromRect = kv.second;
+                g_desks[i].hasAnimRect = true;
+                found = true;
+                break;
+            }
+        }
+        if (!found && i == newIdx) {
+            g_desks[i].fromRect = newFrom;
+            g_desks[i].hasAnimRect = true;
+        }
+    }
+    g_stripAnimAt = anim::Now();
+    ui::FrameClock(g_wnd, WM_MC_FRAME, true);
+}
 D2D1_POINT_2F CloseCenter(int i, float sc) { D2D1_RECT_F r = DeskThumbRect(i, sc); return { r.left + 3, r.top + 3 }; }
 bool OverClose(int i, D2D1_POINT_2F d, float sc) {
     D2D1_POINT_2F c = CloseCenter(i, sc);
@@ -357,6 +665,65 @@ int HitDesk(D2D1_POINT_2F d, float sc) {  // barra aberta: miniatura (com o nome
 
 void PlaceX();
 
+// Mission Control is a full-width frosted strip, not a Liquid Glass lens.
+void SpacesMaterial(ID2D1DeviceContext* dc,ID2D1SolidColorBrush* br,float wd,float bh,float bar,float reveal,float dim){
+    const auto& st=backdrop::Current();
+    const bool dark=ui::Dark(), tahoe=liquid::On()&&!liquid::Golden();
+    auto r=D2D1::RectF(0,0,wd,bh);
+    dc->PushAxisAlignedClip(r,D2D1_ANTIALIAS_MODE_ALIASED);
+    bool blurred=false;
+    ID2D1Effect *wall=nullptr,*blur=nullptr;
+    if(g_wall&&!st.reduce){
+        if(SUCCEEDED(dc->CreateEffect(CLSID_D2D12DAffineTransform,&wall))&&
+           SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur,&blur))){
+            auto z=g_wall->GetSize();
+            float hd=H()/Sc(),k=std::max(wd/z.width,hd/z.height);
+            wall->SetInput(0,g_wall);
+            wall->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,D2D1::Matrix3x2F::Scale(k,k)*D2D1::Matrix3x2F::Translation((wd-z.width*k)/2,(hd-z.height*k)/2));
+            blur->SetInputEffect(0,wall);
+            blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,48.f);
+            blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,D2D1_BORDER_MODE_HARD);
+            dc->DrawImage(blur,D2D1::Point2F(0,0),r);
+            blurred=true;
+        }
+    }
+    br->SetColor(dark?D2D1::ColorF(.12f,.13f,.15f,blurred?.42f:.97f):D2D1::ColorF(.84f,.87f,.90f,blurred?.48f:.97f));
+    dc->FillRectangle(r,br);
+    dc->PopAxisAlignedClip();
+    if(tahoe&&reveal>.001f){
+        // The screenshot establishes a soft strip shadow. A separate,
+        // restrained wallpaper-only diffusion is provisional: ramp it with
+        // expansion instead of blurring the entire Mission Control workspace.
+        float expansion=std::clamp((bar-.5f)*2.f,0.f,1.f);
+        if(blurred&&expansion>.001f){
+            D2D1_MATRIX_3X2_F tr{};dc->GetTransform(&tr);
+            float edge=bh+tr._32, depth=72.f;
+            auto band=D2D1::RectF(0,edge,wd,edge+depth);
+            dc->SetTransform(D2D1::Matrix3x2F::Identity());
+            D2D1_GRADIENT_STOP stops[]={{0,D2D1::ColorF(1,1,1,.26f*expansion*reveal)},{.45f,D2D1::ColorF(1,1,1,.12f*expansion*reveal)},{1,D2D1::ColorF(1,1,1,0)}};
+            ID2D1GradientStopCollection* gs=nullptr;ID2D1LinearGradientBrush* fade=nullptr;
+            if(SUCCEEDED(dc->CreateGradientStopCollection(stops,3,&gs))&&
+               SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0,edge},{0,edge+depth}),gs,&fade))){
+                dc->PushLayer(D2D1::LayerParameters1(band,nullptr,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,D2D1::IdentityMatrix(),1.f,fade),nullptr);
+                dc->DrawImage(blur,{0,edge},band);
+                br->SetColor(D2D1::ColorF(0,0,0,.22f*dim));dc->FillRectangle(band,br);
+                dc->PopLayer();
+            }
+            if(fade)fade->Release();if(gs)gs->Release();
+            dc->SetTransform(tr);
+        }
+        // Full-width, soft downward shadow; follows the moving strip.
+        const float depth=22.f+10.f*bar;
+        const float a=(dark?.29f:.21f)*reveal;
+        D2D1_GRADIENT_STOP stops[]={{0,D2D1::ColorF(0,0,0,a)},{.20f,D2D1::ColorF(0,0,0,a*.64f)},{.55f,D2D1::ColorF(0,0,0,a*.18f)},{1,D2D1::ColorF(0,0,0,0)}};
+        ID2D1GradientStopCollection* gs=nullptr;ID2D1LinearGradientBrush* shadow=nullptr;
+        if(SUCCEEDED(dc->CreateGradientStopCollection(stops,4,&gs))&&
+           SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0,bh},{0,bh+depth}),gs,&shadow)))
+            dc->FillRectangle(D2D1::RectF(0,bh,wd,bh+depth),shadow);
+        if(shadow)shadow->Release();if(gs)gs->Release();
+    }
+    if(blur)blur->Release();if(wall)wall->Release();
+}
 void Paint() {
     if (!g_wnd || !g_open) return;
     float sc = Sc();
@@ -366,16 +733,29 @@ void Paint() {
     // fundo: o papel de parede, escurecendo um pouco (no fechar, clareia de volta)
     float dim = g_closing ? 1 - Progress() : anim::EaseOut((float)((anim::Now() - g_openAt) / ANIM_MS));
     if (g_comp) dim = 1;
+    float mcSlideT = McSlideProgress();
+    bool mcSliding = g_mcSlideDir != 0 && mcSlideT < 1.f && !g_closing;
+    float mcSlideE = mcSliding ? anim::EaseOut(mcSlideT) : 1.f;
+    float mcDxIn = mcSliding ? g_mcSlideDir * Wd * (mcSlideE - 1.f) : 0.f;
+    float mcDxOut = mcSliding ? g_mcSlideDir * Wd * mcSlideE : 0.f;
+    if (mcSlideT >= 1.f && g_mcSlideDir != 0) {
+        if (g_mcSlideOut) { g_mcSlideOut->Release(); g_mcSlideOut = nullptr; }
+        g_mcSlideDir = 0;
+    }
     if (g_comp) {
     } else if (g_wall) {
         auto s = g_wall->GetSize();
         float k = std::max(Wd / s.width, Hd / s.height);
-        dc->DrawBitmap(g_wall, D2D1::RectF((Wd - s.width * k) / 2, (Hd - s.height * k) / 2, (Wd + s.width * k) / 2, (Hd + s.height * k) / 2), 1,
-                       D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        D2D1_RECT_F wr{ (Wd - s.width * k) / 2 + mcDxIn, (Hd - s.height * k) / 2, (Wd + s.width * k) / 2 + mcDxIn, (Hd + s.height * k) / 2 };
+        dc->DrawBitmap(g_wall, wr, 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
     } else dc->Clear(D2D1::ColorF(0.08f, 0.12f, 0.28f, 1));
     ID2D1SolidColorBrush* br = nullptr;
-    dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, (liquid::Leopard() ? 0.45f : 0.22f) * dim), &br);  // Leopard: escurece mais (cinza, sem desfoque)
+    if(FAILED(dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, (liquid::Leopard() ? 0.45f : 0.22f) * dim), &br))||!br){ui::GpuEnd(g_s);return;}  // Leopard: escurece mais (cinza, sem desfoque)
     if (!g_comp) dc->FillRectangle(D2D1::RectF(0, 0, Wd, Hd), br);
+    if (mcSliding && g_mcSlideOut) {
+        float bhTop = Bar() ? BarHeightPx(BarNow()) / sc : 0.f;
+        dc->DrawBitmap(g_mcSlideOut, D2D1::RectF(mcDxOut, bhTop, mcDxOut + Wd, Hd), 1, D2D1_INTERPOLATION_MODE_LINEAR);
+    }
 
     if (!Bar()) {  // Exposé do app: o nome do app no alto, no lugar da faixa de Mesas
         D2D1_LAYER_PARAMETERS lpa = D2D1::LayerParameters(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), dim);
@@ -383,81 +763,165 @@ void Paint() {
         dc->PushLayer(lpa, la);
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f));
         if (!g_appId.empty()) dc->DrawTextW(g_appName.c_str(), (UINT32)g_appName.size(), g_tfDesk, D2D1::RectF(0, 18, Wd, 50), br);
-        dc->PopLayer(); la->Release();
+        dc->PopLayer(); if(la)la->Release();
         goto windows;
     }
     {
     // barra de Mesas
     float bar = BarNow();
     float bh = BarHeightPx(bar) / sc;
-    br->SetColor(D2D1::ColorF(0, 0, 0, (0.10f + 0.12f * bar) * dim));
-    dc->FillRectangle(D2D1::RectF(0, 0, Wd, bh), br);
+    if(liquid::On()){
+        float reveal=g_closing?1-Progress():anim::EaseOut(std::clamp((float)((anim::Now()-g_openAt)/ANIM_MS),0.f,1.f));
+        float dy=-(bh+2)*(1-reveal);
+        dc->SetTransform(D2D1::Matrix3x2F::Translation(0,dy));
+        SpacesMaterial(dc,br,Wd,bh,bar,reveal,dim);
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    }
+    else{
+        br->SetColor(D2D1::ColorF(0, 0, 0, (0.10f + 0.12f * bar) * dim));
+        dc->FillRectangle(D2D1::RectF(0, 0, Wd, bh), br);
+    }
+    if(liquid::On())dc->SetTransform(D2D1::Matrix3x2F::Translation(0,-(bh+2)*(1-(g_closing?1-Progress():anim::EaseOut(std::clamp((float)((anim::Now()-g_openAt)/ANIM_MS),0.f,1.f))))));
     D2D1_LAYER_PARAMETERS lp = D2D1::LayerParameters(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), dim);
     ID2D1Layer* layer = nullptr;
     dc->CreateLayer(nullptr, &layer);
     dc->PushLayer(lp, layer);
+    const bool lightStrip=liquid::On()&&!ui::Dark();
+    const auto stripInk=[&](float a){return lightStrip?D2D1::ColorF(.12f,.14f,.17f,a):D2D1::ColorF(1,1,1,a);};
     if (bar < 0.5f) {
         float a = 1 - bar * 2;
         for (int i = 0; i < (int)g_desks.size(); i++) {
             D2D1_RECT_F r = DeskLabelRect(i, sc);
-            if (i == g_cur) { br->SetColor(D2D1::ColorF(1, 1, 1, 0.16f * a)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, 7, 7), br); }
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f * a));
+            if (i == g_cur) { br->SetColor(stripInk(0.16f * a)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, 7, 7), br); }
+            br->SetColor(stripInk(.92f*a));
             dc->DrawTextW(g_desks[i].name.c_str(), (UINT32)g_desks[i].name.size(), g_tfDesk, r, br);
         }
     } else {
-        float a = bar * 2 - 1;
-        for (int i = 0; i < (int)g_desks.size(); i++) {
-            D2D1_RECT_F r = DeskThumbRect(i, sc);
-            if (!g_deskWall) {  // a thread já leu o arquivo: vira bitmap aqui (contexto da GPU desta thread)
-                std::lock_guard<std::mutex> lk(g_deskMx);
-                if (g_deskReady && !g_deskPx.empty()) { g_deskWall = ui::Bitmap(ui::Gpu(), g_deskW, g_deskH, g_deskPx); g_deskPx.clear(); g_deskPx.shrink_to_fit(); }
+        float stripAlpha = bar * 2 - 1;
+        if (!g_deskWall) {
+            std::lock_guard<std::mutex> lk(g_deskMx);
+            if (g_deskReady && !g_deskPx.empty()) { g_deskWall = ui::Bitmap(ui::Gpu(), g_deskW, g_deskH, g_deskPx); g_deskPx.clear(); g_deskPx.shrink_to_fit(); }
+        }
+        if (g_removingDesk.active) {
+            float rt = anim::reduceMotion ? 1.f : std::clamp((float)((anim::Now() - g_removingDesk.at) / STRIP_ANIM_MS), 0.f, 1.f);
+            if (rt >= 1.f) {
+                g_removingDesk.active = false;
+            } else {
+                float re = anim::EaseOut(rt);
+                D2D1_RECT_F rr = Lerp(g_removingDesk.from, g_removingDesk.to, re);
+                float ra = stripAlpha * (1.f - re);
+                ID2D1Bitmap* rbmp = g_removingDesk.wall ? g_removingDesk.wall : (g_deskWall ? g_deskWall : g_wall);
+                if (rbmp && rr.right > rr.left + 1.f && rr.bottom > rr.top + 1.f) {
+                    dc->DrawBitmap(rbmp, rr, ra, D2D1_INTERPOLATION_MODE_LINEAR);
+                }
             }
-            ID2D1Bitmap* deskBmp = g_deskWall ? g_deskWall : g_wall;
-            if (!deskBmp) {  // ainda carregando: caixa escura no lugar (nunca só o nome solto)
+        }
+        auto drawDesk = [&](int i) {
+            float a = stripAlpha * (i == g_insertIndex ? InsertProgress() : 1.f);
+            D2D1_RECT_F r = DeskThumbRect(i, sc);
+            ID2D1Bitmap* deskBmp = DeskWallBitmap(g_desks[i].wallPath);
+            if (!deskBmp) {
                 br->SetColor(D2D1::ColorF(0.18f, 0.18f, 0.20f, 0.85f * a));
                 dc->FillRoundedRectangle(D2D1::RoundedRect(r, 6, 6), br);
             }
             if (deskBmp) {
                 ID2D1RoundedRectangleGeometry* rg = nullptr;
                 ID2D1Factory* f = nullptr; dc->GetFactory(&f);
-                f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(r, 6, 6), &rg);
+                if (f) f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(r, 6, 6), &rg);
                 ID2D1Layer* l2 = nullptr; dc->CreateLayer(nullptr, &l2);
-                dc->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), rg, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), a), l2);
-                dc->DrawBitmap(deskBmp, r, 1, D2D1_INTERPOLATION_MODE_LINEAR);
-                dc->PopLayer();
-                l2->Release(); rg->Release(); f->Release();
+                if (rg && l2) {
+                    dc->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), rg, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), a), l2);
+                    dc->DrawBitmap(deskBmp, r, 1, D2D1_INTERPOLATION_MODE_LINEAR);
+                    dc->PopLayer();
+                } else {
+                    dc->DrawBitmap(deskBmp, r, a, D2D1_INTERPOLATION_MODE_LINEAR);
+                }
+                if (l2) l2->Release(); if (rg) rg->Release(); if (f) f->Release();
             }
-            if (i == g_cur) {
-                br->SetColor(D2D1::ColorF(0.04f, 0.52f, 1, a));
-                dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - 2.5f, r.top - 2.5f, r.right + 2.5f, r.bottom + 2.5f), 8, 8), br, 3);
+            if (i != g_cur) {
+                for (auto it = g_otherMinis.rbegin(); it != g_otherMinis.rend(); ++it) {
+                    auto& x = *it; if (x.desk != i) continue;
+                    RECT clip{}; if (!IntersectRect(&clip, &x.frame, &g_mon)) continue;
+                    float kx = (r.right - r.left) / W(), ky = (r.bottom - r.top) / H();
+                    auto card = D2D1::RectF(r.left + (clip.left - g_mon.left) * kx, r.top + (clip.top - g_mon.top) * ky,
+                        r.left + (clip.right - g_mon.left) * kx, r.top + (clip.bottom - g_mon.top) * ky);
+                    if (x.cached) {
+                        auto z = x.cached->GetSize();
+                        float fw = float(x.frame.right - x.frame.left), fh = float(x.frame.bottom - x.frame.top);
+                        auto source = D2D1::RectF((clip.left - x.frame.left) * z.width / fw, (clip.top - x.frame.top) * z.height / fh,
+                            (clip.right - x.frame.left) * z.width / fw, (clip.bottom - x.frame.top) * z.height / fh);
+                        dc->DrawBitmap(x.cached, card, a, D2D1_INTERPOLATION_MODE_LINEAR, source);
+                    } else {
+                        br->SetColor(D2D1::ColorF(.12f, .13f, .16f, .9f * a));
+                        dc->FillRoundedRectangle(D2D1::RoundedRect(card, 4, 4), br);
+                        br->SetColor(D2D1::ColorF(.75f, .76f, .79f, .9f * a));
+                        dc->DrawRoundedRectangle(D2D1::RoundedRect(card, 4, 4), br, 1);
+                        if (card.right - card.left > 28 && card.bottom - card.top > 16) {
+                            br->SetColor(D2D1::ColorF(1, 1, 1, .94f * a));
+                            dc->DrawTextW(x.label.c_str(), (UINT32)x.label.size(), g_tfDesk, card, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        }
+                    }
+                }
             }
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f * a));
+            if (i == g_cur && !(g_deskDragging && i == g_deskDrag)) {
+                br->SetColor(D2D1::ColorF(0.23f, 0.55f, 1, a));
+                dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - 2.5f, r.top - 2.5f, r.right + 2.5f, r.bottom + 2.5f), 8, 8), br, liquid::On() && !liquid::Golden() ? 2.f : 3.f);
+            }
+            br->SetColor(stripInk(.92f * a));
             dc->DrawTextW(g_desks[i].name.c_str(), (UINT32)g_desks[i].name.size(), g_tfDesk, D2D1::RectF(r.left - 20, r.bottom + 6, r.right + 20, r.bottom + 30), br);
-        }
-        // X da Mesa sob o mouse (só com mais de uma): círculo escuro com borda clara
-        if (g_hoverDesk >= 0 && g_hoverDesk < (int)g_desks.size() && g_desks.size() > 1 && !g_closing) {
+        };
+        for (int i = 0; i < (int)g_desks.size(); i++) if (!(g_deskDragging && i == g_deskDrag)) drawDesk(i);
+        if (g_deskDragging && g_deskDrag >= 0 && g_deskDrag < (int)g_desks.size()) drawDesk(g_deskDrag);
+        float a = stripAlpha;
+        // Light circular X close badge on hover (macOS style)
+        if (!g_deskDragging && g_hoverDesk >= 0 && g_hoverDesk < (int)g_desks.size() && g_desks.size() > 1 && !g_closing) {
             D2D1_POINT_2F c = CloseCenter(g_hoverDesk, sc);
-            br->SetColor(g_hoverX ? D2D1::ColorF(0.30f, 0.30f, 0.31f, a) : D2D1::ColorF(0.17f, 0.17f, 0.18f, 0.95f * a));
-            dc->FillEllipse(D2D1::Ellipse(c, 11, 11), br);
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.35f * a));
-            dc->DrawEllipse(D2D1::Ellipse(c, 10.5f, 10.5f), br, 1);
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.95f * a));
-            float k = 3.6f;
-            dc->DrawLine({ c.x - k, c.y - k }, { c.x + k, c.y + k }, br, 1.8f);
-            dc->DrawLine({ c.x - k, c.y + k }, { c.x + k, c.y - k }, br, 1.8f);
+            br->SetColor(D2D1::ColorF(0, 0, 0, 0.18f * a));
+            dc->FillEllipse(D2D1::Ellipse({ c.x, c.y + 0.8f }, 10.5f, 10.5f), br);
+            br->SetColor(g_hoverX ? D2D1::ColorF(0.82f, 0.82f, 0.84f, a) : D2D1::ColorF(0.92f, 0.92f, 0.94f, 0.96f * a));
+            dc->FillEllipse(D2D1::Ellipse(c, 10, 10), br);
+            br->SetColor(D2D1::ColorF(0, 0, 0, 0.12f * a));
+            dc->DrawEllipse(D2D1::Ellipse(c, 9.6f, 9.6f), br, 0.9f);
+            br->SetColor(D2D1::ColorF(0.24f, 0.24f, 0.26f, a));
+            float k = 3.5f;
+            dc->DrawLine({ c.x - k, c.y - k }, { c.x + k, c.y + k }, br, 1.7f);
+            dc->DrawLine({ c.x - k, c.y + k }, { c.x + k, c.y - k }, br, 1.7f);
         }
     }
-    D2D1_RECT_F pr = PlusRect(sc);  // "+": nova mesa, numa caixa translúcida na barra aberta
+    D2D1_RECT_F pr = PlusRect(sc);  // bare "+" over peeking wallpaper card (no circle behind +)
     float px = (pr.left + pr.right) / 2, py = (pr.top + pr.bottom) / 2 + bar * 50;
-    if (bar > 0.01f) {
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.14f * bar));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px - 22, py - 22, px + 22, py + 22), 8, 8), br);
+    if(liquid::On()&&!liquid::Golden()&&bar>0.5f&&!g_closing) {
+        const float reveal=AddPreviewAmount();
+        if(reveal>0.001f){
+            const float tw=DeskWidth((int)g_desks.size()+1,sc),th=tw*H()/W();
+            const float x=Wd-tw*.52f*reveal;
+            const D2D1_RECT_F ghost{x,26.f,x+tw,26.f+th};
+            std::wstring defWall=shell::Setting(L"default_new_space_wallpaper",L"");
+            ID2D1Bitmap* bmp=DeskWallBitmap(defWall);
+            ID2D1RoundedRectangleGeometry* geo=nullptr;
+            ID2D1Factory* factory=nullptr;dc->GetFactory(&factory);
+            if(factory)factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(ghost,6,6),&geo);
+            if(geo&&bmp){
+                dc->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(),geo,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,D2D1::IdentityMatrix(),reveal),nullptr);
+                dc->DrawBitmap(bmp,ghost,1,D2D1_INTERPOLATION_MODE_LINEAR);
+                dc->PopLayer();
+            }else{
+                br->SetColor(D2D1::ColorF(.35f,.38f,.42f,.6f*reveal));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(ghost,6,6),br);
+            }
+            if(geo)geo->Release();if(factory)factory->Release();
+        }
     }
-    br->SetColor(D2D1::ColorF(1, 1, 1, 0.85f));
+    if (bar > 0.01f && !liquid::On()) {
+        auto button=D2D1::RectF(px-22,py-22,px+22,py+22);
+        br->SetColor(D2D1::ColorF(1,1,1,.14f*bar));dc->FillRoundedRectangle(D2D1::RoundedRect(button,8,8),br);
+    }
+    br->SetColor(stripInk(.90f));
     dc->DrawLine({ px - 9, py }, { px + 9, py }, br, 2);
     dc->DrawLine({ px, py - 9 }, { px, py + 9 }, br, 2);
     dc->PopLayer();
-    layer->Release();
+    if(layer)layer->Release();
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
     }
 windows:
 
@@ -482,7 +946,8 @@ windows:
         std::wstring t2 = g_wins[g_hover].title;
         float tw = std::min(ui::TextWidth(g_tfTitle, t2) + 24, d.right - d.left + 80);
         float cx = (d.left + d.right) / 2;
-        D2D1_RECT_F tr = { cx - tw / 2, d.bottom + 10, cx + tw / 2, d.bottom + 36 };
+        float badgeOffset=TahoeBadges()?23.f:10.f;
+        D2D1_RECT_F tr = { cx - tw / 2, d.bottom + badgeOffset, cx + tw / 2, d.bottom + badgeOffset+26.f };
         if (tr.bottom > Hd - (dock::Posicao() == 0 ? dock::ReservedHeight() : 0) / sc) { tr.top = d.bottom - 34; tr.bottom = d.bottom - 8; }
         br->SetColor(D2D1::ColorF(0.12f, 0.12f, 0.13f, 0.82f));
         dc->FillRoundedRectangle(D2D1::RoundedRect(tr, 8, 8), br);
@@ -493,6 +958,7 @@ hoverDone:
     br->Release();
     ui::GpuEnd(g_s);
     UpdateThumbs();
+    PlaceAppBadges();
     PlaceX();
 }
 
@@ -616,6 +1082,7 @@ bool AttachSnap(Win& w, IDCompositionSurface* surf, UINT sw, UINT sh) {
 }
 
 bool SnapAll() {
+    if(g_wins.empty())return true; // never start an empty capture session
     double t0 = anim::Now();
     // todas de uma vez pela placa de vídeo; a que falhar, pela CPU
     std::vector<HWND> hs; std::vector<RECT> srcs;
@@ -744,6 +1211,8 @@ void Close(HWND pick) {
 }
 
 void Finish() {
+    ClearAppBadges();
+    ClearOtherMinis();
     ui::FrameClock(g_wnd, WM_MC_FRAME, false);
     KillTimer(g_wnd, T_COMP);
     g_compAnim = false;
@@ -753,14 +1222,18 @@ void Finish() {
     for (auto& f : g_fly) DwmUnregisterThumbnail(f.th);
     g_fly.clear();
     g_drag = -1; g_dragging = false; g_dropDesk = -1;
-    g_open = g_closing = false;
+    g_deskDrag = -1; g_deskDragging = false; g_deskDropIdx = -1;
+    g_stripAnimAt = 0; g_removingDesk = {};
+    if (g_mcSlideOut) { g_mcSlideOut->Release(); g_mcSlideOut = nullptr; }
+    g_mcSlideDir = 0; g_mcSlideAt = 0;
+    ClearWallCache();
+    g_open = g_closing = false; g_insertIndex=-1;
     ShowWindow(g_wnd, SW_HIDE);
     if (g_xWnd) ShowWindow(g_xWnd, SW_HIDE);
     g_xFor = nullptr; g_xHot = false;
     if (g_cd && g_cwins) { g_cwins->RemoveAllVisuals(); g_wallFx->SetOpacity(1.f); g_barFx->SetOpacity(1.f); g_cd->Commit(); }
     if (g_pick) {
-        shell::LiberaFrente();  // permite trazer a janela para a frente
-        SetForegroundWindow(g_pick);
+        shell::TrazPraFrente(g_pick);
         g_pick = nullptr;
     }
     if (g_wall) { g_wall->Release(); g_wall = nullptr; }
@@ -886,7 +1359,16 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_MC_FRAME: {
-        bool done = anim::Now() - g_animAt >= g_durMs + 20 && g_fly.empty();
+        ui::FrameAck(h,WM_MC_FRAME);
+        bool insertionDone=InsertProgress()>=1.f;
+        if(insertionDone)g_insertIndex=-1;
+        bool stripDone=StripProgress()>=1.f;
+        if(stripDone)g_stripAnimAt=0;
+        bool remDone=!g_removingDesk.active||(anim::Now()-g_removingDesk.at>=STRIP_ANIM_MS);
+        if(remDone)g_removingDesk.active=false;
+        bool slideDone=McSlideProgress()>=1.f;
+        if(slideDone&&g_mcSlideDir!=0){if(g_mcSlideOut){g_mcSlideOut->Release();g_mcSlideOut=nullptr;}g_mcSlideDir=0;}
+        bool done = anim::Now() - g_animAt >= g_durMs + 20 && g_fly.empty() && insertionDone && stripDone && remDone && slideDone && AddPreviewProgress()>=1.f;
         if (g_closing && done) { Paint(); Finish(); return 0; }
         Paint();
         if (done) ui::FrameClock(h, WM_MC_FRAME, false);
@@ -894,7 +1376,21 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_LBUTTONDOWN: {
         if (g_closing || g_compAnim) return 0;
+        g_lDown = true;
         D2D1_POINT_2F p = Px(l);
+        float sc = Sc();
+        D2D1_POINT_2F dp{ p.x / sc, p.y / sc };
+        D2D1_RECT_F pr = PlusRect(sc);
+        bool onPlus = Bar() && dp.x >= pr.left - 6 && dp.x < pr.right + 6 && dp.y >= pr.top && dp.y < pr.bottom + BarNow() * 50;
+        if (Bar() && BarNow() >= 0.5f && p.y < BarHeightPx(BarNow()) && !onPlus) {
+            int hd = HitDesk(dp, sc);
+            if (hd >= 0 && !OverClose(hd, dp, sc) && g_desks.size() > 1) {
+                g_deskDrag = hd; g_deskDragging = false; g_deskDropIdx = hd;
+                g_deskDragStartX = dp.x; g_deskDragCurX = dp.x;
+                SetCapture(h);
+                return 0;
+            }
+        }
         g_drag = HitWindow(p); g_dragging = false;
         if (g_drag >= 0) {
             g_dragStart = p;
@@ -908,6 +1404,24 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEMOVE: {
         if (g_closing) return 0;
         D2D1_POINT_2F p = Px(l);
+        if (g_deskDrag >= 0 && (GetKeyState(VK_LBUTTON) & 0x8000)) {
+            float sc = Sc();
+            float dpx = p.x / sc;
+            if (!g_deskDragging && std::abs(dpx - g_deskDragStartX) > 6.f) {
+                g_deskDragging = true; g_hoverDesk = -1; g_hoverX = false;
+            }
+            if (g_deskDragging) {
+                int count = (int)g_desks.size();
+                float tw = DeskWidth(count, sc), gap = 24.f, step = tw + gap;
+                float total = count * tw + (count - 1) * gap;
+                float slot0Center = W() / sc / 2.f - total / 2.f + tw * 0.5f;
+                D2D1_RECT_F orig = DeskSlot(g_deskDrag, count, sc);
+                g_deskDragCurX = (orig.left + orig.right) * 0.5f + (dpx - g_deskDragStartX);
+                g_deskDropIdx = std::clamp((int)std::lround((g_deskDragCurX - slot0Center) / std::max(1.f, step)), 0, count - 1);
+                Paint();
+                return 0;
+            }
+        }
         if (g_drag >= 0 && g_drag < (int)g_wins.size() && (GetKeyState(VK_LBUTTON) & 0x8000)) {
             if (!g_dragging && std::hypot(p.x - g_dragStart.x, p.y - g_dragStart.y) > 6) {
                 g_dragging = true;
@@ -935,6 +1449,11 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 return 0;
             }
         }
+        if(liquid::On()&&!liquid::Golden()){
+            const float sc=Sc();
+            const bool previewHovered=Bar()&&!g_compAnim&&p.x/sc>W()/sc-100.f&&p.y>=0&&p.y<BarHeightPx(1);
+            SetAddPreview(previewHovered);
+        }
         int hv = g_compAnim ? -1 : HitWindow(p);
         if (hv != g_hover) { g_hover = hv; Paint(); }
         {
@@ -951,8 +1470,13 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         TrackMouseEvent(&tme);
         return 0;
     }
+    case WM_MOUSELEAVE: SetAddPreview(false); return 0;
     case WM_LBUTTONUP: {
         if (g_closing) return 0;
+        // o botão desceu em outra janela (ex.: o clique na Central de Controle que abriu o Mission Control): sem este
+        // filtro, o "subir" caía aqui e fechava na hora — só funcionava segurando o clique (issue #99)
+        if (!g_lDown) return 0;
+        g_lDown = false;
         D2D1_POINT_2F p = Px(l);
         float sc = Sc();
         if (GetCapture() == h) ReleaseCapture();
@@ -969,7 +1493,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g_fly.push_back({ w.h, w.th, w.src, now, D2D1_RECT_F{ cx - tw / 2, cy - th / 2, cx + tw / 2, cy + th / 2 }, anim::Now() });
                 if (w.mini) DwmUnregisterThumbnail(w.mini);
                 FreeSnap(w);
-                g_wins.erase(g_wins.begin() + dw);
+                g_wins.erase(g_wins.begin() + dw);CollectOtherMinis();
                 g_hover = -1;
                 if (!g_wins.empty()) Retarget(g_barTo); else { g_animAt = anim::Now(); ui::FrameClock(h, WM_MC_FRAME, true); }
                 return 0;
@@ -980,11 +1504,43 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         g_drag = -1;
+        if (g_deskDrag >= 0) {
+            bool wasDragging = g_deskDragging;
+            int fromIdx = g_deskDrag, toIdx = g_deskDropIdx;
+            g_deskDrag = -1; g_deskDragging = false; g_deskDropIdx = -1;
+            if (wasDragging) {
+                if (toIdx >= 0 && toIdx != fromIdx) {
+                    auto snap = CaptureStripSnapshot(sc);
+                    D2D1_RECT_F dr = DeskThumbRect(fromIdx, sc);
+                    for (auto& kv : snap.rects) if (IsEqualGUID(kv.first, g_desks[fromIdx].id)) kv.second = dr;
+                    if (mesas::MoveDesktop(fromIdx, toIdx)) {
+                        LoadDesks(); CollectOtherMinis();
+                        ApplyStripSnapshot(snap, sc);
+                        Log(L"mission control: moved space %d -> %d", fromIdx + 1, toIdx + 1);
+                    }
+                }
+                Paint();
+                return 0;
+            }
+        }
         D2D1_POINT_2F d{ p.x / sc, p.y / sc };
         if (!Bar()) { int hit = HitWindow(p); Close(hit >= 0 ? g_wins[hit].h : nullptr); return 0; }  // Exposé do app: só janelas
         D2D1_RECT_F pr = PlusRect(sc);
         if (d.x >= pr.left - 6 && d.x < pr.right + 6 && d.y >= pr.top && d.y < pr.bottom + BarNow() * 50) {  // nova mesa
-            if (mesas::Create()) { LoadDesks(); Paint(); }  // como no Mac: cria e continua aqui
+            if(InsertProgress()<1.f)return 0;
+            SetAddPreview(false);
+            Log(L"mission control: create requested, %zu desks",g_desks.size());
+            auto snap = CaptureStripSnapshot(sc);
+            if (mesas::Create()) {
+                size_t old=g_desks.size(); LoadDesks();CollectOtherMinis();
+                if(g_desks.size()==old+1){
+                    g_insertAt=anim::Now();g_insertIndex=(int)old;
+                    auto plus=PlusRect(sc);float x=(plus.left+plus.right)/2,y=(plus.top+plus.bottom)/2+BarNow()*50;
+                    g_insertFrom={x-22,y-14,x+22,y+14};
+                    ApplyStripSnapshot(snap, sc, (int)old, g_insertFrom);
+                }
+                Retarget(1); Paint(); Log(L"mission control: create returned, %zu desks",g_desks.size());
+            }  // como no Mac: cria e continua aqui
             else { Close(nullptr); WinCtrl('D'); }
             return 0;
         }
@@ -992,10 +1548,28 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             for (int i = 0; i < (int)g_desks.size(); i++)
                 if (OverClose(i, d, sc) && i == g_hoverDesk) {
                     bool cur = i == g_cur;
+                    auto snap = CaptureStripSnapshot(sc);
+                    D2D1_RECT_F deadR = DeskThumbRect(i, sc);
+                    std::wstring deadWall = g_desks[i].wallPath;
                     if (mesas::Remove(i)) {
                         Log(L"mission control: mesa %d fechada", i + 1);
-                        if (cur) { Close(nullptr); return 0; }
-                        LoadDesks(); g_hoverDesk = -1; g_hoverX = false; Paint();
+                        if (!cur) {
+                            float dcx = (deadR.left + deadR.right) * 0.5f, dcy = (deadR.top + deadR.bottom) * 0.5f;
+                            g_removingDesk = { deadR, { dcx, dcy, dcx, dcy }, anim::Now(), DeskWallBitmap(deadWall), true };
+                        }
+                        g_insertIndex=-1; LoadDesks();CollectOtherMinis(); g_hoverDesk = -1; g_hoverX = false;
+                        ApplyStripSnapshot(snap, sc);
+                        if (cur) {
+                            std::wstring wp = (g_cur >= 0 && g_cur < (int)g_desks.size()) ? g_desks[g_cur].wallPath : L"";
+                            if (!wp.empty()) {
+                                mesa::WallpaperNow(wp);
+                                if (g_comp) CompWall(wp);
+                                else { if (g_wall) { g_wall->Release(); g_wall = nullptr; } UINT ww=0,wh=0; std::vector<BYTE> px; if (ui::LoadPng(wp,ww,wh,px)) g_wall = ui::Bitmap(ui::Gpu(),ww,wh,px); }
+                            }
+                            Collect(); Layout(BarNow());
+                            for (auto& w : g_wins) w.from = w.to;
+                        }
+                        Paint();
                     } else {  // sem a interface interna: vai até a mesa e fecha com Win+Ctrl+F4
                         int delta = i - g_cur;
                         Close(nullptr);
@@ -1025,7 +1599,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_RBUTTONUP: Close(nullptr); return 0;
     case WM_KEYDOWN:
         if (w == VK_ESCAPE) Close(nullptr);
-        if (w == VK_RETURN && g_hover >= 0) Close(g_wins[g_hover].h);
+        if (w == VK_RETURN && g_hover >= 0 && g_hover < (int)g_wins.size()) Close(g_wins[g_hover].h);
         return 0;
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && g_open && !g_closing) Close(nullptr); return 0;
     case WM_MOUSEACTIVATE: return MA_ACTIVATE;
@@ -1046,7 +1620,7 @@ void missioncontrol::Warm() {
     SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, path, 0);
     double t0 = anim::Now();
     LoadDeskWall(path);
-    if (shell::Setting(L"mc_motor", L"composicao") == L"composicao" && CompInit()) {
+    if (shell::Setting(L"mc_motor", L"quadros") == L"composicao" && CompInit()) {
         std::wstring p = path;
         std::thread([p] {  // ler e decodificar o arquivo fora da interface; desenhar na superfície, nela
             SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
@@ -1100,6 +1674,69 @@ bool missioncontrol::Create(HINSTANCE hi) {
 
 bool missioncontrol::IsOpen() { return g_open && !g_closing; }
 
+bool missioncontrol::StepSpace(int dir) {
+    if (!g_open || g_closing || !Bar() || g_desks.size() < 2) return false;
+    int step = dir > 0 ? 1 : -1;
+    int next = g_cur + step;
+    if (next < 0 || next >= (int)g_desks.size()) return true;
+    float sc = Sc();
+    int y0 = std::clamp((int)std::lround(BarHeightPx(BarNow())), 0, (int)H() - 1);
+    int w = (int)W(), h = (int)H() - y0;
+    if (g_mcSlideOut) { g_mcSlideOut->Release(); g_mcSlideOut = nullptr; }
+    if (w > 0 && h > 0) {
+        HWND dh = dock::Hwnd(), df = dock::Fundo();
+        DWORD pah = 0, paf = 0; bool sh = false, sf = false;
+        if (dh && IsWindow(dh) && GetWindowDisplayAffinity(dh, &pah)) sh = SetWindowDisplayAffinity(dh, WDA_EXCLUDEFROMCAPTURE) != FALSE;
+        if (df && IsWindow(df) && GetWindowDisplayAffinity(df, &paf)) sf = SetWindowDisplayAffinity(df, WDA_EXCLUDEFROMCAPTURE) != FALSE;
+        if (sh || sf) DwmFlush();
+        HDC screen = GetDC(nullptr);
+        HDC mem = screen ? CreateCompatibleDC(screen) : nullptr;
+        BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB };
+        void* bits = nullptr;
+        HBITMAP bmp = mem ? CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+        if (bmp && bits) {
+            HGDIOBJ old = SelectObject(mem, bmp);
+            if (old && old != HGDI_ERROR) {
+                if (BitBlt(mem, 0, 0, w, h, screen, g_mon.left, g_mon.top + y0, SRCCOPY | CAPTUREBLT)) {
+                    std::vector<BYTE> px((const BYTE*)bits, (const BYTE*)bits + (size_t)w * h * 4);
+                    for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
+                    g_mcSlideOut = ui::Bitmap(ui::Gpu(), w, h, px);
+                }
+                SelectObject(mem, old);
+            }
+            DeleteObject(bmp);
+        }
+        if (mem) DeleteDC(mem);
+        if (screen) ReleaseDC(nullptr, screen);
+        if (sh && IsWindow(dh)) SetWindowDisplayAffinity(dh, pah);
+        if (sf && IsWindow(df)) SetWindowDisplayAffinity(df, paf);
+    }
+    CompStop();
+    if (!mesas::SwitchSilent(next)) WinCtrl(step > 0 ? VK_RIGHT : VK_LEFT);
+    g_cur = next;
+    std::wstring nextWall = g_desks[g_cur].wallPath;
+    if (!nextWall.empty()) {
+        if (g_comp) CompWall(nextWall);
+        else {
+            if (g_wall) { g_wall->Release(); g_wall = nullptr; }
+            UINT ww = 0, wh = 0; std::vector<BYTE> px;
+            if (ui::LoadPng(nextWall, ww, wh, px)) g_wall = ui::Bitmap(ui::Gpu(), ww, wh, px);
+        }
+    }
+    Collect();
+    CollectOtherMinis();
+    Layout(BarNow());
+    for (auto& wn : g_wins) wn.from = wn.to;
+    g_mcSlideDir = step > 0 ? -1 : 1;
+    g_mcSlideAt = anim::Now();
+    g_hover = -1;
+    if (g_xWnd) ShowWindow(g_xWnd, SW_HIDE);
+    dock::Raise();
+    ui::FrameClock(g_wnd, WM_MC_FRAME, true);
+    Paint();
+    return true;
+}
+
 void missioncontrol::ToggleApp(const std::wstring& appId, const std::wstring& appName) {
     if (g_open && !g_closing) {
         bool same = g_appId == appId;
@@ -1122,23 +1759,32 @@ void missioncontrol::Toggle() {
     MONITORINFO mi{ sizeof(mi) };
     GetMonitorInfoW(MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &mi);
     g_mon = mi.rcMonitor;
+    g_insertIndex=-1; g_addFrom=g_addTo=0; g_addAt=0;
+    g_deskDrag = -1; g_deskDragging = false; g_deskDropIdx = -1;
+    g_stripAnimAt = 0; g_removingDesk = {}; g_mcSlideDir = 0;
+    LoadDesks();
     // papel de parede (o Mission Control mostra a mesa vazia por trás das janelas)
-    wchar_t path[MAX_PATH] = {};
-    SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, path, 0);
+    std::wstring pathStr = (g_cur >= 0 && g_cur < (int)g_desks.size()) ? g_desks[g_cur].wallPath : L"";
+    if (pathStr.empty()) {
+        wchar_t pathBuf[MAX_PATH] = {};
+        SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, pathBuf, 0);
+        pathStr = pathBuf;
+    }
+    const wchar_t* path = pathStr.c_str();
     if (g_wall) { g_wall->Release(); g_wall = nullptr; }
     LoadDeskWall(path);
-    g_comp = shell::Setting(L"mc_motor", L"composicao") == L"composicao" && CompInit();
-    if (!g_comp) {
+    g_comp = shell::Setting(L"mc_motor", L"quadros") == L"composicao" && CompInit();
+    if (!g_comp||liquid::On()) {
         UINT ww = 0, wh = 0; std::vector<BYTE> px;
         if (path[0] && ui::LoadPng(path, ww, wh, px)) g_wall = ui::Bitmap(ui::Gpu(), ww, wh, px);
     }
-    LoadDesks();
     SetWindowPos(g_wnd, HWND_TOPMOST, g_mon.left, g_mon.top, (int)W(), (int)H(), SWP_NOACTIVATE);
     Collect();
+    CollectOtherMinis();
     for (auto& w : g_wins) w.from = FrameF(w);
     g_barFrom = g_barTo = 0;
     Layout(0);
-    g_open = true; g_closing = false; g_hover = -1; g_pick = nullptr; g_hoverDesk = -1; g_hoverX = false;
+    g_open = true; g_closing = false; g_hover = -1; g_pick = nullptr; g_hoverDesk = -1; g_hoverX = false; g_lDown = false;
     g_animAt = g_openAt = anim::Now();
     g_durMs = liquid::On() ? 300.f : std::min(550.f, anim::SpringDuration(RESPONSE, DAMPING) * 1000);
     g_compAnim = false;
@@ -1162,9 +1808,9 @@ void missioncontrol::Toggle() {
         Paint();  // as fotos no lugar das miniaturas vivas
     }
     ShowWindow(g_wnd, SW_SHOW);
-    SetForegroundWindow(g_wnd);
+    if(!SetForegroundWindow(g_wnd)){AllowSetForegroundWindow(GetCurrentProcessId());SetForegroundWindow(g_wnd);}
     SetFocus(g_wnd);
     dock::Raise();
     if (!g_comp) ui::FrameClock(g_wnd, WM_MC_FRAME, true);
-    Log(L"mission control: %zu janelas, %zu mesas", g_wins.size(), g_desks.size());
+    Log(L"mission control: %zu janelas, %zu mesas; compositor=%d", g_wins.size(), g_desks.size(),(int)g_comp);
 }

@@ -8,6 +8,7 @@
 #include <windows.h>
 #include "fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <d2d1.h>
+#include "semaforo.h"
 #include <dwrite.h>
 #include <string>
 #include <algorithm>
@@ -38,7 +39,7 @@ inline IDWriteTextFormat* Fonte() {
     const wchar_t* fam = L"Segoe UI";
     IDWriteFontCollection* c = nullptr;
     if (SUCCEEDED(dw->GetSystemFontCollection(&c)) && c) {
-        for (const wchar_t* f : { L"SF Pro Text", L"Inter" }) { UINT32 i; BOOL ex = FALSE; c->FindFamilyName(f, &i, &ex); if (ex) { fam = f; break; } }
+        for (const wchar_t* f : { semaforo::Leopard() ? L"Lucida Sans Unicode" : L"SF Pro Text", L"SF Pro Text", L"Inter" }) { UINT32 i; BOOL ex = FALSE; c->FindFamilyName(f, &i, &ex); if (ex) { fam = f; break; } }
         c->Release();
     }
     cjk::Format(dw, fam, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"", &tf);

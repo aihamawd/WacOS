@@ -22,6 +22,8 @@
 #include <windows.graphics.effects.interop.h>
 #include <winrt/Windows.Graphics.Effects.h>
 #include <d2d1effects.h>
+#include <d2d1effects_1.h>
+#include "../comum/vidro.h"
 #include <map>
 
 #pragma comment(lib, "windowsapp.lib")
@@ -60,7 +62,7 @@ struct Fx : winrt::implements<Fx, IGraphicsEffect, IGraphicsEffectSource, abifx:
     HRESULT __stdcall GetSourceCount(UINT* c) noexcept override { *c = 1; return S_OK; }
 };
 
-bool g_on = false, g_reduce = false, g_tint = true, g_golden = false, g_leopard = false;
+bool g_on = false, g_reduce = false, g_tint = true, g_golden = false, g_leopard = false, g_glassTinted = false;
 int g_folderColor = -1;  // Aparência > Cor das pastas (cor_pastas; -1 = automática)
 std::wstring g_accent = L"azul";  // Ajustes > Aparência > Cor de destaque (destaque=)
 FILETIME g_stamp{};
@@ -86,13 +88,14 @@ std::wstring Path() {
 bool ReadOn() {
     FILE* fp = nullptr;
     if (_wfopen_s(&fp, Path().c_str(), L"r, ccs=UTF-8") || !fp) return false;
-    bool liquid = false, reduce = false, golden = false, leo = false;
+    bool liquid = false, reduce = false, golden = false, leo = false, glassTinted = false;
     int folder = -1;
     wchar_t line[512];
     while (fgetws(line, 512, fp)) {
         std::wstring s = line;
         while (!s.empty() && (s.back() == L'\n' || s.back() == L'\r' || s.back() == L' ')) s.pop_back();
         if (s == L"liquid_glass=1") liquid = true;
+        if (s == L"liquid_estilo=tingido") glassTinted = true;
         if (s == L"reduzir_transparencia=1") reduce = true;
         if (s == L"golden_gate=1") golden = true;
         if (s == L"leopard=1") leo = true;
@@ -105,6 +108,7 @@ bool ReadOn() {
     g_reduce = reduce;
     g_golden = liquid && golden;
     g_leopard = !liquid && leo;  // Mac OS X Leopard: só sem o Liquid Glass
+    g_glassTinted = glassTinted;
     g_folderColor = folder;
     return liquid;
 }
@@ -220,12 +224,12 @@ bool tahoe::Reload() {
     if (g_read && !CompareFileTime(&fa.ftLastWriteTime, &g_stamp)) return false;
     g_stamp = fa.ftLastWriteTime;
     std::wstring accWas = g_accent;
-    bool was = g_on, goldWas = g_golden, leoWas = g_leopard, first = !g_read;
+    bool was = g_on, goldWas = g_golden, leoWas = g_leopard, gtWas = g_glassTinted, first = !g_read;
     int folderWas = g_folderColor;
     g_read = true;
     g_on = ReadOn();
     if (first || was != g_on || goldWas != g_golden || leoWas != g_leopard) Log(L"tema: liquid_glass=%d golden_gate=%d leopard=%d reduzir=%d (%ls)", (int)g_on, (int)g_golden, (int)g_leopard, (int)g_reduce, Path().c_str());
-    return !first && (was != g_on || goldWas != g_golden || leoWas != g_leopard || accWas != g_accent || folderWas != g_folderColor);  // a cor de destaque também redesenha
+    return !first && (was != g_on || goldWas != g_golden || leoWas != g_leopard || gtWas != g_glassTinted || accWas != g_accent || folderWas != g_folderColor);  // a cor de destaque também redesenha
 }
 
 void tahoe::Frame(HWND h, bool on) {
@@ -478,10 +482,20 @@ ID2D1DeviceContext* tahoe::SceneBegin(ID2D1DeviceContext* main, int slot, D2D1_S
     return s.dc;
 }
 
-void tahoe::SceneEnd(int slot) {
-    if (slot < 0 || slot >= 4 || !g_scenes[slot].dc) return;
-    g_scenes[slot].dc->EndDraw();
-    g_scenes[slot].dc->SetTarget(nullptr);
+bool tahoe::SceneEnd(int slot) {
+    if(slot<0||slot>=4||!g_scenes[slot].dc)return false;
+    auto& scene=g_scenes[slot];
+    HRESULT hr=scene.dc->EndDraw();
+    scene.dc->SetTarget(nullptr);
+    return SUCCEEDED(hr);
+}
+
+void tahoe::SceneReset() {
+    for (auto& s : g_scenes) {
+        if (s.blur) { s.blur->Release(); s.blur = nullptr; }
+        if (s.bmp) { s.bmp->Release(); s.bmp = nullptr; }
+        s.w = s.h = 0; s.dpi = 0;
+    }
 }
 
 void tahoe::SceneDraw(ID2D1DeviceContext* dc, int slot, D2D1_RECT_F area, float band, D2D1_COLOR_F fade) {
@@ -497,6 +511,81 @@ void tahoe::SceneDraw(ID2D1DeviceContext* dc, int slot, D2D1_RECT_F area, float 
         sc->Release();
         return lg;
     };
+    // Tahoe: preserve the content at the top. Blend a blurred copy OVER
+    // the opaque sharp scene, so coverage stays 1.0 throughout the fade.
+    // Golden Gate retains its original renderer below.
+    if (!Golden()) {
+        // The base image is never clipped at the beginning of the veil.
+        // Only the optical overlay is feathered horizontally and vertically.
+        auto baseArea=area;
+        if(slot==0)baseArea.left=0.f;
+        dc->PushAxisAlignedClip(baseArea,D2D1_ANTIALIAS_MODE_ALIASED);
+        // Sidebar is an alpha-only foreground scene on the already
+        // painted sidebar body. Fade out sharp glyphs where blur replaces
+        // them, rather than layering two copies of the same glyph.
+        if(slot==1&&s.blur&&band>0.f){
+            if(auto* m=mask({{0,D2D1::ColorF(0,0,0,0)},{.50f,D2D1::ColorF(0,0,0,.05f)},{.78f,D2D1::ColorF(0,0,0,.72f)},{1,D2D1::ColorF(0,0,0,1)}},area.top,edge)){
+                dc->PushLayer(D2D1::LayerParameters1(area,nullptr,D2D1_ANTIALIAS_MODE_ALIASED,D2D1::IdentityMatrix(),1,m),nullptr);
+                dc->DrawImage(s.bmp);dc->PopLayer();m->Release();
+            }else dc->DrawImage(s.bmp);
+        }else dc->DrawImage(s.bmp);
+        if (s.blur && band > 0.f) {
+            // Approximate a cubic smoothstep with 17 gradient stops.
+            // Zero slopes at both ends eliminate the visible vertical seam.
+            ID2D1LinearGradientBrush* overlap=nullptr;
+            if(slot==0){
+                D2D1_GRADIENT_STOP gs[17];
+                for(int i=0;i<17;i++){
+                    float t=i/16.f;gs[i]={t,D2D1::ColorF(0,0,0,t*t*(3.f-2.f*t))};
+                }
+                ID2D1GradientStopCollection* sc=nullptr;
+                if(SUCCEEDED(dc->CreateGradientStopCollection(gs,17,D2D1_GAMMA_1_0,D2D1_EXTEND_MODE_CLAMP,&sc))){
+                    dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({area.left,0},{area.left+28.f,0}),sc,&overlap);
+                    sc->Release();
+                }
+                // Never substitute a hard-cut shadow if the mask fails.
+                if(!overlap){dc->PopAxisAlignedClip();return;}
+                dc->PushLayer(D2D1::LayerParameters1(D2D1::RectF(baseArea.left,area.top,area.right,edge),nullptr,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,D2D1::IdentityMatrix(),1,overlap),nullptr);
+            }
+            s.blur->SetInput(0,s.bmp);
+            s.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,D2D1_BORDER_MODE_HARD);
+            if(slot==0){
+                // 2-band progressive ScrollEdgeEffect (0 -> 2.2 -> 6.5 DIP) so scrolled icons defocus smoothly without double-exposure.
+                s.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,2.2f);
+                if(auto* m=mask({{0,D2D1::ColorF(0,0,0,1.f)},{.60f,D2D1::ColorF(0,0,0,.95f)},{.82f,D2D1::ColorF(0,0,0,.45f)},{.94f,D2D1::ColorF(0,0,0,.08f)},{1,D2D1::ColorF(0,0,0,0.f)}},area.top,edge)){
+                    dc->PushLayer(D2D1::LayerParameters1(D2D1::RectF(area.left,area.top,area.right,edge),nullptr,D2D1_ANTIALIAS_MODE_ALIASED,D2D1::IdentityMatrix(),1,m),nullptr);
+                    dc->DrawImage(s.blur);
+                    dc->PopLayer();m->Release();
+                }
+                const float upperEdge=area.top+band*0.72f;
+                s.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,6.5f);
+                if(auto* m=mask({{0,D2D1::ColorF(0,0,0,1.f)},{.55f,D2D1::ColorF(0,0,0,.90f)},{.80f,D2D1::ColorF(0,0,0,.35f)},{1,D2D1::ColorF(0,0,0,0.f)}},area.top,upperEdge)){
+                    dc->PushLayer(D2D1::LayerParameters1(D2D1::RectF(area.left,area.top,area.right,upperEdge),nullptr,D2D1_ANTIALIAS_MODE_ALIASED,D2D1::IdentityMatrix(),1,m),nullptr);
+                    dc->DrawImage(s.blur);
+                    dc->PopLayer();m->Release();
+                }
+            }else{
+                s.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,3.5f);
+                if(auto* m=mask({{0,D2D1::ColorF(0,0,0,1.f)},{.50f,D2D1::ColorF(0,0,0,.98f)},{.65f,D2D1::ColorF(0,0,0,.84f)},{.80f,D2D1::ColorF(0,0,0,.38f)},{.92f,D2D1::ColorF(0,0,0,.07f)},{1,D2D1::ColorF(0,0,0,0.f)}},area.top,edge)){
+                    dc->PushLayer(D2D1::LayerParameters1(D2D1::RectF(area.left,area.top,area.right,edge),nullptr,D2D1_ANTIALIAS_MODE_ALIASED,D2D1::IdentityMatrix(),1,m),nullptr);
+                    dc->DrawImage(s.blur);
+                    dc->PopLayer();m->Release();
+                }
+            }
+            // The content veil is shading, not white masking. Sidebar uses
+            // its own surface colour to soften the traffic-light region.
+            if(fade.a>0.f){
+                auto mid=fade;mid.a*=.78f;auto tail=fade;tail.a*=.28f;auto last=fade;last.a*=.05f;auto end=fade;end.a=0.f;
+                if(auto* m=mask({{0,fade},{.40f,fade},{.60f,mid},{.80f,tail},{.93f,last},{1,end}},area.top,edge)){
+                    dc->FillRectangle(D2D1::RectF(area.left,area.top,area.right,edge),m);m->Release();
+                }
+            }
+            if(overlap){dc->PopLayer();overlap->Release();}
+        }
+        dc->PopAxisAlignedClip();
+        return;
+    }
+
     // nítida: some na metade de baixo da faixa
     if (auto* m = mask({ { 0, D2D1::ColorF(0, 0, 0, 0) }, { 1, D2D1::ColorF(0, 0, 0, 1) } }, edge - band * 0.45f, edge)) {
         dc->PushLayer(D2D1::LayerParameters1(area, nullptr, D2D1_ANTIALIAS_MODE_ALIASED, D2D1::IdentityMatrix(), 1, m), nullptr);
@@ -506,12 +595,14 @@ void tahoe::SceneDraw(ID2D1DeviceContext* dc, int slot, D2D1_RECT_F area, float 
     } else dc->DrawImage(s.bmp);
     // desfocada na faixa, mais fraca bem no alto (onde ficam o título e os botões)
     if (!s.blur || band <= 0) return;
+    // Blur only top strip using s.blur (same device context as s.bmp, zero cross-context effect creation).
     s.blur->SetInput(0, s.bmp);
-    s.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 12.f);
+    s.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 10.f);
+    s.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED);
     s.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
     if (auto* m = mask({ { 0, D2D1::ColorF(0, 0, 0, 0.30f) }, { 0.6f, D2D1::ColorF(0, 0, 0, 0.85f) }, { 1, D2D1::ColorF(0, 0, 0, 0) } }, area.top, edge)) {
         dc->PushLayer(D2D1::LayerParameters1(D2D1::RectF(area.left, area.top, area.right, edge), nullptr, D2D1_ANTIALIAS_MODE_ALIASED, D2D1::IdentityMatrix(), 1, m), nullptr);
-        dc->DrawImage(s.blur);
+        dc->DrawImage(s.blur, D2D1::Point2F(area.left, area.top), D2D1::RectF(area.left, area.top, area.right, edge), D2D1_INTERPOLATION_MODE_LINEAR);
         dc->PopLayer();
         m->Release();
     }
@@ -524,4 +615,162 @@ void tahoe::SceneDraw(ID2D1DeviceContext* dc, int slot, D2D1_RECT_F area, float 
             g->Release();
         }
     }
+}
+
+
+namespace {
+// Cache per size/DPI/device; maps have no content pixels, only displacement.
+struct LensCache {
+ ID2D1DeviceContext* dc=nullptr;
+ ID2D1Effect *blur=nullptr,*sat=nullptr,*tone=nullptr,*mapT=nullptr,*disp=nullptr;
+ std::map<std::pair<int,int>,ID2D1Bitmap1*> maps;
+ float dpi=0;
+ void Reset(){
+  for(auto& p:maps)p.second->Release();maps.clear();
+  if(blur)blur->Release();if(sat)sat->Release();if(tone)tone->Release();if(mapT)mapT->Release();if(disp)disp->Release();
+  if(dc)dc->Release();dc=nullptr;blur=sat=tone=mapT=disp=nullptr;
+ }
+ ~LensCache(){Reset();}
+} lens;
+static float FinderSnellAt(float t) {
+    static float lut[257];
+    static bool init = false;
+    if (!init) {
+        const float n = 1.5f, SLOPE = 2.5f;  // SLOPE: espessura da borda em relação à faixa
+        float mx = 0;
+        for (int i = 0; i <= 256; i++) {
+            float x = std::max(i / 256.f, 1e-4f);
+            float u = 1 - x;
+            float slope = u * u * u / std::pow(std::max(1e-6f, 1 - u * u * u * u), 0.75f) * SLOPE;
+            float th = std::atan(slope);
+            float tr = std::asin(std::sin(th) / n);
+            lut[i] = std::tan(th - tr);
+            mx = std::max(mx, lut[i]);
+        }
+        for (auto& v : lut) v = mx > 0 ? v / mx : 0;
+        init = true;
+    }
+    float f = std::clamp(t, 0.f, 1.f) * 256;
+    int i = std::min(255, (int)f);
+    return lut[i] + (lut[i + 1] - lut[i]) * (f - i);
+}
+
+ID2D1Bitmap1* LensMap(ID2D1DeviceContext* dc,float w,float h,float dpi) {
+ int mw=std::max(1,(int)std::ceil(w*dpi/96.f)),mh=std::max(1,(int)std::ceil(h*dpi/96.f));
+ auto key=std::make_pair(mw,mh);
+ if(auto it=lens.maps.find(key);it!=lens.maps.end())return it->second;
+ if(lens.maps.size()>=32){for(auto& p:lens.maps)p.second->Release();lens.maps.clear();}
+ std::vector<UINT32> pixels(size_t(mw)*mh);
+ const float hx=mw*.5f,hy=mh*.5f,rad=std::min(hx,hy),bezel=std::max(1.f,mh*.24f);
+ for(int y=0;y<mh;y++)for(int x=0;x<mw;x++){
+  float px=x+.5f-hx,py=y+.5f-hy;
+  float qx=std::abs(px)-(hx-rad),qy=std::abs(py)-(hy-rad);
+  float sdf,nx,ny;
+  if(qx>0&&qy>0){float l=std::sqrt(qx*qx+qy*qy);sdf=l-rad;nx=qx/l;ny=qy/l;}
+  else if(qx>qy){sdf=qx-rad;nx=1;ny=0;}
+  else{sdf=qy-rad;nx=0;ny=1;}
+  if(px<0)nx=-nx;if(py<0)ny=-ny;
+  float t=std::clamp(-sdf/bezel,0.f,1.f),u=1.f-t;
+  float response=.55f*FinderSnellAt(t)+.45f*u*u*(3.f-2.f*u);
+  // Inward edge shift; flat center. Scale is applied in DIPs below.
+  auto channel=[](float v){return (UINT32)std::clamp((int)std::lround((.5f+v*.46f)*255),0,255);};
+  pixels[size_t(y)*mw+x]=0xff000080u|(channel(-nx*response)<<16)|(channel(-ny*response)<<8);
+ }
+ ID2D1Bitmap1* map=nullptr;
+ auto props=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),dpi,dpi);
+ if(FAILED(dc->CreateBitmap(D2D1::SizeU(mw,mh),pixels.data(),mw*4,&props,&map)))return nullptr;
+ lens.maps.emplace(key,map);return map;
+}
+}
+bool tahoe::ToolbarGlass(ID2D1DeviceContext* dc,ID2D1SolidColorBrush* br,D2D1_RECT_F r,bool dark) {
+ auto& scene=g_scenes[0];
+ if(Golden()||Reduced()||!scene.bmp||r.right<=r.left||r.bottom<=r.top)return false;
+ float dpi=96,dy=96;dc->GetDpi(&dpi,&dy);
+ if(lens.dc!=dc||lens.dpi!=dpi){lens.Reset();lens.dc=dc;dc->AddRef();lens.dpi=dpi;}
+ if(!lens.blur)dc->CreateEffect(CLSID_D2D1GaussianBlur,&lens.blur);
+ if(!lens.sat)dc->CreateEffect(CLSID_D2D1Saturation,&lens.sat);
+ if(!lens.tone)dc->CreateEffect(CLSID_D2D1ColorMatrix,&lens.tone);
+ if(!lens.mapT)dc->CreateEffect(CLSID_D2D12DAffineTransform,&lens.mapT);
+ if(!lens.disp)dc->CreateEffect(CLSID_D2D1DisplacementMap,&lens.disp);
+ auto* map=LensMap(dc,r.right-r.left,r.bottom-r.top,dpi);
+ if(!lens.blur||!lens.sat||!lens.tone||!lens.mapT||!lens.disp||!map)return false;
+ float radius=(r.bottom-r.top)*.5f;
+ ID2D1Factory* factory=nullptr;dc->GetFactory(&factory);
+ ID2D1RoundedRectangleGeometry* clip=nullptr;
+ if(factory){factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(r,radius,radius),&clip);factory->Release();}
+ if(!clip)return false;
+ lens.blur->SetInput(0,scene.bmp);
+ // Refract the sharp scene directly with light frost + vibrance + glassBackground luminance compression.
+ lens.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,2.2f);
+ lens.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,D2D1_BORDER_MODE_HARD);
+ lens.sat->SetInputEffect(0,lens.blur);
+ lens.sat->SetValue(D2D1_SATURATION_PROP_SATURATION,dark?1.50f:1.38f);
+ float g=dark?0.52f:0.70f;
+ float fr=dark?0.12f:0.24f,fg=dark?0.13f:0.24f,fb=dark?0.15f:0.25f;
+ if(g_glassTinted){
+  auto ac=tahoe::Accent(dark);
+  float mix=dark?0.20f:0.14f;
+  fr+=(ac.r*0.45f-fr)*mix;fg+=(ac.g*0.45f-fg)*mix;fb+=(ac.b*0.45f-fb)*mix;
+ }
+ D2D1_MATRIX_5X4_F tm=D2D1::Matrix5x4F(g,0,0,0, 0,g,0,0, 0,0,g,0, 0,0,0,1, fr,fg,fb,0);
+ lens.tone->SetInputEffect(0,lens.sat);
+ lens.tone->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX,tm);
+ lens.tone->SetValue(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,TRUE);
+ lens.mapT->SetInput(0,map);
+ auto size=map->GetSize();
+ lens.mapT->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,D2D1::Matrix3x2F::Scale((r.right-r.left)/size.width,(r.bottom-r.top)/size.height)*D2D1::Matrix3x2F::Translation(r.left,r.top));
+ lens.disp->SetInputEffect(0,lens.tone);lens.disp->SetInputEffect(1,lens.mapT);
+ lens.disp->SetValue(D2D1_DISPLACEMENTMAP_PROP_SCALE,26.f);
+ lens.disp->SetValue(D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT,D2D1_CHANNEL_SELECTOR_R);
+ lens.disp->SetValue(D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT,D2D1_CHANNEL_SELECTOR_G);
+ // Elevated 3-step soft shadow beneath the glass pill.
+ for(int i=3;i>=1;--i){
+  float d=.85f*i;auto q=D2D1::RectF(r.left-d*.25f,r.top+d*.35f,r.right+d*.25f,r.bottom+d);
+  br->SetColor(D2D1::ColorF(0,0,0,dark?.085f:.055f));
+  dc->FillRoundedRectangle(D2D1::RoundedRect(q,radius+d*.25f,radius+d*.25f),br);
+ }
+ dc->PushLayer(D2D1::LayerParameters1(r,clip,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),nullptr);
+ // Read the actual refracted source; never scale the whole capsule.
+ dc->DrawImage(lens.disp,D2D1::Point2F(r.left,r.top),r,D2D1_INTERPOLATION_MODE_LINEAR,D2D1_COMPOSITE_MODE_SOURCE_OVER);
+ // Clearer 3.5 DIP refractive perimeter ring using the SAME displacement field.
+ ID2D1Factory* f=nullptr;dc->GetFactory(&f);
+ ID2D1RoundedRectangleGeometry* inner=nullptr;
+ ID2D1PathGeometry* ring=nullptr;
+ ID2D1GeometrySink* sink=nullptr;
+ const float inset=3.5f;
+ auto q=D2D1::RectF(r.left+inset,r.top+inset,r.right-inset,r.bottom-inset);
+ if(f&&q.right>q.left&&q.bottom>q.top&&
+    SUCCEEDED(f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(q,radius-inset,radius-inset),&inner))&&
+    SUCCEEDED(f->CreatePathGeometry(&ring))&&SUCCEEDED(ring->Open(&sink))){
+    HRESULT hr=clip->CombineWithGeometry(inner,D2D1_COMBINE_MODE_EXCLUDE,nullptr,.2f,sink);
+    HRESULT closed=sink->Close();
+    if(SUCCEEDED(hr)&&SUCCEEDED(closed)){
+        lens.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,.6f);
+        dc->PushLayer(D2D1::LayerParameters1(r,ring,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,D2D1::IdentityMatrix(),.85f),nullptr);
+        dc->DrawImage(lens.disp,D2D1::Point2F(r.left,r.top),r,D2D1_INTERPOLATION_MODE_LINEAR,D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        dc->PopLayer();
+        lens.blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,2.2f);
+    }
+ }
+ if(sink)sink->Release();if(ring)ring->Release();if(inner)inner->Release();if(f)f->Release();
+ // Delicate glass surface sheen on top of luminance-compressed refraction (no milky paint layer).
+ D2D1_GRADIENT_STOP body[]={
+    {0,dark?D2D1::ColorF(1,1,1,.14f):D2D1::ColorF(1,1,1,.26f)},
+    {.5f,dark?D2D1::ColorF(1,1,1,.05f):D2D1::ColorF(1,1,1,.12f)},
+    {1,dark?D2D1::ColorF(1,1,1,.09f):D2D1::ColorF(1,1,1,.18f)}};
+ ID2D1GradientStopCollection* stops=nullptr;
+ ID2D1LinearGradientBrush* tint=nullptr;
+ if(SUCCEEDED(dc->CreateGradientStopCollection(body,3,&stops)))
+    dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0,r.top},{0,r.bottom}),stops,&tint);
+ if(tint){dc->FillRectangle(r,tint);tint->Release();}
+ else{br->SetColor(body[1].color);dc->FillRectangle(r,br);}
+ if(stops)stops->Release();
+ dc->PopLayer();clip->Release();
+ // Crisp outer hairline in light mode + razor-thin Fresnel specular catchlights.
+ if(!dark){
+  br->SetColor(D2D1::ColorF(0,0,0,.10f));
+  dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left+.3f,r.top+.3f,r.right-.3f,r.bottom-.3f),radius-.3f,radius-.3f),br,.6f);
+ }
+ vidro::Borda(dc,r,radius,96.f/dpi,dark,0.85f,true,0.85f);
+ return true;
 }

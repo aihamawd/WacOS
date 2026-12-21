@@ -7,6 +7,7 @@
 //  4. O teclado continua indo para o menu nativo; acompanhamos o destaque pelo evento de foco.
 // Programas que desenham o próprio menu (Chrome, Electron, WinUI) não usam #32768 e ficam como estão.
 #include "shell.h"
+#include "../comum/bidi-local.h"
 #include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include "../menu/context_menu.h"
 #include <dwmapi.h>
@@ -57,13 +58,28 @@ struct Level {
 // Dock (pouco fosco, refração na borda) em vez do vidro "regular" bem tingido. Vale para estes menus (#32768) e para os
 // menus de contexto dos nossos apps (Finder, mesa, Dock...: menu/context_menu.cpp), que pedem o vidro ao Shell.
 bool MenuGlassOn() { return backdrop::Liquid() && shell::Setting(L"menu_vidro", L"0") == L"1"; }
-D2D1_COLOR_F ClearMenuTint(bool dark) { return dark ? D2D1::ColorF(0.10f, 0.10f, 0.11f, 0.24f) : D2D1::ColorF(0.98f, 0.98f, 0.99f, 0.30f); }
+D2D1_COLOR_F ClearMenuTint(bool dark) { return dark ? D2D1::ColorF(0.10f, 0.10f, 0.11f, 0.46f) : D2D1::ColorF(0.98f, 0.98f, 0.99f, 0.49f); }
 
 std::vector<Level*> g_levels;
 HWINEVENTHOOK g_menuHook, g_focusHook, g_createHook;
 HHOOK g_mouse;
 HWND g_host;                 // janela de mensagens (timers)
 DWORD g_selfPid;
+// UI-thread only. Short-lived, bound to exact window, process and thread.
+struct AnchorRequest { HWND target=nullptr; DWORD pid=0,tid=0; ULONGLONG expires=0; POINT pt{}; };
+AnchorRequest g_anchor;
+bool TakeAnchor(HWND popup,RECT& nr){
+ if(!g_anchor.target)return false;
+ if(GetTickCount64()>g_anchor.expires||!IsWindow(g_anchor.target)){g_anchor={};return false;}
+ if(!g_levels.empty())return false;
+ DWORD pid=0,tid=GetWindowThreadProcessId(popup,&pid);
+ if(pid!=g_anchor.pid||tid!=g_anchor.tid)return false;
+ HWND fg=GetForegroundWindow();
+ if(!fg||GetAncestor(fg,GA_ROOTOWNER)!=GetAncestor(g_anchor.target,GA_ROOTOWNER))return false;
+ POINT pt=g_anchor.pt;g_anchor={};
+ OffsetRect(&nr,pt.x-nr.left,pt.y-nr.top);
+ return true;
+}
 IDWriteTextFormat *g_tf, *g_tfR, *g_tfIcon;
 int g_subWanted = -1;        // item com submenu esperando o atraso para abrir
 // Submenu pedido ao nativo: se não abrir em 250 ms, tenta outros caminhos (alguns programas ignoram a tecla)
@@ -244,7 +260,7 @@ void Paint(Level& l) {
             wchar_t g[2] = { it.icon, 0 };
             rt->DrawTextW(g, 1, g_tfIcon, D2D1::RectF(13, it.r.top, 33, it.r.bottom), br);
         }
-        rt->DrawTextW(it.label.c_str(), (UINT32)it.label.size(), g_tf, D2D1::RectF(l.textL, it.r.top, l.w - TEXTR, it.r.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        bidi::Draw(ui::dw,rt,it.label,g_tf,D2D1::RectF(l.textL,it.r.top,l.w-TEXTR-(it.shortcut.empty()?0:ui::TextWidth(g_tf,it.shortcut)+12)-(it.sub?16:0),it.r.bottom),br,D2D1_DRAW_TEXT_OPTIONS_CLIP,true);
         if (!it.shortcut.empty()) {
             if (!hot) br->SetColor(it.disabled ? dim : gray);
             rt->DrawTextW(it.shortcut.c_str(), (UINT32)it.shortcut.size(), g_tfR, D2D1::RectF(l.textL, it.r.top, l.w - TEXTR - (it.sub ? 16 : 0), it.r.bottom), br);
@@ -586,7 +602,7 @@ void OpenLevel(HWND native, HMENU menu, RECT nr) {
         // bem fosco e com tinta firme, como os menus de contexto: o texto não pode disputar com o que está atrás
         // (a "Transparência do vidro" no mínimo deixava o menu quase nítido)
         std::vector<backdrop::Piece> pcs{ { D2D1::RectF(0, 0, (float)wpx, (float)hpx), MENU_R * l->scale } };
-        if (MenuGlassOn()) backdrop::SetPieces(l->back, (float)wpx, (float)hpx, pcs, ClearMenuTint(ui::Dark()), 4.f);
+        if (MenuGlassOn()) backdrop::SetPieces(l->back, (float)wpx, (float)hpx, pcs, ClearMenuTint(ui::Dark()), 14.f);
         else backdrop::SetPieces(l->back, (float)wpx, (float)hpx, pcs,
                                  ui::Dark() ? D2D1::ColorF(0.13f, 0.13f, 0.14f, 0.62f) : D2D1::ColorF(0.97f, 0.97f, 0.98f, 0.66f), 18.f);
     }
@@ -663,6 +679,8 @@ void CALLBACK OnMenu(HWINEVENTHOOK, DWORD ev, HWND hwnd, LONG, LONG, DWORD, DWOR
             int ox = (int)(INT_PTR)px - 40000, oy = (int)(INT_PTR)GetPropW(hwnd, L"ShellMenuY") - 40000;
             OffsetRect(&nr, ox - nr.left, oy - nr.top);
         }
+        bool anchored=TakeAnchor(hwnd,nr);
+        if(anchored)Log(L"menu: global bar anchor for real native popup");
         bool moved = SetWindowPos(hwnd, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != 0;
         DWORD_PTR r = 0;
         BOOL ok = SendMessageTimeoutW(hwnd, MN_GETHMENU, 0, 0, SMTO_ABORTIFHUNG, 600, &r);
@@ -843,6 +861,11 @@ bool menus::VidroMsg(UINT m, WPARAM w, LPARAM l, LRESULT* res) {
     // vidro dele): sem vidro nosso, senão ele ficava sozinho na tela quando o menu sumisse
     if (IsWindowVisible(menu)) return true;
     if (it != g_mv.end()) { MvFree(it->second); g_mv.erase(it); }
+    // New menu: remove only obsolete fading or hidden hosts, not open parent submenus.
+    for(auto old=g_mv.begin();old!=g_mv.end();){
+        if(old->second.fadeT0||!IsWindow(old->first)){MvFree(old->second);old=g_mv.erase(old);}
+        else ++old;
+    }
     MenuVidro v;
     v.dark = (p & 4) != 0;
     v.margin = (int)((p >> 4) & 0xFFF);
@@ -863,7 +886,11 @@ bool menus::VidroMsg(UINT m, WPARAM w, LPARAM l, LRESULT* res) {
     }
     DWORD nc = 1; DwmSetWindowAttribute(v.back, 33 /*sem o canto do DWM*/, &nc, sizeof(nc));
     std::vector<backdrop::Piece> pcs{ { D2D1::RectF(0, 0, (float)v.w, (float)v.h), (float)v.radius } };
-    backdrop::SetPieces(v.back, (float)v.w, (float)v.h, pcs, ClearMenuTint(v.dark), 4.f);
+    wchar_t ownerClass[80]{};GetClassNameW(GetWindow(menu,GW_OWNER),ownerClass,80);
+    bool desktopTahoe=liquid::On()&&!liquid::Golden()&&!wcscmp(ownerClass,L"SequoiaMesa");
+    if(desktopTahoe)SetPropW(v.back,L"WacOSDesktopMenu",(HANDLE)1);
+    auto tint=desktopTahoe?(v.dark?D2D1::ColorF(.075f,.09f,.11f,.46f):D2D1::ColorF(.95f,.96f,.98f,.50f)):ClearMenuTint(v.dark);
+    backdrop::SetPieces(v.back,(float)v.w,(float)v.h,pcs,tint,desktopTahoe?5.5f:14.f);
     SetWindowPos(v.back, menu, r.left, r.top, v.w, v.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);  // logo atrás do menu
     g_mv[menu] = v;
     if (!g_mvTimer) g_mvTimer = SetTimer(nullptr, 0, 50, MvTick);  // o fade é da Composição: aqui só faxina e a ordem
@@ -871,6 +898,14 @@ bool menus::VidroMsg(UINT m, WPARAM w, LPARAM l, LRESULT* res) {
     return true;
 }
 
+bool menus::AnchorNext(HWND target,POINT screen) {
+ g_anchor={};
+ if(!g_menuHook||!IsWindow(target)||!g_levels.empty())return false;
+ DWORD pid=0,tid=GetWindowThreadProcessId(target,&pid);
+ if(!pid||!tid||pid==g_selfPid)return false;
+ g_anchor={target,pid,tid,GetTickCount64()+900,screen};
+ return true;
+}
 void menus::Start() {
     if (shell::Setting(L"menus_do_windows", L"1") != L"1") return;
     g_selfPid = GetCurrentProcessId();
@@ -887,6 +922,7 @@ void menus::Start() {
 }
 
 void menus::Stop() {
+    g_anchor={};
     CloseAll(false);
     if (g_menuHook) UnhookWinEvent(g_menuHook);
     g_menuHook = nullptr;

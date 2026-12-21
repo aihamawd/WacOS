@@ -10,6 +10,7 @@
 // Janela com a nossa barra (WacOSWindow.dll): o Shell manda "MacJanelaEncaixar" e a DLL encaixa (ela sabe as
 // bordas invisíveis e guarda o tamanho de antes); as outras o Shell move direto.
 #include "shell.h"
+#include "display-policy-local.h"
 #include <dwmapi.h>
 #include <algorithm>
 #include <cmath>
@@ -64,15 +65,14 @@ RECT Visible(HWND h, RECT& wr) {
 int Target(HWND h, RECT* t) {
     POINT c; GetCursorPos(&c);
     MONITORINFO mi{ sizeof(mi) };
-    if (!GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST), &mi)) return 0;
-    RECT m = mi.rcMonitor, wa = mi.rcWork;
+    HMONITOR hm=MonitorFromPoint(c,MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(hm, &mi)) return 0;
+    RECT m=mi.rcMonitor,wa=displaypolicy::Work(m,shell::WorkAreaFor(hm));
     float sc = ui::Scale(h);
     int e = (int)(4 * sc), q = (int)(60 * sc);
     bool L = c.x <= m.left + e, R = c.x >= m.right - 1 - e, T = c.y <= std::max<LONG>(m.top + e, wa.top);
-    LONG mx = (wa.left + wa.right) / 2, my = (wa.top + wa.bottom) / 2;
     if (L || R) {
-        *t = L ? RECT{ wa.left, wa.top, mx, wa.bottom } : RECT{ mx, wa.top, wa.right, wa.bottom };
-        if (c.y <= wa.top + q) t->bottom = my; else if (c.y >= wa.bottom - q) t->top = my;
+        *t=displaypolicy::Tile(wa,R,c.y<=wa.top+q?-1:c.y>=wa.bottom-q?1:0);
         return 1;
     }
     if (T) { *t = wa; return 2; }
@@ -85,6 +85,7 @@ double g_fadeAt;  // quando a prévia começou a aparecer
 LRESULT CALLBACK PrevProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_NCHITTEST) return HTTRANSPARENT;
     if (m == WM_EN_FRAME) {  // aparecendo: ~90 ms, um passo por quadro da tela (eram 4 passos de um timer de 15,6 ms)
+        ui::FrameAck(h,WM_EN_FRAME);
         if (!g_kind || g_alpha == 255) { ui::FrameClock(h, WM_EN_FRAME, false); return 0; }
         double t = std::clamp((anim::Now() - g_fadeAt) / 90.0, 0.0, 1.0);
         g_alpha = (BYTE)(60 + 195 * (1 - (1 - t) * (1 - t)));
@@ -161,21 +162,36 @@ void Show(int kind, RECT t) {
 }
 
 void Place(HWND h, RECT want) {
+    if(IsHungAppWindow(h))return;
     if (IsZoomed(h)) ShowWindow(h, SW_RESTORE);
     RECT wr, vis = Visible(h, wr);
     RECT r{ want.left - (vis.left - wr.left), want.top - (vis.top - wr.top), want.right + (wr.right - vis.right), want.bottom + (wr.bottom - vis.bottom) };
     SetWindowPos(h, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    // tamanho mínimo maior que o quarto: a janela crescia para baixo/direita a partir do canto de cima e, nos cantos de
+    // baixo (ou à direita), saía da tela (#205). Encostada na borda de baixo/direita, sobe/vai para a esquerda até caber
+    RECT now; GetWindowRect(h, &now);
+    MONITORINFO mi{ sizeof(mi) };
+    if (GetMonitorInfoW(MonitorFromRect(&want, MONITOR_DEFAULTTONEAREST), &mi)) {
+        LONG dx = 0, dy = 0;
+        if (now.bottom > r.bottom && want.bottom >= mi.rcWork.bottom) dy = r.bottom - now.bottom;
+        if (now.right > r.right && want.right >= mi.rcWork.right) dx = r.right - now.right;
+        if (dx || dy) SetWindowPos(h, nullptr, now.left + dx, now.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 UINT TileMsg() { static UINT m = RegisterWindowMessageW(L"MacJanelaEncaixar"); return m; }
 
 // manda a janela para o alvo (kind 1: retângulo visível t; 2: preencher)
 void Apply(HWND h, int kind, RECT t, RECT start) {
+    if(!IsWindow(h)||IsHungAppWindow(h)||!displaypolicy::Valid(t))return;
     if (GetPropW(h, L"MacJanela")) {  // a DLL encaixa (bordas invisíveis, tamanho de antes, "ampliar" animado)
         if (kind == 2) PostMessageW(h, TileMsg(), 0, 0);
-        else PostMessageW(h, TileMsg(), MAKEWPARAM((WORD)(short)t.right, (WORD)(short)t.bottom), MAKELPARAM((WORD)(short)t.left, (WORD)(short)t.top));
+        else if(t.left>=-32768&&t.top>=-32768&&t.right<=32767&&t.bottom<=32767)
+            PostMessageW(h,TileMsg(),MAKEWPARAM((WORD)(short)t.right,(WORD)(short)t.bottom),MAKELPARAM((WORD)(short)t.left,(WORD)(short)t.top));
+        else Log(L"encaixe: target outside legacy coordinate protocol; skipped to avoid off-screen placement");
         return;
     }
+    if(IsHungAppWindow(h)||!displaypolicy::Valid(t))return;
     if (!g_before.count(h)) g_before[h] = start;
     Place(h, t);
     RECT now; GetWindowRect(h, &now);
@@ -191,7 +207,7 @@ void Tick() {
 void CALLBACK TimerProc(HWND, UINT, UINT_PTR, DWORD) { Tick(); }
 
 bool Candidate(HWND h) {
-    if (!h || GetAncestor(h, GA_ROOT) != h || shell::Nossa(h) || apps::IsShellWindow(h)) return false;
+    if (!h || IsHungAppWindow(h) || GetAncestor(h, GA_ROOT) != h || shell::Nossa(h) || apps::IsShellWindow(h)) return false;
     LONG st = GetWindowLongW(h, GWL_STYLE), ex = GetWindowLongW(h, GWL_EXSTYLE);
     if (!(st & WS_THICKFRAME) || (st & WS_CHILD) || (ex & WS_EX_NOACTIVATE)) return false;
     return true;
@@ -207,6 +223,7 @@ void CALLBACK OnEvent(HWINEVENTHOOK, DWORD ev, HWND h, LONG obj, LONG, DWORD, DW
         DWORD_PTR hit = HTCAPTION;
         SendMessageTimeoutW(h, WM_NCHITTEST, 0, MAKELPARAM((WORD)(short)c.x, (WORD)(short)c.y), SMTO_ABORTIFHUNG, 60, &hit);
         if (hit >= HTLEFT && hit <= HTBOTTOMRIGHT) return;
+        if(g_timer){KillTimer(nullptr,g_timer);g_timer=0;}
         g_drag = h;
         GetWindowRect(h, &g_start);
         Hide();
@@ -216,16 +233,12 @@ void CALLBACK OnEvent(HWINEVENTHOOK, DWORD ev, HWND h, LONG obj, LONG, DWORD, DW
         if (g_timer) { KillTimer(nullptr, g_timer); g_timer = 0; }
         HWND d = g_drag; g_drag = nullptr;
         Hide();
-        if (!IsWindow(d)) return;
+        if (!IsWindow(d)||IsHungAppWindow(d)) return;
         RECT t; int k = Target(d, &t);
-        RECT now; GetWindowRect(d, &now);
+        RECT now{};if(!GetWindowRect(d,&now))return;
         bool hasDll = GetPropW(d, L"MacJanela") != nullptr;
         if (!hasDll && (now.right - now.left != g_start.right - g_start.left || now.bottom - now.top != g_start.bottom - g_start.top)) return;  // redimensionou
         if (k) {
-            if (k == 2 && !hasDll) {
-                MONITORINFO mi{ sizeof(mi) }; GetMonitorInfoW(MonitorFromRect(&t, MONITOR_DEFAULTTONEAREST), &mi);
-                t = mi.rcWork;
-            }
             Log(L"encaixe: %ls (%ld,%ld %ldx%ld)", k == 2 ? L"preencher" : L"borda", t.left, t.top, t.right - t.left, t.bottom - t.top);
             Apply(d, k, t, g_start);
             return;
@@ -278,9 +291,9 @@ void encaixe::Stop() {
 void encaixe::Half(HWND h, bool right) {
     if (!h || !IsWindow(h)) return;
     MONITORINFO mi{ sizeof(mi) };
-    GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
-    RECT a = mi.rcWork, s; GetWindowRect(h, &s);
-    LONG cx = (a.left + a.right) / 2;
-    RECT t = right ? RECT{ cx, a.top, a.right, a.bottom } : RECT{ a.left, a.top, cx, a.bottom };
+    HMONITOR hm=MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST);
+    if(!GetMonitorInfoW(hm,&mi))return;
+    RECT a=displaypolicy::Work(mi.rcMonitor,shell::WorkAreaFor(hm)),s{};if(!GetWindowRect(h,&s))return;
+    RECT t=displaypolicy::Tile(a,right,0);
     Apply(h, 1, t, s);
 }

@@ -1,8 +1,20 @@
-﻿// Dock no estilo do macOS Sequoia. Duas janelas: o fundo (acrílico arredondado) e, por cima, uma
+#include "../comum/iconnorm.h"
+// Dock no estilo do macOS Sequoia. Duas janelas: o fundo (acrílico arredondado) e, por cima, uma
 // janela com alfa por pixel onde ficam os ícones (podem crescer para fora do fundo na ampliação;
 // onde não há nada desenhado, o clique passa). Ver docs/dock-e-barra-de-menus.md.
 #include "shell.h"
+#include "dock-menu-policy-local.h"
+#include "dock-edge-local.h"
+#include "dock-focus-envelope-local.h"
+#include "dock-icon-material-local.h"
+#include "dock-icon-layers-local.h"
+#include "dock-specular-local.h"
+#include "wsm-native-dock.h"
+#include "wsm-icon-style-local.h"
+#include "../comum/wsm-desktop-integration.h"
+#include <shellscalingapi.h>
 #include "../menu/context_menu.h"
+#include "../comum/ajustes_arquivo.h"  // ajarq::GravarTexto (dock-pastas.txt)
 #include <shellapi.h>
 #include <shlobj.h>
 #include <dwmapi.h>
@@ -12,12 +24,14 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <atomic>
+#include <memory>
 #include "../comum/idioma.h"
 
 namespace {
 
-enum ItemKind { I_APP, I_SEP, I_DOWNLOADS, I_TRASH, I_LAUNCHPAD, I_MINWIN, I_GHOST };
-struct Item { ItemKind kind; int app; float cx = 0, size = 0; HWND win = nullptr; bool leaving = false; int ghost = -1; };  // ghost: app saindo (índice em g_ghosts)  // win: janela minimizada (I_MINWIN); leaving: saindo do Dock
+enum ItemKind { I_APP, I_SEP, I_DOWNLOADS, I_TRASH, I_LAUNCHPAD, I_MINWIN, I_GHOST, I_FOLDER };  // I_FOLDER: pasta do usuário (issue #108)
+struct Item { ItemKind kind; int app; float cx = 0, size = 0; HWND win = nullptr; bool leaving = false; int ghost = -1; int folder = -1; };  // ghost: app saindo (índice em g_ghosts)  // win: janela minimizada (I_MINWIN); leaving: saindo do Dock  // folder: índice em g_folders (I_FOLDER)
 
 float g_tile = 48;          // tamanho do ícone (pt)
 // Personalização (Ajustes > Mesa e Dock > Personalizar o Dock, pedido de 20/11/2026, "como o MyDockFinder"). Valor
@@ -43,6 +57,7 @@ float g_resizeTile;
 float g_large = 128;        // tamanho máximo na ampliação
 bool g_magnify = false;
 bool g_autohide = false;
+bool g_desligado = false;      // ocultar=desligado (issue #179): o Dock nunca aparece e não reserva espaço
 bool g_smart = false;        // ocultação inteligente: só esconde quando uma janela encosta no Dock
 bool g_covered = false;      // alguma janela por cima da área do Dock agora
 DWORD g_coverAt = 0;
@@ -85,6 +100,14 @@ HWND g_back, g_icons, g_owner;
 HWND g_thumbWnd;
 std::vector<HWND> g_minOrder;               // ordem em que foram minimizadas
 std::map<HWND, HTHUMBNAIL> g_thumbs;
+struct MinPreview {DWORD pid=0;DWORD captured=0;UINT w=0,h=0;std::vector<BYTE> px;ID2D1Bitmap* bitmap=nullptr;};
+std::map<HWND,MinPreview> g_minPreviews;
+std::map<HWND,std::pair<DWORD,int>> g_minAttempts;
+struct MinJob {HWND window=nullptr;DWORD pid=0;RECT src{};UINT w=0,h=0;std::vector<BYTE> px;std::atomic<bool> done{false};};
+std::shared_ptr<MinJob> g_minJob;
+bool SameMin(HWND h,DWORD p){DWORD actual=0;GetWindowThreadProcessId(h,&actual);return actual&&actual==p&&IsWindow(h);}
+void DropMin(HWND h){auto it=g_minPreviews.find(h);if(it!=g_minPreviews.end()){if(it->second.bitmap)it->second.bitmap->Release();g_minPreviews.erase(it);}}
+
 // o espaço de uma minimizada abre e fecha aos poucos, como no Mac (antes o Dock pulava de tamanho no fim)
 const double SLOT_MS = 300;
 std::map<HWND, double> g_appear;                         // quando entrou (abrindo o espaço)
@@ -130,7 +153,10 @@ ID2D1RenderTarget* g_bmpRt;
 IDWriteTextFormat* g_tfLabel;
 float g_mouseX = -1;           // pt, na janela dos ícones; -1 = fora
 float g_lastMouseX = -1;       // última posição dentro (a ampliação encolhe dali ao sair)
-float g_magAmt = 0;            // quanto da ampliação está aplicado (0..1): entra e sai suave, como no Mac
+float g_magT = 0;              // raw 0..1 enter/exit timer for smooth ease-out/in-out magnification
+float g_magAmt = 0;            // eased 0..1 magnification factor
+std::vector<float> g_dockLuma; // 16x4 live background luminance grid behind the Dock
+DWORD g_dockLumaAt = 0;
 double g_lastFrame;            // ms de anim::Now do último quadro (animações por tempo, não por quadro)
 int g_hover = -1, g_press = -1;
 bool g_dragging = false, g_dragOut = false;
@@ -149,6 +175,7 @@ bool g_trashFull = false;
 // 19:54, issue #32: "o Shell inteiro congela"). Uma consulta por vez; pedido no meio dela refaz no fim.
 std::atomic<bool> g_lixeiraRodando{ false }, g_lixeiraDeNovo{ false };
 void Paint();
+void UpdateNativeDockAnchor();
 void PedirLixeira() {
     if (g_lixeiraRodando.exchange(true)) { g_lixeiraDeNovo = true; return; }
     std::thread([] {
@@ -172,7 +199,13 @@ void PedirLixeira() {
 int g_dropHit = -1;
 
 void LeftClick(int i);
-float Sc() { return ui::Scale(g_icons); }
+HMONITOR DockMon();
+float Sc(){
+    static HMONITOR old=nullptr;static DWORD at=0;static float sc=1.f;
+    auto hm=DockMon();auto now=GetTickCount();
+    if(old!=hm||now-at>=1000){UINT x=96,y=96;sc=hm&&SUCCEEDED(GetDpiForMonitor(hm,MDT_EFFECTIVE_DPI,&x,&y))&&x?x/96.f:ui::Scale(g_icons);old=hm;at=now;}
+    return sc;
+}
 // Posição na tela (Ajustes > Mesa e Dock > Posição na tela: dock_posicao=baixo|esquerda|direita). Todo o layout é feito
 // "ao longo do Dock": x corre pelos ícones e y vai de dentro da tela (0) até a borda onde o Dock encosta (WinH). Embaixo
 // isso é a própria janela; dos lados, a mesma conta girada (ToWin/ToLocal). Os ícones, os números e as etiquetas são
@@ -186,12 +219,19 @@ float WinH() { return g_large + PAD_TOP + PAD_BOTTOM + MARGIN + (Vert() ? 280 : 
 // O monitor do Dock (Ajustes > Mesa e Dock > Monitor do Dock: dock_monitor = nome do monitor, ex. \\.\DISPLAY2;
 // vazio = o principal). Antes era o monitor onde a janela estava, e com dois monitores o Dock passava de um
 // para o outro. Guardado por 2 s: monitor ligado/desligado entra sozinho.
+HMONITOR g_roamingMonitor=nullptr;
+dockedge::Dwell<HMONITOR> g_edgeDwell;
 HMONITOR DockMon() {
     static std::wstring lastKey;
     static HMONITOR cached;
     static DWORD at;
     std::wstring want = shell::Setting(L"dock_monitor", L"");
     DWORD now = GetTickCount();
+    if(want!=lastKey)g_roamingMonitor=nullptr;
+    if(want.empty()&&g_roamingMonitor){
+        MONITORINFO mi{sizeof(mi)};if(GetMonitorInfoW(g_roamingMonitor,&mi))return g_roamingMonitor;
+        g_roamingMonitor=nullptr;cached=nullptr;
+    }
     if (cached && want == lastKey && now - at < 2000) return cached;
     lastKey = want; at = now;
     struct Find { const std::wstring* name; HMONITOR found; } f{ &want, nullptr };
@@ -286,6 +326,68 @@ void FitTile() {
     if (units > 0 && g_tile * units > W) g_tile = std::max(16.f, W / units);
 }
 
+// ---- pastas do usuário no lado direito do Dock (issue #108): uma por linha em %APPDATA%\Shell\dock-pastas.txt
+// (variáveis de ambiente valem; linhas vazias ou com # no começo são ignoradas, assim como caminhos que não são
+// pasta). Entre o Downloads e as janelas minimizadas, como no Mac. Botão direito > "Remover do Dock" tira a pasta;
+// arrastar arquivos para cima do ícone os move para ela.
+std::vector<std::wstring> g_folders;
+
+std::wstring FoldersFile() {
+    PWSTR p = nullptr; std::wstring d;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p))) { d = std::wstring(p) + L"\\Shell"; CoTaskMemFree(p); }
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d + L"\\dock-pastas.txt";
+}
+
+void LoadFolders() {
+    g_folders.clear();
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, FoldersFile().c_str(), L"r, ccs=UTF-8") || !f) return;
+    wchar_t line[2048];
+    while (fgetws(line, 2048, f)) {
+        std::wstring s = line;
+        while (!s.empty() && (s.back() == L'\n' || s.back() == L'\r' || s.back() == L' ' || s.back() == L'\t')) s.pop_back();
+        size_t a = s.find_first_not_of(L" \t");
+        if (a == std::wstring::npos || s[a] == L'#') continue;
+        s = s.substr(a);
+        wchar_t exp[MAX_PATH * 2];
+        if (ExpandEnvironmentStringsW(s.c_str(), exp, MAX_PATH * 2)) s = exp;
+        DWORD at = GetFileAttributesW(s.c_str());
+        if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY)) g_folders.push_back(s);
+    }
+    fclose(f);
+}
+
+void SaveFolders() {
+    std::wstring s;
+    for (auto& p : g_folders) s += p + L"\n";
+    ajarq::GravarTexto(FoldersFile(), s);
+}
+
+std::wstring FolderName(const std::wstring& p) {
+    std::wstring n = p.substr(p.find_last_of(L"\\/") + 1);
+    return n.empty() ? p : n;
+}
+
+// o desenho do pacote para a pasta: as conhecidas têm glifo próprio (como no Mac); as demais, a pasta azul comum
+std::wstring FolderIcon(const std::wstring& path) {
+    std::wstring a = path;
+    while (!a.empty() && a.back() == L'\\') a.pop_back();
+    auto eq = [&](const KNOWNFOLDERID& id) {
+        PWSTR p = nullptr; std::wstring k;
+        if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p))) { k = p; CoTaskMemFree(p); }
+        while (!k.empty() && k.back() == L'\\') k.pop_back();
+        return !k.empty() && _wcsicmp(a.c_str(), k.c_str()) == 0;
+    };
+    if (eq(FOLDERID_Desktop)) return L"folder desktop";
+    if (eq(FOLDERID_Documents)) return L"folder docs";
+    if (eq(FOLDERID_Downloads)) return L"folder downloads";
+    if (eq(FOLDERID_Music)) return L"folder music";
+    if (eq(FOLDERID_Pictures)) return L"folder pictures";
+    if (eq(FOLDERID_Videos)) return L"folder videos";
+    return L"folder default";
+}
+
 void BuildItems() {
     g_items.clear();
     bool sep = false;
@@ -344,6 +446,8 @@ void BuildItems() {
     if (LEO_DOCK) g_items.push_back({ I_LAUNCHPAD, -1 });
     // Ajustes > Mesa e Dock > "Mostrar a pasta Downloads no Dock" (dock_downloads=0 tira)
     if (shell::Setting(L"dock_downloads", L"1") != L"0") g_items.push_back({ I_DOWNLOADS, -1 });
+    // as pastas do usuário (dock-pastas.txt), entre o Downloads e as minimizadas (issue #108)
+    for (int i = 0; i < (int)g_folders.size(); i++) { Item fi{ I_FOLDER, -1 }; fi.folder = i; g_items.push_back(fi); }
     // minimizadas: as que continuam minimizadas ficam na ordem; as novas entram no fim
     std::vector<std::pair<HWND, int>> mins;
     for (int i = 0; i < (int)apps::list.size(); i++)
@@ -374,6 +478,11 @@ void BuildItems() {
         if (std::find(g_minOrder.begin(), g_minOrder.end(), it->first) == g_minOrder.end()) { DwmUnregisterThumbnail(it->second); it = g_thumbs.erase(it); }
         else ++it;
     }
+    for(auto i=g_minPreviews.begin();i!=g_minPreviews.end();){
+        HWND h=i->first;bool keep=SameMin(h,i->second.pid)&&(GetTickCount()-i->second.captured<1200||IsIconic(h)||genio::Busy(h)||std::find(g_minOrder.begin(),g_minOrder.end(),h)!=g_minOrder.end());
+        if(!keep){if(i->second.bitmap)i->second.bitmap->Release();i=g_minPreviews.erase(i);}else ++i;
+    }
+    for(auto i=g_minAttempts.begin();i!=g_minAttempts.end();)if(std::find(g_minOrder.begin(),g_minOrder.end(),i->first)==g_minOrder.end())i=g_minAttempts.erase(i);else ++i;
     g_items.push_back({ I_TRASH, -1 });
     PedirLixeira();
     FitTile();
@@ -389,24 +498,27 @@ void Layout() {
     for (auto& it : g_items) { float w = it.kind == I_SEP ? SEP_W : slot; c0.push_back(base + w / 2); base += w; }
     base += PAD_X;
     float left0 = (W - base) / 2;
-    // Tahoe (guia, seção 63): curva cos² com alcance de ~3,5 ícones para cada lado (medido 85/82/74/65 com 64 de base)
-    float M = g_large / g_tile, R = TAHOE_DOCK ? 3.5f : 2.6f;
-    std::vector<float> wv;
+    // Smooth macOS raised-cosine bell curve (~2.65-icon radius on each side so the hovered icon
+    // rises sculpturally above its neighbors, matching the real macOS Dock magnification wave).
+    float M = g_large / g_tile, R = 2.65f;
+    std::vector<float> wv, w0;
     float total = PAD_X * 2;
+    float mx = g_mouseX >= 0 ? g_mouseX : g_lastMouseX;
     for (size_t i = 0; i < g_items.size(); i++) {
         float s = 1;
-        float mx = g_mouseX >= 0 ? g_mouseX : g_lastMouseX;
         if (g_magnify && mx >= 0 && g_magAmt > 0.001f && g_items[i].kind != I_SEP && !g_dragging) {
             float d = std::fabs(mx - (left0 + c0[i])) / slot;
-            if (d < R) { float k = std::cos(d / R * 3.14159f / 2); s = 1 + (M - 1) * k * k * g_magAmt; }
+            if (d < R) { float k = std::cos(d / R * 3.14159265f / 2.f); s = 1 + (M - 1) * k * k * g_magAmt; }
         }
         float sepS = 1;  // Tahoe (guia, seção 63): o separador também cresce perto do ponteiro (31 → 40 com 64)
         if (TAHOE_DOCK && g_magnify && mx >= 0 && g_magAmt > 0.001f && g_items[i].kind == I_SEP && !g_dragging) {
             float d = std::fabs(mx - (left0 + c0[i])) / slot;
-            if (d < R) { float k = std::cos(d / R * 3.14159f / 2); sepS = 1 + (40.f / 31.f - 1) * k * k * g_magAmt; }
+            if (d < R) { float k = std::cos(d / R * 3.14159265f / 2.f); sepS = 1 + (40.f / 31.f - 1) * k * k * g_magAmt; }
         }
+        float baseSlotW = g_items[i].kind == I_SEP ? SEP_W : slot * (g_items[i].kind == I_MINWIN ? SlotFactor(g_items[i]) : AppFactor(g_items[i]));
+        w0.push_back(baseSlotW);
         g_items[i].size = g_items[i].kind == I_SEP ? 0 : g_tile * s;
-        wv.push_back(g_items[i].kind == I_SEP ? SEP_W * sepS : slot * s * (g_items[i].kind == I_MINWIN ? SlotFactor(g_items[i]) : AppFactor(g_items[i])));
+        wv.push_back(g_items[i].kind == I_SEP ? SEP_W * sepS : baseSlotW * s);
         total += wv.back();
     }
     // Arrastando um app fixo: os outros abrem espaço ao vivo onde ele cairia (como no Mac); arrastado
@@ -457,7 +569,26 @@ void Layout() {
             else g_dragTo = from;
         }
     }
-    float x = (W - total) / 2 + PAD_X;
+    // Rock-solid macOS Dock positioning:
+    // - Across the interior of the Dock, keep start centered at (W - total) / 2 (zero linear motion, zero wiggle).
+    // - ONLY when a full magnified Dock overflows the screen AND the cursor enters the left or right edge zone
+    //   (~3.2 icon slots from either end), smoothly glide that end into view with C1-smooth smoothstep easing.
+    const float edgePad = 4.f;
+    float start = (W - total) / 2.f;
+    if (g_magnify && !g_dragging && g_magAmt > 0.001f && mx >= 0 && !order.empty()) {
+        if (total <= W - 2.f * edgePad) {
+            start = std::clamp(start, edgePad, W - total - edgePad);
+        } else {
+            const float edgeZone = std::min(base * 0.35f, std::max(3.2f * slot, g_large * 2.2f));
+            const float tL = std::clamp((left0 + edgeZone - mx) / std::max(1.f, edgeZone), 0.f, 1.f);
+            const float tR = std::clamp((mx - (left0 + base - edgeZone)) / std::max(1.f, edgeZone), 0.f, 1.f);
+            const float bL = tL * tL * (3.f - 2.f * tL);
+            const float bR = tR * tR * (3.f - 2.f * tR);
+            if (bL > 0.f) start += (edgePad - start) * bL * g_magAmt;
+            else if (bR > 0.f) start += ((W - total - edgePad) - start) * bR * g_magAmt;
+        }
+    }
+    float x = start + PAD_X;
     for (int i : order) {
         float target = x + wv[i] / 2;
         // desliza até o lugar novo em vez de pular (só durante o arrasto; o relógio de quadros está ligado)
@@ -468,10 +599,70 @@ void Layout() {
     float H = WinH();
     float hide = (1 - anim::EaseInOut(g_reveal)) * (g_tile + PAD_TOP + PAD_BOTTOM + MARGIN + 2);  // ocultar/mostrar com a curva do Mac
     float bottom = H - MARGIN + hide;
-    g_bg = D2D1::RectF((W - total) / 2, bottom - (g_tile + PAD_TOP + PAD_BOTTOM), (W + total) / 2, bottom);
+    g_bg = D2D1::RectF(start, bottom - (g_tile + PAD_TOP + PAD_BOTTOM), (W + total) / 2 + (start - (W - total) / 2), bottom);
 }
 
+// Authored Tahoe variants are loaded before the heuristic renderer.
+// Match the existing icon pack identity; don't change WSM app inventory or
+// replace explicitly selected custom artwork. Exact tinted PNGs, if available,
+// are keyed by accent + appearance. Otherwise use authored dark artwork as
+// the tonal basis, preserving its actual layer contrast and specular details.
+bool LoadDockVariant(const std::wstring& name,const std::wstring& st,UINT& w,UINT& h,std::vector<BYTE>& px){
+    if(!liquid::On()||liquid::Golden()||(st!=L"escuro"&&st!=L"tingido")||name.empty()||name.find_first_of(L"\\/:*?\"<>|")!=std::wstring::npos)return false;
+    std::wstring root=shell::dir.substr(0,shell::dir.find_last_of(L'\\'))+L"\\icones\\tahoe-variants\\";
+    bool dark=ui::IconVariantDark(st);
+    if(st==L"tingido"){
+        std::wstring accent=shell::Setting(L"destaque",L"azul");
+        if(accent.find_first_of(L"\\/:*?\"<>|")==std::wstring::npos&&ui::LoadPng(root+(dark?L"tinted-dark\\":L"tinted-light\\")+accent+L"\\"+name+L".png",w,h,px))return true;
+    }
+    if(!ui::LoadPng(root+L"dark\\"+name+L".png",w,h,px))return false;
+    if(st==L"escuro")return true;
+    auto ac=ui::Accent();
+    dockmaterial::RGB accent{ac.r,ac.g,ac.b};
+    // The actual dark glyph is already light on a dark plate. Remap its
+    // luminance and chroma continuously instead of segmenting or inverting it.
+    auto plate=dark?dockmaterial::mix({.035f,.04f,.05f},accent,.11f):dockmaterial::mix(accent,{.18f,.19f,.21f},.24f);
+    auto top=dark?dockmaterial::mix(accent,{1,1,1},.27f):dockmaterial::mix(accent,{1,1,1},.94f);
+    for(size_t i=0;i+3<px.size();i+=4){
+        float a=px[i+3]/255.f;if(a<=0)continue;
+        dockmaterial::RGB c{px[i+2]/(255*a),px[i+1]/(255*a),px[i]/(255*a)};
+        float l=dockmaterial::lum(c),ch=std::max({c.r,c.g,c.b})-std::min({c.r,c.g,c.b});
+        float k=dockmaterial::clamp((l-.10f)*1.20f+ch*.31f);
+        auto col=dockmaterial::mix(plate,top,std::pow(k,.84f));
+        px[i+2]=(BYTE)std::lround(dockmaterial::clamp(col.r)*a*255);
+        px[i+1]=(BYTE)std::lround(dockmaterial::clamp(col.g)*a*255);
+        px[i]=(BYTE)std::lround(dockmaterial::clamp(col.b)*a*255);
+    }
+    return true;
+}
+std::wstring VariantAppName(const App& a){
+    // Only exact guest bundle IDs may select an appearance-only counterpart.
+    // Default artwork, launch identity, inventory and the guest cache stay intact.
+    if(apps::IsWsmApp(a.id)){
+        return std::wstring(wsm_icon::Name(a.id));
+    }
+    if(a.finder)return L"Finder";
+    if(a.id==L"aumid:microsoft.windowsstore_8wekyb3d8bbwe!app")return L"App Store";
+    if(a.id.starts_with(L"aumid:5319275a.51895fa4ea97f_"))return L"WhatsApp";
+    if(a.name==L"WhatsApp Beta"||a.name==L"WhatsApp")return L"WhatsApp";
+    // Existing alias resolution also handles translated WacOS app names.
+    auto path=apps::PackIconByName(a.name,a.exe);
+    if(!path.empty()){
+        auto n=path.substr(path.find_last_of(L'\\')+1);
+        if(n.size()>4)n.resize(n.size()-4);
+        return n;
+    }
+    if(a.name==L"Messages"||a.name==L"Xcode"||a.name==L"App Store")return a.name;
+    return L"";
+}
+// Dock artwork only: keep original pixels, adapt a copied bitmap.
+void StyleDockIcon(UINT w,UINT h,std::vector<BYTE>& px,const std::wstring& st,bool finder=false){
+    if (finder && st == L"escuro") return; ui::StyleIcon(w, h, px, st);
+}
 // Ícone do pacote do Sequoia por nome (Downloads, Lixeira), em cache por render target.
+void EnsureSpecular(UINT w,UINT h,std::vector<BYTE>& px){
+    if(liquid::On()&&!liquid::Golden())dockspec::Apply(w,h,px);
+}
 ID2D1Bitmap* PackBitmap(ID2D1RenderTarget* rt, const std::wstring& name) {
     if (g_bmpRt != rt) { for (auto& [k, b] : g_bmps) if (b) b->Release(); g_bmps.clear(); g_bmpRt = rt; }
     // Tahoe: estilo dos ícones na chave — só para apps (o Launchpad/Apps); a pasta Downloads e a Lixeira ficam como são
@@ -485,8 +676,11 @@ ID2D1Bitmap* PackBitmap(ID2D1RenderTarget* rt, const std::wstring& name) {
     if (it != g_bmps.end()) return it->second;
     UINT w = 0, h = 0; std::vector<BYTE> px;
     std::wstring path = ui::PackIcon(name);
-    bool ok = !path.empty() && ui::LoadPng(path, w, h, px);
-    if (ok) ui::StyleIcon(w, h, px, st);
+    bool authored=!keep&&LoadDockVariant(name,st,w,h,px);
+    bool ok=authored||(!path.empty()&&ui::LoadPng(path,w,h,px));
+    if(ok&&!authored)StyleDockIcon(w,h,px,st,name==L"Finder"||name==L"finder");
+    
+    if(ok&&!keep)EnsureSpecular(w,h,px);
     if (ok && gray)
         for (size_t i = 0; i + 3 < px.size(); i += 4) {  // pré-multiplicado: a média ponderada vale direto
             BYTE l = (BYTE)std::lround(std::min(255.0, (0.2126 * px[i + 2] + 0.7152 * px[i + 1] + 0.0722 * px[i]) * 0.92));
@@ -581,10 +775,33 @@ bool IsTileShaped(UINT w, UINT h, const std::vector<BYTE>& px) {
     return true;
 }
 
+// ícone quadrado cheio de cantos vivos (Buzz, Affinity, capas de jogos): passava como "já no formato" e
+// aparecia como um quadrado reto no meio dos ícones arredondados. Os cantos opacos da caixa do desenho denunciam;
+// aí recorta pelo mesmo quadrado arredondado do Jail (raio 22,5%), com a borda suavizada.
+void ArredondaCantos(UINT w, UINT h, std::vector<BYTE>& px) {
+    int x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (UINT y = 0; y < h; y++) for (UINT x = 0; x < w; x++) if (px[((size_t)y * w + x) * 4 + 3] > 40) { x0 = std::min<int>(x0, x); x1 = std::max<int>(x1, x); y0 = std::min<int>(y0, y); y1 = std::max<int>(y1, y); }
+    if (x1 < 0) return;
+    float bw = float(x1 - x0 + 1), bh = float(y1 - y0 + 1), r = std::min(bw, bh) * 0.225f;
+    auto A = [&](int x, int y) { return px[((size_t)y * w + x) * 4 + 3]; };
+    int d = std::max(1, (int)(std::min(bw, bh) * 0.02f));  // um pouco para dentro do canto (borda serrilhada do ícone)
+    int vivos = (A(x0 + d, y0 + d) > 200) + (A(x1 - d, y0 + d) > 200) + (A(x0 + d, y1 - d) > 200) + (A(x1 - d, y1 - d) > 200);
+    if (vivos < 3) return;  // já arredondado (ou de formato próprio)
+    float cx = x0 + bw / 2, cy = y0 + bh / 2;
+    for (UINT y = 0; y < h; y++) for (UINT x = 0; x < w; x++) {
+        float qx = std::max(std::fabs(x + 0.5f - cx) - (bw / 2 - r), 0.f), qy = std::max(std::fabs(y + 0.5f - cy) - (bh / 2 - r), 0.f);
+        float cov = std::clamp(0.5f - (std::sqrt(qx * qx + qy * qy) - r), 0.f, 1.f);
+        if (cov >= 1) continue;
+        BYTE* o = &px[((size_t)y * w + x) * 4];
+        for (int c = 0; c < 4; c++) o[c] = (BYTE)std::lround(o[c] * cov);  // pré-multiplicado: tudo junto
+    }
+}
+
 std::vector<BYTE> Jail(UINT w, UINT h, const std::vector<BYTE>& src, bool dark);
 }  // namespace
 void dock::Cela(UINT w, UINT h, std::vector<BYTE>& px) {
-    if (!TAHOE_DOCK || shell::Setting(L"dock_icones_cinza", L"1") != L"1" || IsTileShaped(w, h, px)) return;
+    if (!TAHOE_DOCK || shell::Setting(L"dock_icones_cinza", L"1") != L"1") return;
+    if (IsTileShaped(w, h, px)) { ArredondaCantos(w, h, px); return; }
     px = Jail(w, h, px, ui::IconStyle() == L"escuro");
 }
 namespace {
@@ -645,51 +862,102 @@ void MenusPorCima() {
         SetWindowPos(*it, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
+// Keep active OS/app drag-and-drop preview images (e.g. dragging files/apps to the Recycle Bin) above the Dock.
+void DragPorCima() {
+    std::vector<HWND> drags;
+    for (HWND w = GetTopWindow(nullptr); w; w = GetWindow(w, GW_HWNDNEXT)) {
+        if (!(GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOPMOST)) break;
+        if (!IsWindowVisible(w)) continue;
+        wchar_t c[64] = {}; GetClassNameW(w, c, 64);
+        if (!wcscmp(c, L"SysDragImage") || !wcscmp(c, L"DragWindow") || wcsstr(c, L"DragImage"))
+            drags.push_back(w);
+    }
+    for (auto it = drags.rbegin(); it != drags.rend(); ++it)
+        SetWindowPos(*it, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
 // Ícone próprio do usuário (Ajustes > Personalizar o Dock > Ícones próprios): um PNG em %APPDATA%\Shell\icones-dock com o
 // nome do .exe (chrome.png, discord.png) ou o nome do app como aparece no Dock (Google Chrome.png). Vale como os do
 // pacote do Mac (o desenho já tem a margem). Vazio = sem ícone próprio.
 // Desde a build-18 também pelo botão direito no app > Opções > Alterar Ícone… (apps.cpp, vale no Launchpad e no Alt+Tab).
 std::wstring IconName(const App& a) { return a.finder ? L"Finder" : a.name; }
-std::wstring IconExe(const App& a) { return a.finder ? L"" : a.exe.empty() ? a.id : a.exe; }
+std::wstring IconExe(const App& a) { return a.finder?L"":(a.id.starts_with(L"aumid:")||a.exe.empty()?a.id:a.exe); }
 std::wstring CustomIconPath(const App& a) { return apps::CustomIcon(IconName(a), IconExe(a)); }
+bool LegacyIconMatch(const std::wstring& path,ULONGLONG expected,DWORD size){
+    HANDLE h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(h==INVALID_HANDLE_VALUE)return false;
+    LARGE_INTEGER n{};bool ok=GetFileSizeEx(h,&n)&&n.QuadPart==size;
+    ULONGLONG hash=14695981039346656037ULL;BYTE buf[4096];DWORD read=0;
+    if(ok)while(ReadFile(h,buf,sizeof(buf),&read,nullptr)&&read)for(DWORD i=0;i<read;i++){hash^=buf[i];hash*=1099511628211ULL;}
+    CloseHandle(h);return ok&&hash==expected;
+}
+bool CustomDarkActive(const std::wstring& st){return liquid::On()&&!liquid::Golden()&&(st==L"escuro"||(st==L"tingido"&&ui::IconVariantDark(st)));}
 std::map<std::wstring, bool> g_customIcon;  // app -> tem ícone próprio (desenhado como os do pacote)
 
 // O ícone próprio do Launchpad no Dock (pedido no Discord, 24/11/2026): Launchpad.png na pasta dos ícones próprios,
 // escolhido pelo botão direito > Alterar Ícone…; nullptr = o do pacote
 ID2D1Bitmap* LaunchpadProprio(ID2D1RenderTarget* rt) {
     if (g_bmpRt != rt) { for (auto& [k, b] : g_bmps) if (b) b->Release(); g_bmps.clear(); g_bmpRt = rt; }
-    auto ck = g_bmps.find(L"proprio:launchpad");
+    auto key=L"proprio:launchpad:"+ui::IconStyleKey();
+    auto ck = g_bmps.find(key);
     if (ck != g_bmps.end()) return ck->second;
-    auto known = g_customIcon.find(L"launchpad:");
-    if (known != g_customIcon.end() && !known->second) return nullptr;
-    std::wstring f = apps::CustomIcon(L"Launchpad", L"");
+    auto known=g_customIcon.find(key);
+    if(known!=g_customIcon.end()&&!known->second)return nullptr;
+    std::wstring st=ui::IconStyle();
+    std::wstring f=CustomDarkActive(st)?apps::CustomDarkIcon(L"Launchpad",L""):L"";
+    bool authored=!f.empty();if(!authored)f=apps::CustomIcon(L"Launchpad",L"");
     UINT w = 0, h = 0; std::vector<BYTE> px;
     bool ok = !f.empty() && ui::LoadPng(f, w, h, px);
-    g_customIcon[L"launchpad:"] = ok;
+    g_customIcon[key]=g_customIcon[L"launchpad:"]=ok;
     if (!ok) return nullptr;
-    std::wstring st = ui::IconStyle();
-    if (st != L"padrao") ui::StyleIcon(w, h, px, st);
+    if(!LEO_DOCK)iconnorm::Normalize(w,h,px,liquid::On()&&!liquid::Golden()?CustomDarkActive(st):liquid::Golden()||ui::Dark(),true);
+    if(st!=L"padrao"&&(!authored||st!=L"escuro"))StyleDockIcon(w,h,px,st);
+    EnsureSpecular(w,h,px);
     ID2D1Bitmap* b = ui::Bitmap(rt, w, h, px);
-    g_bmps[L"proprio:launchpad"] = b;
+    g_bmps[key] = b;
     return b;
 }
 
-ID2D1Bitmap* IconBitmap(ID2D1RenderTarget* rt, App& a) {
+ID2D1Bitmap* IconBitmapWithCache(ID2D1RenderTarget* rt, App& a,
+    std::map<std::wstring,ID2D1Bitmap*>& g_bmps,ID2D1RenderTarget*& g_bmpRt,
+    std::map<std::wstring,bool>& g_customIcon) {
     if (g_bmpRt != rt) { for (auto& [k, b] : g_bmps) if (b) b->Release(); g_bmps.clear(); g_bmpRt = rt; }
     {
-        auto ck = g_bmps.find(L"proprio:" + a.id);
-        if (ck != g_bmps.end()) return ck->second;
-        auto known = g_customIcon.find(a.id);
-        if (known == g_customIcon.end() || known->second) {
-            std::wstring f = CustomIconPath(a);
+        auto customKey=L"proprio:"+ui::IconStyleKey()+L":"+a.id;
+        auto ck = g_bmps.find(customKey);
+        if(ck!=g_bmps.end()&&ck->second){g_customIcon[a.id]=true;return ck->second;}
+        auto known=g_customIcon.find(customKey);
+        if(known!=g_customIcon.end()&&!known->second)g_customIcon[a.id]=false;
+        if(known==g_customIcon.end()||known->second){
+            std::wstring st=ui::IconStyle();
+            std::wstring f=CustomDarkActive(st)?apps::CustomDarkIcon(IconName(a),IconExe(a)):L"";
+            bool authored=!f.empty();if(!authored)f=CustomIconPath(a);
             UINT w = 0, h = 0; std::vector<BYTE> px;
             bool ok = !f.empty() && ui::LoadPng(f, w, h, px);
-            g_customIcon[a.id] = ok;
+            g_customIcon[customKey]=g_customIcon[a.id]=ok;
             if (ok) {
-                std::wstring st = ui::IconStyle();
-                if (st != L"padrao") ui::StyleIcon(w, h, px, st);
-                ID2D1Bitmap* b = ui::Bitmap(rt, w, h, px);
-                g_bmps[L"proprio:" + a.id] = b;
+                if(!LEO_DOCK&&!a.finder)iconnorm::Normalize(w,h,px,liquid::On()&&!liquid::Golden()?CustomDarkActive(st):liquid::Golden()||ui::Dark(),true);
+                bool handled=authored&&st==L"escuro";
+                // These are the user's two verified custom files. The light
+                // artwork stays in place; only their appearance copies differ.
+                std::wstring file=f.substr(f.find_last_of(L'\\')+1);
+                for(auto& c:file)c=towlower(c);
+                if(!authored&&liquid::On()&&!liquid::Golden()&&(st==L"escuro"||st==L"tingido")){
+                    if((file==L"whatsapp beta.png"||file==L"whatsapp.root.png")&&VariantAppName(a)==L"WhatsApp"&&LegacyIconMatch(f,0x74f5efce30e5ccddULL,47936)){
+                        UINT vw=0,vh=0;std::vector<BYTE> v;
+                        if(LoadDockVariant(L"WhatsApp",st,vw,vh,v)){w=vw;h=vh;px.swap(v);handled=true;}
+                    }else if((file==L"microsoft store.png"||file==L"applicationframehost.png")&&a.id==L"aumid:microsoft.windowsstore_8wekyb3d8bbwe!app"&&LegacyIconMatch(f,0xf97435c69ee0cee5ULL,111191)){
+                        UINT vw=0,vh=0;std::vector<BYTE> v;
+                        if(LoadDockVariant(L"App Store",st,vw,vh,v)){w=vw;h=vh;px.swap(v);handled=true;}
+                     }else if(file==L"notion calendar.png"&&!_wcsicmp(a.exe.substr(a.exe.find_last_of(L"\\/")+1).c_str(),L"Notion Calendar.exe")){
+                        auto ac=ui::Accent();bool tinted=st==L"tingido";
+                        handled=dockmaterial::CalendarPaper(w,h,px,tinted,!tinted||ui::IconVariantDark(st),{ac.r,ac.g,ac.b});
+                    }
+                }
+                if(!handled&&st!=L"padrao")StyleDockIcon(w,h,px,st,a.finder);
+                EnsureSpecular(w,h,px);
+                ID2D1Bitmap* b = ui::Bitmap(rt,w,h,px);
+                g_bmps[customKey] = b;
                 if (b) return b;
             }
         }
@@ -703,12 +971,35 @@ ID2D1Bitmap* IconBitmap(ID2D1RenderTarget* rt, App& a) {
     auto it = g_bmps.find(key);
     if (it != g_bmps.end()) return it->second;
     ID2D1Bitmap* b = nullptr;
+    UINT vw=0,vh=0;std::vector<BYTE> variant;
+    if(apps::IsWsmApp(a.id)?wsm_icon::Variant(a.id,st,vw,vh,variant):LoadDockVariant(VariantAppName(a),st,vw,vh,variant)){
+        // Never change App.mac or any guest metadata when selecting a bitmap.
+        // Non-pack icons already use the smaller draw footprint; normalize
+        // their appearance copy only.
+        if(!a.mac)iconnorm::Normalize(vw,vh,variant,ui::Dark(),false);
+        EnsureSpecular(vw,vh,variant);b=ui::Bitmap(rt,vw,vh,variant);g_bmps[key]=b;return b;
+    }
     std::vector<BYTE> base = a.icon;
     if (jail && !IsTileShaped(a.iw, a.ih, base)) base = Jail(a.iw, a.ih, base, st == L"escuro");
-    if (st == L"padrao") b = ui::Bitmap(rt, a.iw, a.ih, base);
-    else { ui::StyleIcon(a.iw, a.ih, base, st); b = ui::Bitmap(rt, a.iw, a.ih, base); }
+    if (st == L"padrao"){EnsureSpecular(a.iw,a.ih,base);b = ui::Bitmap(rt, a.iw, a.ih, base);}
+    else {
+        bool layered=liquid::On()&&!liquid::Golden()&&st==L"escuro"&&
+            !_wcsicmp(a.exe.substr(a.exe.find_last_of(L"\\/")+1).c_str(),L"stm32cubeide.exe")&&
+            dockmaterial::Stm32Cyan(a.iw,a.ih,base);
+        if(!layered){
+            if(apps::IsWsmApp(a.id))wsm_icon::Style(a.iw,a.ih,base,st);
+            else StyleDockIcon(a.iw,a.ih,base,st,a.finder);
+        }
+        
+        EnsureSpecular(a.iw,a.ih,base);
+        b=ui::Bitmap(rt,a.iw,a.ih,base);
+    }
     g_bmps[key] = b;
     return b;
+}
+
+ID2D1Bitmap* IconBitmap(ID2D1RenderTarget* rt, App& a){
+    return IconBitmapWithCache(rt,a,g_bmps,g_bmpRt,g_customIcon);
 }
 
 // pulo do Mac: cada salto é uma parábola (sobe freando e desce acelerando, como a gravidade)
@@ -733,6 +1024,21 @@ bool WindowOverDock() {
     // diálogos dela). Uma janela de trás encostando no Dock não o esconde mais; a mesa ou o WacOS na frente o mostram.
     HWND fg = GetForegroundWindow();
     HWND fgRoot = fg ? GetAncestor(fg, GA_ROOTOWNER) : nullptr;
+    auto picker=[](HWND h){
+        wchar_t cls[64]={};GetClassNameW(h,cls,64);
+        return !wcscmp(cls,L"ArquivosEscolher")||!wcscmp(cls,L"ArquivosJanela");
+    };
+    // Foreground file chooser takes precedence over its disabled owner or another app.
+    if(fg&&IsWindowVisible(fg)&&!IsIconic(fg)&&(picker(fg)||GetWindow(fg,GW_OWNER))){
+        wchar_t cls[64]={};GetClassNameW(fg,cls,64);
+        LONG_PTR ex=GetWindowLongPtrW(fg,GWL_EXSTYLE);
+        if(picker(fg)||(!(ex&(WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW))&&!apps::IsShellWindow(fg)&&!shell::Nossa(fg))){
+            RECT r{};if(FAILED(DwmGetWindowAttribute(fg,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r))))GetWindowRect(fg,&r);
+            RECT x{};if(IntersectRect(&x,&r,&dk))return true;
+            // Do not choose a different top-level app while this modal is foreground.
+            if(picker(fg))return false;
+        }
+    }
     // A mesa em foco (clicou na área de trabalho): o Dock aparece, como antes, a não ser que um app acabou de abrir.
     bool mesaNaFrente = false;
     if (fgRoot) { wchar_t cls[64] = {}; GetClassNameW(fgRoot, cls, 64); mesaNaFrente = mesa::IsDeskClass(cls); }
@@ -751,7 +1057,7 @@ bool WindowOverDock() {
             App* a = apps::OfWindow(top);
             if (!a || !a->abertoEm || GetTickCount() - a->abertoEm > 15000) top = nullptr;
         }
-        if (top) fgRoot = GetAncestor(top, GA_ROOTOWNER);
+        if (top && !(fg&&GetWindow(fg,GW_OWNER))) fgRoot = GetAncestor(top, GA_ROOTOWNER);
         else if (mesaNaFrente) return false;
     }
     if (!fgRoot || apps::IsShellWindow(fgRoot) || shell::Nossa(fgRoot)) return false;
@@ -790,7 +1096,7 @@ bool Animating() {
     for (auto& [id, t] : g_nudge) if (GetTickCount() - t < 640) return true;
     { double nw = anim::Now(); for (auto& gh : g_ghosts) if (nw - gh.t0 < SLOT_MS + 20) return true; for (auto& [id, t] : g_appIn) if (nw - t < SLOT_MS + 20) return true; }
     if ((g_poof.t0 > 0 && anim::Now() - g_poof.t0 < POOF_MS)) return true;
-    if (g_magnify && ((g_mouseX >= 0 && g_magAmt < 0.999f) || (g_mouseX < 0 && g_magAmt > 0.001f))) return true;  // ampliação entrando/saindo
+    if (g_magnify && ((g_mouseX >= 0 && g_magT < 0.999f) || (g_mouseX < 0 && g_magT > 0.001f))) return true;  // ampliação entrando/saindo
     for (auto& it : g_items) if (it.kind == I_MINWIN && (it.leaving || SlotFactor(it) < 0.999f || genio::Busy(it.win))) return true;
     return g_dragging || (g_autohide && ((g_hidden && g_reveal > 0) || (!g_hidden && g_reveal < 1)));
 }
@@ -800,6 +1106,7 @@ std::wstring Label(const Item& it) {
     if (it.kind == I_APP) return apps::NomeVisivel(IconName(apps::list[it.app]), IconExe(apps::list[it.app]));
     if (it.kind == I_MINWIN) { wchar_t t[200] = {}; GetWindowTextW(it.win, t, 200); return t[0] ? t : apps::NomeVisivel(IconName(apps::list[it.app]), IconExe(apps::list[it.app])); }
     if (it.kind == I_DOWNLOADS) return L"Downloads";
+    if (it.kind == I_FOLDER && it.folder >= 0 && it.folder < (int)g_folders.size()) return FolderName(g_folders[it.folder]);
     if (it.kind == I_LAUNCHPAD) return LEO_DOCK ? Tr(L"Aplicativos") : L"Launchpad";  // Leopard: a pasta Aplicativos
     if (it.kind == I_TRASH) return Tr(L"Lixeira");
     return L"";
@@ -816,15 +1123,15 @@ void PaintBack() {
     float rad = DOCK_RADIUS;
     bool dark = ui::Dark();
     if (g_glass) {  // vidro da Composição: recorte com a mesma curva do Dock
-        SetWindowPos(g_back, g_icons, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(g_back, g_thumbWnd ? g_thumbWnd : g_icons, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         D2D1_COLOR_F tint = dark ? D2D1::ColorF(0.13f, 0.14f, 0.15f, 0.50f) : D2D1::ColorF(0.98f, 0.98f, 0.99f, 0.38f);
-        // Tahoe: cor do vidro medida na tela (guia macOS26-Theme-Reference, seções 52 e 60): saída ≈ 0,61 × fundo + 0,11
-        // no escuro (39 % de um cinza 0,28 por cima do fundo desfocado); no claro a média sobe ~0,11 (cinza 0,56)
-        if (TAHOE_DOCK) tint = dark ? D2D1::ColorF(0.28f, 0.28f, 0.29f, 0.39f) : D2D1::ColorF(0.56f, 0.56f, 0.57f, 0.39f);
+        // Tahoe Dock: crystal-clear optical glass in both Dark & Light modes (no milky/whitish wash).
+        // Dark mode sits as deep obsidian glass; Light mode stays clear so dark wallpapers remain rich and light wallpapers stay bright.
+        if (TAHOE_DOCK) tint = dark ? D2D1::ColorF(0.035f, 0.045f, 0.060f, 0.34f) : D2D1::ColorF(0.84f, 0.87f, 0.92f, 0.11f);
         // (16-17/11/2026: a tinta preta do Dock foi desfeita a pedido; o filtro do Transparente é só nos ícones)
         // Personalizar o Dock: cor (clara, escura ou a de destaque) e quanto a tinta cobre o desfoque
         if (g_vidroCor == 1) tint = D2D1::ColorF(0.97f, 0.97f, 0.98f, tint.a);
-        else if (g_vidroCor == 2) tint = D2D1::ColorF(0.10f, 0.10f, 0.11f, tint.a);
+        else if (g_vidroCor == 2) tint = D2D1::ColorF(0.06f, 0.07f, 0.09f, tint.a);
         else if (g_vidroCor == 3) { D2D1_COLOR_F ac = ui::Accent(); tint = D2D1::ColorF(ac.r, ac.g, ac.b, tint.a); }
         if (g_vidroOpac >= 0) tint.a = g_vidroOpac;
         backdrop::Set(g_back, (float)w, (float)h, rad * sc, tint);
@@ -833,7 +1140,7 @@ void PaintBack() {
     // Sem a Composição: acrílico com o canto de 8 do DWM, encolhido para caber dentro da curva.
     int in = rad > 8 ? (int)std::ceil((rad - 8) * sc * 0.293f) + 1 : 0;
     x += in; y += in; w -= 2 * in; h -= 2 * in;
-    SetWindowPos(g_back, g_icons, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_back, g_thumbWnd ? g_thumbWnd : g_icons, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     auto* rt = ui::Begin(g_sb, w, h, sc);
     if (!rt) return;
     ID2D1SolidColorBrush* br = nullptr;
@@ -853,10 +1160,15 @@ void PaintBack() {
 D2D1_RECT_F MinThumbRect(const Item& it, float baseline) {
     float box = it.size * 0.92f;
     float ww = 16, wh = 10;
+    auto cached=g_minPreviews.find(it.win);
+    if(cached!=g_minPreviews.end()&&SameMin(it.win,cached->second.pid)&&cached->second.w&&cached->second.h){
+        ww=(float)cached->second.w;wh=(float)cached->second.h;
+    }else {
     auto f = g_thumbs.find(it.win);
     SIZE sz{};
     if (f != g_thumbs.end() && SUCCEEDED(DwmQueryThumbnailSourceSize(f->second, &sz)) && sz.cx > 0 && sz.cy > 0) { ww = (float)sz.cx; wh = (float)sz.cy; }
     else { RECT r{}; WINDOWPLACEMENT wp{ sizeof(wp) }; if (GetWindowPlacement(it.win, &wp)) r = wp.rcNormalPosition; if (r.right > r.left) { ww = (float)(r.right - r.left); wh = (float)(r.bottom - r.top); } }
+    }
     float k = std::min(box / ww, box / wh);
     float w = ww * k, h = wh * k;
     D2D1_POINT_2F c = ToWin(it.cx, baseline - it.size / 2);
@@ -864,38 +1176,10 @@ D2D1_RECT_F MinThumbRect(const Item& it, float baseline) {
 }
 
 // miniaturas do DWM das minimizadas, na janela própria entre o fundo e a dos ícones
-void UpdateThumbs(float baseline) {
-    if (!g_thumbWnd) return;
-    float sc = Sc();
-    RECT strip = Strip();
-    RECT box{ LONG_MAX, LONG_MAX, LONG_MIN, LONG_MIN };
-    std::vector<std::pair<const Item*, RECT>> rects;
-    bool show = !g_fullscreen && g_reveal > 0.5f;
-    for (auto& it : g_items) {
-        if (it.kind != I_MINWIN) continue;
-        if (!SlotSettled(it)) {  // chegando ou saindo: sem miniatura aqui
-            auto f = g_thumbs.find(it.win);
-            if (f != g_thumbs.end()) { DWM_THUMBNAIL_PROPERTIES tp{}; tp.dwFlags = DWM_TNP_VISIBLE; tp.fVisible = FALSE; DwmUpdateThumbnailProperties(f->second, &tp); }
-            continue;
-        }
-        if (!g_thumbs.count(it.win)) { HTHUMBNAIL th = nullptr; if (SUCCEEDED(DwmRegisterThumbnail(g_thumbWnd, it.win, &th))) g_thumbs[it.win] = th; }
-        D2D1_RECT_F r = MinThumbRect(it, baseline);
-        RECT px{ strip.left + (LONG)std::lround(r.left * sc), strip.top + (LONG)std::lround(r.top * sc), strip.left + (LONG)std::lround(r.right * sc), strip.top + (LONG)std::lround(r.bottom * sc) };
-        rects.push_back({ &it, px });
-        box.left = std::min(box.left, px.left); box.top = std::min(box.top, px.top); box.right = std::max(box.right, px.right); box.bottom = std::max(box.bottom, px.bottom);
-    }
-    if (rects.empty() || !show) { ShowWindow(g_thumbWnd, SW_HIDE); return; }
-    // a janela cobre só as miniaturas (o resto da faixa continua clicável) e fica logo abaixo da dos ícones
-    SetWindowPos(g_thumbWnd, g_icons, box.left, box.top, box.right - box.left, box.bottom - box.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    for (auto& [it, px] : rects) {
-        auto f = g_thumbs.find(it->win);
-        if (f == g_thumbs.end()) continue;
-        DWM_THUMBNAIL_PROPERTIES tp{};
-        tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
-        tp.rcDestination = { px.left - box.left, px.top - box.top, px.right - box.left, px.bottom - box.top };
-        tp.fVisible = TRUE; tp.opacity = 255; tp.fSourceClientAreaOnly = FALSE;
-        DwmUpdateThumbnailProperties(f->second, &tp);
-    }
+void UpdateThumbs(float){
+    if(g_thumbWnd&&IsWindowVisible(g_thumbWnd))ShowWindow(g_thumbWnd,SW_HIDE);
+    for(auto& x:g_thumbs)DwmUnregisterThumbnail(x.second);
+    g_thumbs.clear();
 }
 
 // ---- Badge vermelho (número de avisos), como no Mac
@@ -990,7 +1274,8 @@ bool LabelGeom(int lab, LabelBox& L) {
     float baseline = g_bg.top + PAD_TOP + g_tile;
     if (!Vert()) {
         float top = baseline - it.size - 14 - th;
-        L.r = { it.cx - tw / 2, top, it.cx + tw / 2, top + th };
+        float left=std::clamp(it.cx-tw/2,2.f,std::max(2.f,AxisLen()-tw-2));
+        L.r = { left, top, left+tw, top + th };
         float cx = it.cx, ab = L.r.bottom - 0.5f;
         L.tri[0] = { cx - 7, ab }; L.tri[1] = { cx, ab + 7 }; L.tri[2] = { cx + 7, ab };
         L.in = { 0, 1 };
@@ -1013,8 +1298,12 @@ bool LabelGeom(int lab, LabelBox& L) {
 
 void JumpIds(const App& a, std::wstring& exe, std::wstring& aumid);
 void Paint() {
-    if (!g_icons || g_fullscreen) { if (g_thumbWnd) ShowWindow(g_thumbWnd, SW_HIDE); return; }
+    if (!g_icons || g_fullscreen || g_desligado) { if(g_icons)ShowWindow(g_icons,SW_HIDE);if(g_back)ShowWindow(g_back,SW_HIDE);if (g_thumbWnd) ShowWindow(g_thumbWnd, SW_HIDE); return; }
     Layout();
+    UpdateNativeDockAnchor();
+    if (g_glass && g_back && IsWindowVisible(g_back) && (g_dockLuma.empty() || (g_mouseX < 0 && GetTickCount() - g_dockLumaAt >= 400))) {
+        if (backdrop::SampleDockLuma(g_back, g_dockLuma)) g_dockLumaAt = GetTickCount();
+    }
     float sc = Sc();
     RECT strip = Strip();
     int W = strip.right - strip.left, H = strip.bottom - strip.top;
@@ -1054,7 +1343,8 @@ void Paint() {
     D2D1_MATRIX_3X2_F base; rt->GetTransform(&base);
     D2D1_MATRIX_3X2_F dockT = DockMatrix() * base;
     rt->SetTransform(dockT);
-    bool moved = !EqualRect(&want, &g_win);
+    RECT actual{};GetWindowRect(g_icons,&actual);
+    bool moved=!EqualRect(&want,&g_win)||!EqualRect(&actual,&strip);
     bool dark = ui::Dark();
     ID2D1SolidColorBrush* br = nullptr;
     rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.004f), &br);
@@ -1164,7 +1454,24 @@ void Paint() {
             continue;
         }
         if (it.kind == I_SEP) {
-            br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.22f) : D2D1::ColorF(0, 0, 0, 0.18f));
+            bool bgDark = dark;
+            if (g_dockLuma.size() == 64 && g_bg.right > g_bg.left) {
+                float u = std::clamp((it.cx - g_bg.left) / (g_bg.right - g_bg.left), 0.f, 1.f);
+                float rawL = 0.5f;
+                if (!Vert()) {
+                    int col = std::clamp((int)std::lround(u * 15.f), 0, 15);
+                    rawL = (g_dockLuma[1 * 16 + col] + g_dockLuma[2 * 16 + col]) * 0.5f;
+                } else {
+                    int row = std::clamp((int)std::lround(u * 3.f), 0, 3);
+                    int col = Pos() == 1 ? 6 : 9;
+                    rawL = g_dockLuma[row * 16 + col];
+                }
+                float ta = TAHOE_DOCK ? (dark ? 0.34f : 0.11f) : (dark ? 0.50f : 0.38f);
+                float tl = dark ? 0.05f : 0.87f;
+                float effL = rawL * (1.f - ta) + tl * ta;
+                bgDark = effL < 0.48f;
+            }
+            br->SetColor(bgDark ? D2D1::ColorF(1, 1, 1, 0.30f) : D2D1::ColorF(0.06f, 0.08f, 0.12f, 0.28f));
             float h = g_tile * 0.93f, cy = (g_bg.top + g_bg.bottom) / 2;
             rt->DrawLine({ it.cx, cy - h / 2 }, { it.cx, cy + h / 2 }, br, 1);
             continue;
@@ -1178,7 +1485,28 @@ void Paint() {
             App& a = apps::list[it.app];
             float bs = s2 * 0.40f;  // ícone do app, no canto de baixo à direita
             D2D1_RECT_F br2{ tr.right - bs * 0.78f, tr.bottom - bs * 0.78f, tr.right + bs * 0.22f, tr.bottom + bs * 0.22f };
-            rt->SetTransform(base);  // a miniatura e o ícone do app ficam em pé
+            rt->SetTransform(base);
+            auto cache=g_minPreviews.find(it.win);
+            ID2D1Bitmap* preview=nullptr;
+            if(cache!=g_minPreviews.end()&&SameMin(it.win,cache->second.pid)){
+                auto& c=cache->second;
+                if(!c.bitmap&&!c.px.empty())c.bitmap=ui::Bitmap(rt,c.w,c.h,c.px);
+                preview=c.bitmap;
+            }
+            if(preview)rt->DrawBitmap(preview,tr,1,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            else{
+                // Actual pixels unavailable: show a recognizable, opaque window card, never a blank slot.
+                br->SetColor(dark?D2D1::ColorF(.20f,.21f,.24f,1):D2D1::ColorF(.92f,.93f,.95f,1));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(tr,3,3),br);
+                br->SetColor(dark?D2D1::ColorF(.40f,.41f,.44f,1):D2D1::ColorF(.67f,.69f,.73f,1));
+                rt->DrawRoundedRectangle(D2D1::RoundedRect(tr,3,3),br,1);
+                float d=std::min(tr.right-tr.left,tr.bottom-tr.top)*.55f;
+                float cx=(tr.left+tr.right)/2,cy=(tr.top+tr.bottom)/2;
+                auto icon=D2D1::RectF(cx-d/2,cy-d/2,cx+d/2,cy+d/2);
+                if(a.finder)ui::DrawFolder(rt,icon,0xE8B7);
+                else if(auto* bm=IconBitmap(rt,a))rt->DrawBitmap(bm,icon,1,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            }
+            // a miniatura e o ícone do app ficam em pé
             if (a.finder) ui::DrawFolder(rt, br2, 0xE8B7);
             else if (ID2D1Bitmap* b = IconBitmap(rt, a)) {
                 float art2 = (br2.right - br2.left) * (a.mac ? ART_PACK : ART_WIN);
@@ -1216,7 +1544,7 @@ void Paint() {
             b = PackBitmap(rt, L"folder downloads"); mac = b != nullptr;
         }
         else if (it.kind == I_LAUNCHPAD && !LEO_DOCK && (b = LaunchpadProprio(rt)) != nullptr) mac = true;
-        else { b = PackBitmap(rt, it.kind == I_LAUNCHPAD ? L"Launchpad" : it.kind == I_DOWNLOADS ? L"folder downloads" : g_trashFull ? L"trashfull@2x" : L"trashempty@2x"); mac = b != nullptr; }
+        else { b = PackBitmap(rt, it.kind == I_LAUNCHPAD ? L"Launchpad" : it.kind == I_DOWNLOADS ? L"folder downloads" : it.kind == I_FOLDER && it.folder >= 0 && it.folder < (int)g_folders.size() ? FolderIcon(g_folders[it.folder]) : g_trashFull ? L"trashfull@2x" : L"trashempty@2x"); mac = b != nullptr; }
         // ícones do pacote do Sequoia já têm a margem do Mac; os do Windows (recortados) ficam com o mesmo corpo visual
         float art = s * (mac ? ART_PACK : ART_WIN);
         D2D1_RECT_F ir{ it.cx - art / 2, baseline - (s + art) / 2 + dy, it.cx + art / 2, baseline - (s - art) / 2 + dy };
@@ -1228,6 +1556,7 @@ void Paint() {
             if (b) rt->DrawBitmap(b, iw, 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);  // reduz 256 px sem serrilhar
             else if (it.kind == I_APP) { if (apps::list[it.app].finder) ui::DrawFolder(rt, iw, 0xE8B7); }
             else if (it.kind == I_DOWNLOADS) ui::DrawFolder(rt, iw, 0xE896);
+            else if (it.kind == I_FOLDER) ui::DrawFolder(rt, iw, 0xE8B7);
             else if (it.kind == I_TRASH) ui::DrawTrash(rt, iw, g_trashFull);
             if (it.kind == I_APP) if (int n = BadgeCount(apps::list[it.app])) {
                 float m = mac ? (iw.right - iw.left) * 0.10f : 0;  // PNG do pacote: corpo = 80% do desenho
@@ -1255,11 +1584,35 @@ void Paint() {
                 if (rb) rb->Release();
                 if (gs) gs->Release();
             } else {
-            bool tahoe = TAHOE_DOCK;  // Tahoe: ponto pequeno, um pouco acima da borda; escuro no claro, claro no escuro
-            if (tahoe) br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.85f) : D2D1::ColorF(0.05f, 0.07f, 0.20f, 0.85f));
-            else br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.55f) : D2D1::ColorF(0, 0, 0, 0.50f));
-            float dr = std::max(1.25f, g_tile * (tahoe ? 0.028f : 0.034f));
-            float dy = g_bg.bottom - g_tile * (tahoe ? 0.088f : 0.068f);
+            bool tahoe = TAHOE_DOCK;  // Tahoe: background-luminance-aware dot so it stays visible over both dark & light wallpapers
+            bool bgDark = dark;
+            if (g_dockLuma.size() == 64 && g_bg.right > g_bg.left) {
+                float u = std::clamp((it.cx - g_bg.left) / (g_bg.right - g_bg.left), 0.f, 1.f);
+                float rawL = 0.5f;
+                if (!Vert()) {
+                    int col = std::clamp((int)std::lround(u * 15.f), 0, 15);
+                    rawL = (g_dockLuma[2 * 16 + col] + g_dockLuma[3 * 16 + col]) * 0.5f;
+                } else {
+                    int row = std::clamp((int)std::lround(u * 3.f), 0, 3);
+                    int col = Pos() == 1 ? 1 : 14;
+                    rawL = g_dockLuma[row * 16 + col];
+                }
+                float ta = tahoe ? (dark ? 0.34f : 0.11f) : (dark ? 0.50f : 0.38f);
+                float tl = dark ? 0.05f : 0.87f;
+                float effL = rawL * (1.f - ta) + tl * ta;
+                bgDark = effL < 0.48f;
+            }
+            float dr = std::max(1.25f, g_tile * (tahoe ? (liquid::Golden()||g_indicador==1?.028f:.032f) : .034f));
+            float dy = g_bg.bottom - g_tile * (tahoe ? (liquid::Golden()||g_indicador==1?.088f:.10f) : .068f);
+            // Subtle contrast halo behind the dot so it stays legible over high-contrast wallpaper details
+            br->SetColor(bgDark ? D2D1::ColorF(0, 0, 0, 0.22f) : D2D1::ColorF(1, 1, 1, 0.28f));
+            if (g_indicador == 1) {
+                float hw = g_tile * 0.16f + 0.5f;
+                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(it.cx - hw, dy - dr * 0.8f - 0.5f, it.cx + hw, dy + dr * 0.8f + 0.5f), dr * 0.8f + 0.5f, dr * 0.8f + 0.5f), br);
+            } else rt->FillEllipse(D2D1::Ellipse({ it.cx, dy }, dr + 0.55f, dr + 0.55f), br);
+            if (tahoe && !liquid::Golden()) br->SetColor(bgDark ? D2D1::ColorF(.95f,.97f,1.f,.88f) : D2D1::ColorF(.07f,.09f,.14f,.84f));
+            else if (tahoe) br->SetColor(bgDark ? D2D1::ColorF(1, 1, 1, 0.90f) : D2D1::ColorF(0.05f, 0.07f, 0.20f, 0.86f));
+            else br->SetColor(bgDark ? D2D1::ColorF(1, 1, 1, 0.72f) : D2D1::ColorF(0, 0, 0, 0.65f));
             if (g_indicador == 1) {  // traço (Personalizar o Dock): uma barrinha arredondada de ~1/3 do ícone
                 float hw = g_tile * 0.16f;
                 rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(it.cx - hw, dy - dr * 0.8f, it.cx + hw, dy + dr * 0.8f), dr * 0.8f, dr * 0.8f), br);
@@ -1356,6 +1709,7 @@ void Paint() {
             ui::GpuOffset(g_gi, 0.f, 0.f);
             SetWindowPos(g_icons, HWND_TOPMOST, strip.left, strip.top, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             MenusPorCima();
+            DragPorCima();
         }
     }
     PaintBack();
@@ -1391,15 +1745,21 @@ ctxmenu::Item MSep() { ctxmenu::Item i; i.separator = true; return i; }
 int ShowMenu(int itemIndex, const std::vector<ctxmenu::Item>& items) {
     ctxmenu::PlainNext();  // o menu do Dock no Mac não tem ícones (nem no Tahoe)
     float sc = Sc();
-    POINT pt = ToScreen(g_items[itemIndex].cx, g_bg.top - 8);
+    float top=g_bg.top-8;
+    if(!Vert()&&g_items[itemIndex].size>g_tile)
+        top-=g_items[itemIndex].size-g_tile;
+    POINT pt=ToScreen(g_items[itemIndex].cx,top);
     if (!Vert()) {
         // embaixo: o menu abre para cima, centrado no ícone, com a borda de baixo a 8 pt do Dock (como no Mac). A altura
         // de verdade vem do próprio menu (antes: 22 pt por linha contando os separadores, e o menu ficava alto demais)
         ctxmenu::AboveNext();
     } else  // dos lados: ao lado do ícone, centrado nele (à direita o menu vira para a esquerda sozinho: não cabe)
         pt.y -= (LONG)std::lround((items.size() * 22 * sc + 12 * sc) / 2);
+    ShowWindow(g_owner, SW_SHOWNA);  // escondida fora do menu: visível, recebia o foco ao minimizar a janela da frente (#199)
     SetForegroundWindow(g_owner);
-    return ctxmenu::ShowItems(g_owner, pt, items);
+    int id = ctxmenu::ShowItems(g_owner, pt, items);
+    ShowWindow(g_owner, SW_HIDE);
+    return id;
 }
 
 std::vector<std::wstring> LatestDownloads(int n) {
@@ -1442,8 +1802,236 @@ void JumpIds(const App& a, std::wstring& exe, std::wstring& aumid) {
     else if (!a.wins.empty()) aumid = atalhos::AumidOf(a.wins[0].hwnd);
 }
 
-void ContextMenu(int i) {
-    auto& it = g_items[i];
+std::atomic<uint64_t> g_menuRequest{0};
+std::mutex g_nativeMenuRequest;
+std::atomic<uint64_t> g_nativeWatchGeneration{0};
+constexpr UINT_PTR TIMER_WSM_NATIVE_DOCK=7106;
+struct NativeDockFollow {
+    std::wstring key;
+    uint64_t request=0;
+    HWND root=nullptr;
+    POINT original{};
+    int side=0;
+    RECT rootOriginal{}, lastRoot{};
+    struct Surface { HWND glass=nullptr; RECT original{}, last{}; };
+    std::map<HWND,Surface> surfaces;
+} g_wsmFollow;
+
+POINT NativeDockAnchor(const Item& it){
+    // The icon is drawn in Dock-local coordinates, including actual magnification,
+    // launch bounce, side orientation and display scale.
+    float s=it.size*AppFactor(it);
+    float baseline=g_bg.top+PAD_TOP+g_tile;
+    float dy=0;
+    if(it.app>=0&&it.app<(int)apps::list.size())dy=BounceOffset(apps::list[it.app]);
+    return ToScreen(it.cx,std::min(g_bg.top-4.f,baseline-s+dy-4.f));
+}
+void ClearNativeDockFollow(){
+    if(g_icons)KillTimer(g_icons,TIMER_WSM_NATIVE_DOCK);
+    for(auto& [h,v]:g_wsmFollow.surfaces)if(v.glass){
+        backdrop::Detach(v.glass);DestroyWindow(v.glass);
+    }
+    g_wsmFollow={};
+}
+
+
+// WacOS owns the host click lifecycle for a Dock menu. The WSM surface does not
+// activate, so Escape and a click in an unrelated Windows app must be observed
+// here, not routed through the guest's focused app.
+struct NativeDockWatch {
+    static inline thread_local NativeDockWatch* self=nullptr;
+    bool clicked=false,escape=false;
+    POINT point{};
+    static LRESULT CALLBACK Mouse(int code,WPARAM msg,LPARAM data){
+        if(code==HC_ACTION&&self&&(msg==WM_LBUTTONDOWN||msg==WM_RBUTTONDOWN||msg==WM_MBUTTONDOWN||msg==WM_XBUTTONDOWN)){
+            self->point=reinterpret_cast<const MSLLHOOKSTRUCT*>(data)->pt;self->clicked=true;
+        }
+        return CallNextHookEx(nullptr,code,msg,data);
+    }
+    static LRESULT CALLBACK Key(int code,WPARAM msg,LPARAM data){
+        if(code==HC_ACTION&&self&&(msg==WM_KEYDOWN||msg==WM_SYSKEYDOWN)&&reinterpret_cast<const KBDLLHOOKSTRUCT*>(data)->vkCode==VK_ESCAPE)
+            self->escape=true;
+        return CallNextHookEx(nullptr,code,msg,data);
+    }
+};
+bool IsNativeDockPopup(HWND h) {
+    if(!h||!IsWindowVisible(h))return false;
+    wchar_t cls[64]{},title[64]{};
+    GetClassNameW(h,cls,64);GetWindowTextW(h,title,64);
+    return wcscmp(cls,L"WsmRootlessWindowClass")==0&&wcscmp(title,L"macOS Dock menu")==0;
+}
+bool NativeDockClickInside(POINT pt) {
+    HWND h=GetAncestor(WindowFromPoint(pt),GA_ROOT);
+    if(!IsNativeDockPopup(h))return false;
+    RECT r{};if(!GetWindowRect(h,&r))return false;
+    // The transparent outer capture margin is not part of the interactive menu.
+    const int pad=static_cast<int>(std::lround(10.0*GetDpiForWindow(h)/96.0));
+    RECT body{r.left+pad,r.top+pad,r.right-pad,r.bottom};
+    return PtInRect(&body,pt)!=FALSE;
+}
+LRESULT CALLBACK WsmGlassProc(HWND h,UINT m,WPARAM w,LPARAM l){
+    if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
+    if(m==WM_NCHITTEST)return HTTRANSPARENT;
+    if(m==WM_PAINT){PAINTSTRUCT ps;BeginPaint(h,&ps);EndPaint(h,&ps);return 0;}
+    return DefWindowProcW(h,m,w,l);
+}
+void NativeDockGlass(HWND popup,NativeDockFollow::Surface& s,const RECT& rect,bool trimmed=false){
+    // Same host-backdrop material as WacOS menus, in a non-interactive visual
+    // immediately under the streamed native foreground. No guest screen capture.
+    if(!backdrop::Liquid()){
+        if(s.glass){backdrop::Detach(s.glass);DestroyWindow(s.glass);s.glass=nullptr;}
+        return;
+    }
+    const float scale=GetDpiForWindow(popup)/96.f;
+    const int pad=trimmed?0:std::max(1,(int)std::lround(13*scale));
+    RECT card=rect;InflateRect(&card,-pad,-pad);
+    int w=card.right-card.left,h=card.bottom-card.top;if(w<20||h<20)return;
+    bool created=false;
+    if(!s.glass){
+        // Reuse the existing registered menu-backdrop class and optical profile;
+        // if this is the first menu since shell launch, register its equivalent proc.
+        WNDCLASSW c{};c.lpfnWndProc=WsmGlassProc;c.hInstance=shell::inst;c.lpszClassName=L"ShellMenuVidro";
+        RegisterClassW(&c);
+        s.glass=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_NOREDIRECTIONBITMAP,
+            L"ShellMenuVidro",L"WSM menu glass",WS_POPUP,card.left,card.top,w,h,nullptr,nullptr,shell::inst,nullptr);
+        if(!s.glass)return;
+        if(!backdrop::Attach(s.glass)){DestroyWindow(s.glass);s.glass=nullptr;return;}
+        DWORD nc=1;DwmSetWindowAttribute(s.glass,33,&nc,sizeof(nc));
+        created=true;
+    }
+    RECT actual{};GetWindowRect(s.glass,&actual);
+    bool resized=actual.right-actual.left!=w||actual.bottom-actual.top!=h;
+    if(created||resized){
+        // Foreground already contains the native tint, rim and shadow. Avoid
+        // painting a second opaque tint. Use live WacOS menu frost/lens instead.
+        const bool dark=ui::Dark();
+        backdrop::Set(s.glass,(float)w,(float)h,11.f*scale,
+            dark?D2D1::ColorF(.08f,.09f,.11f,.06f):D2D1::ColorF(.96f,.97f,.98f,.06f));
+    }
+    if(created||!EqualRect(&actual,&card)||GetWindow(popup,GW_HWNDNEXT)!=s.glass)
+        SetWindowPos(s.glass,popup,card.left,card.top,w,h,SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_SHOWWINDOW);
+}
+constexpr UINT_PTR TIMER_WSM_BAR_GLASS=7107;
+std::map<HWND,NativeDockFollow::Surface> g_barGlass;
+void UpdateNativeBarGlass(){
+    std::vector<HWND> found;
+    if(backdrop::Liquid())EnumWindows([](HWND h,LPARAM l)->BOOL{
+        if(IsWindowVisible(h)&&GetPropW(h,L"WSM.WacOS.GlobalMenuGlass.v1")){
+            wchar_t cls[64]{};GetClassNameW(h,cls,64);
+            if(wcscmp(cls,L"WsmRootlessWindowClass")==0)reinterpret_cast<std::vector<HWND>*>(l)->push_back(h);
+        }return TRUE;
+    },reinterpret_cast<LPARAM>(&found));
+    for(auto it=g_barGlass.begin();it!=g_barGlass.end();){
+        if(std::find(found.begin(),found.end(),it->first)==found.end()){
+            if(it->second.glass){backdrop::Detach(it->second.glass);DestroyWindow(it->second.glass);}
+            it=g_barGlass.erase(it);
+        }else ++it;
+    }
+    for(auto h:found){RECT r{};if(GetWindowRect(h,&r))NativeDockGlass(h,g_barGlass[h],r,true);}
+}
+void UpdateNativeDockAnchor(){
+    auto& f=g_wsmFollow;
+    if(!f.root)return;
+    if(f.request!=g_menuRequest.load()||!IsNativeDockPopup(f.root)){ClearNativeDockFollow();return;}
+    auto it=std::find_if(g_items.begin(),g_items.end(),[&](const Item& i){
+        return i.kind==I_APP&&i.app>=0&&i.app<(int)apps::list.size()&&apps::list[i.app].id==f.key;
+    });
+    if(it==g_items.end()||g_fullscreen||g_desligado){ClearNativeDockFollow();return;}
+    POINT a=NativeDockAnchor(*it);
+    RECT rr{};if(!GetWindowRect(f.root,&rr))return;
+    const int w=rr.right-rr.left,h=rr.bottom-rr.top;
+    auto mon=MonitorFromPoint(a,MONITOR_DEFAULTTONEAREST);MONITORINFO mi{sizeof(mi)};
+    if(!mon||!GetMonitorInfoW(mon,&mi))return;
+    // Use the current absolute icon geometry, not a delta from the initial
+    // guest rectangle (which may have been clamped or moved before OPEN returned).
+    const float scale=GetDpiForWindow(f.root)/96.f;
+    const int tailInset=std::clamp((int)std::lround(39.f*scale),1,std::max(1,w-1));
+    int x=Pos()==1?a.x:Pos()==2?a.x-w:a.x-tailInset;
+    int y=Pos()==0?a.y-h:a.y-h/2;
+    auto clamp=[](int v,int lo,int hi){return std::clamp(v,lo,std::max(lo,hi));};
+    x=clamp(x,mi.rcMonitor.left,mi.rcMonitor.right-w);y=clamp(y,mi.rcMonitor.top,mi.rcMonitor.bottom-h);
+    const int dx=x-f.rootOriginal.left,dy=y-f.rootOriginal.top;
+    DWORD pid=0;GetWindowThreadProcessId(f.root,&pid);
+    struct C{DWORD pid;std::vector<HWND> found;} c{pid,{}};
+    EnumWindows([](HWND h,LPARAM l)->BOOL{
+        auto& c=*reinterpret_cast<C*>(l);DWORD p=0;GetWindowThreadProcessId(h,&p);
+        if(p==c.pid&&IsNativeDockPopup(h))c.found.push_back(h);return TRUE;
+    },reinterpret_cast<LPARAM>(&c));
+    for(auto i=f.surfaces.begin();i!=f.surfaces.end();){
+        if(std::find(c.found.begin(),c.found.end(),i->first)==c.found.end()){
+            if(i->second.glass){backdrop::Detach(i->second.glass);DestroyWindow(i->second.glass);}
+            i=f.surfaces.erase(i);
+        }else ++i;
+    }
+    for(HWND popup:c.found){
+        RECT cur{};if(!GetWindowRect(popup,&cur))continue;
+        auto [i,newly]=f.surfaces.try_emplace(popup);
+        auto& s=i->second;
+        if(newly)s.original=cur;
+        int pw=cur.right-cur.left,ph=cur.bottom-cur.top;
+        int nx=popup==f.root?x:clamp(s.original.left+dx,mi.rcMonitor.left,mi.rcMonitor.right-pw);
+        int ny=popup==f.root?y:clamp(s.original.top+dy,mi.rcMonitor.top,mi.rcMonitor.bottom-ph);
+        RECT desired{nx,ny,nx+pw,ny+ph};
+        if(!EqualRect(&cur,&desired))
+            SetWindowPos(popup,nullptr,nx,ny,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
+        // Use actual HWND position for the underlay; async moves converge next tick.
+        GetWindowRect(popup,&cur);
+        NativeDockGlass(popup,s,cur);s.last=cur;
+    }
+}
+void StartNativeDockFollow(const std::wstring& key,uint64_t request,POINT anchor,int side){
+    ClearNativeDockFollow();
+    HWND root=FindWindowW(L"WsmRootlessWindowClass",L"macOS Dock menu");
+    if(!IsNativeDockPopup(root))return;
+    RECT r{};if(!GetWindowRect(root,&r))return;
+    auto& f=g_wsmFollow;f.key=key;f.request=request;f.root=root;f.original=anchor;f.side=side;f.rootOriginal=r;
+    SetTimer(g_icons,TIMER_WSM_NATIVE_DOCK,16,nullptr);
+    UpdateNativeDockAnchor();
+}
+void WatchNativeDock(std::string token,uint64_t request,HWND previous) {
+    const auto generation=++g_nativeWatchGeneration;
+    std::thread([token=std::move(token),request,previous,generation]{
+        shell::ThreadDeGancho();
+        NativeDockWatch watch;NativeDockWatch::self=&watch;
+        MSG msg{};PeekMessageW(&msg,nullptr,0,0,PM_NOREMOVE);
+        HHOOK mouse=SetWindowsHookExW(WH_MOUSE_LL,NativeDockWatch::Mouse,GetModuleHandleW(nullptr),0);
+        HHOOK key=SetWindowsHookExW(WH_KEYBOARD_LL,NativeDockWatch::Key,GetModuleHandleW(nullptr),0);
+        bool down=((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000)!=0;
+        bool esc=(GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0;
+        bool cancel=false;
+        auto deadline=GetTickCount64()+45000;
+        while(GetTickCount64()<deadline&&generation==g_nativeWatchGeneration.load()){
+            if(request!=g_menuRequest.load()){cancel=true;break;}
+            HWND popup=FindWindowW(L"WsmRootlessWindowClass",L"macOS Dock menu");
+            if(!IsNativeDockPopup(popup))break;
+            while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}
+            const bool button=((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000)!=0;
+            const bool escape=(GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0;
+            if(!watch.clicked&&button&&!down){GetCursorPos(&watch.point);watch.clicked=true;}
+            if(watch.escape||(escape&&!esc)||(watch.clicked&&!NativeDockClickInside(watch.point))){cancel=true;break;}
+            HWND fg=GetForegroundWindow();
+            if(previous&&fg&&fg!=previous&&!IsNativeDockPopup(fg)){cancel=true;break;}
+            watch.clicked=false;down=button;esc=escape;
+            MsgWaitForMultipleObjects(0,nullptr,FALSE,12,QS_ALLINPUT);
+        }
+        if(mouse)UnhookWindowsHookEx(mouse);if(key)UnhookWindowsHookEx(key);NativeDockWatch::self=nullptr;
+        // Token-bound cancellation cannot close a subsequently opened menu.
+        if(cancel||generation==g_nativeWatchGeneration.load())wsm_dock::Finish(token,0);
+    }).detach();
+}
+
+void ContextMenu(int i, bool requestNative = true) {
+    if(i<0||i>=(int)g_items.size())return;
+    auto it=g_items[i];
+    if(it.kind==I_MINWIN){
+        HWND win=it.win;DWORD pid=0;
+        if(!IsWindow(win)||!GetWindowThreadProcessId(win,&pid))return;
+        int id=ShowMenu(i,{MI(TrPick(L"Restaurar Janela",L"Restore Window"),1),MSep(),MI(TrPick(L"Fechar Janela",L"Close Window"),2)});
+        DWORD live=0;if(!IsWindow(win)||!GetWindowThreadProcessId(win,&live)||pid!=live)return;
+        if(id==1)apps::ActivateWindow(win);
+        if(id==2)PostMessageW(win,WM_CLOSE,0,0);
+        return;
+    }
     if (it.kind == I_DOWNLOADS) {  // como no Mac: ordenar, ver como (Leque, Grade, Lista) e abrir a pasta
         pilhas::Menu(ToScreen(it.cx, g_bg.top - 4));
         g_stackAt = 0; g_stackPaths.clear();  // ordem ou "Exibir como" podem ter mudado
@@ -1452,17 +2040,30 @@ void ContextMenu(int i) {
     }
     if (it.kind == I_LAUNCHPAD) {  // como no Mac (Abrir, Opções); e o ícone próprio, pedido no Discord
         if (LEO_DOCK) return;
-        bool proprio = !apps::CustomIcon(L"Launchpad", L"").empty();
+        bool proprio=!apps::CustomIcon(L"Launchpad",L"").empty()||!apps::CustomDarkIcon(L"Launchpad",L"").empty();
         ctxmenu::Item opts = MI(Tr(L"Opções"), 0);
-        opts.sub.push_back(MI(Tr(L"Alterar Ícone…"), 2));
+        opts.sub.push_back(MI(Tr(L"Alterar Ícone…"),2));
+        if(liquid::On()&&!liquid::Golden()){
+            opts.sub.push_back(MI(TrPick(L"Alterar Ícone Escuro…",L"Change Dark Icon…"),5));
+            if(!apps::CustomDarkIcon(L"Launchpad",L"").empty())opts.sub.push_back(MI(TrPick(L"Restaurar Ícone Escuro",L"Reset Dark Icon"),6));
+        }
         if (proprio) opts.sub.push_back(MI(Tr(L"Restaurar Ícone Original"), 3));
         opts.sub.push_back(MSep());
         opts.sub.push_back(MI(Tr(L"Remover do Dock"), 4));
         int id = ShowMenu(i, { opts, MSep(), MI(Tr(L"Abrir"), 1) });
         if (id == 1) launchpad::Toggle();
-        else if (id == 2) apps::ChooseIcon(L"Launchpad", L"");
+        else if(id==2)apps::ChooseIcon(L"Launchpad",L"");
+        else if(id==5)apps::ChooseDarkIcon(L"Launchpad",L"");
+        else if(id==6)apps::RestoreDarkIcon(L"Launchpad",L"");
         else if (id == 3) apps::RestoreIcon(L"Launchpad", L"");
         else if (id == 4) { shell::SetSetting(L"dock_launchpad", L"0"); dock::ReloadSettings(); }
+        return;
+    }
+    if (it.kind == I_FOLDER) {  // pasta do usuário: abrir, tirar do Dock (issue #108)
+        if (it.folder < 0 || it.folder >= (int)g_folders.size()) return;
+        int id = ShowMenu(i, { MI(Tr(L"Abrir no Finder"), 1), MSep(), MI(Tr(L"Remover do Dock"), 2) });
+        if (id == 1) OpenFinder(g_folders[it.folder]);
+        else if (id == 2) { g_folders.erase(g_folders.begin() + it.folder); SaveFolders(); BuildItems(); Paint(); }
         return;
     }
     if (it.kind == I_TRASH) {
@@ -1476,19 +2077,91 @@ void ContextMenu(int i) {
             });
         return;
     }
-    App& a = apps::list[it.app];
+    if(it.app<0||it.app>=(int)apps::list.size())return;
+    const App a=apps::list[it.app]; // stable snapshot across the nested menu event loop
+    const bool wsm = apps::IsWsmApp(a.id);
+    const auto integration = wsm_integration::read();
+    if (wsm && requestNative && integration.dock && wsm_integration::active(integration,true) && !(GetKeyState(VK_SHIFT) & 0x8000)) {
+        const auto request = g_menuRequest.load();
+        const HWND previous = GetForegroundWindow();
+        const POINT anchor=NativeDockAnchor(it);const int side=Pos();
+        std::thread([key = a.id, request, previous,anchor,side] {
+            wsm_dock::Menu native;
+            {
+                std::lock_guard lock(g_nativeMenuRequest);
+                if (request != g_menuRequest.load()) return;
+                native = wsm_dock::Open(key,anchor,side);
+            }
+            if (!native.streamed && native.items.empty() && !native.token.empty()) {
+                wsm_dock::Finish(native.token, 0);
+                native.token.clear();
+            }
+            shell::NaInterface([key, request, previous, anchor, side, native = std::move(native)] {
+                const auto item = std::find_if(g_items.begin(), g_items.end(), [&](const Item& candidate) {
+                    return candidate.kind == I_APP && candidate.app >= 0 &&
+                        candidate.app < (int)apps::list.size() && apps::list[candidate.app].id == key;
+                });
+                const auto policy = wsm_integration::read();
+                const bool current = policy.dock && wsm_integration::active(policy,true) && request == g_menuRequest.load() && GetForegroundWindow() == previous &&
+                    item != g_items.end() && !ctxmenu::IsOpen();
+                if (!current) {
+                    if (!native.token.empty()) std::thread([token = native.token] { wsm_dock::Finish(token, 0); }).detach();
+                    return;
+                }
+                const int index = static_cast<int>(item - g_items.begin());
+                if(native.streamed){StartNativeDockFollow(key,request,anchor,side);WatchNativeDock(native.token,request,previous);return;}
+                if (native.items.empty()) {
+                    ContextMenu(index, false);
+                    return;
+                }
+                const int action = ShowMenu(index, native.items);
+                std::thread([token = native.token, action] { wsm_dock::Finish(token, action); }).detach();
+            });
+        }).detach();
+        return;
+    }
+    const auto guestWindow = [](const App& app) -> HWND {
+        for (const auto& win : app.wins)
+            if (GetPropW(win.hwnd, L"WSM.WacOS.MenuBridge.v1")) return win.hwnd;
+        return nullptr;
+    };
+    const HWND mac = wsm ? guestWindow(a) : nullptr;
+    struct WindowChoice{HWND h;DWORD pid;};
+    std::vector<WindowChoice> choices;
     std::vector<ctxmenu::Item> m;
-    for (int k = 0; k < (int)a.wins.size() && k < 15; k++) m.push_back(MI(a.wins[k].title, 3000 + k));
-    if (!m.empty()) m.push_back(MSep());
+    HWND previous=GetForegroundWindow();
+    bool allHidden=!a.wins.empty();
+    for(const auto& win:a.wins){
+        if(!IsWindow(win.hwnd))continue;
+        allHidden=allHidden&&apps::IsHidden(win.hwnd);
+        if(choices.size()>=30)continue;
+        DWORD pid=0;if(!GetWindowThreadProcessId(win.hwnd,&pid))continue;
+        std::wstring title=win.title.empty()?a.name:win.title;
+        if(IsIconic(win.hwnd))title+=L"  ◇";
+        m.push_back(MI(title,3000+(int)choices.size(),win.hwnd==previous));
+        choices.push_back({win.hwnd,pid});
+    }
+    if(m.size()>6){
+        auto more=MI(TrPick(L"Janelas",L"Windows"),0);
+        more.sub.assign(m.begin()+5,m.end());m.resize(5);
+        // Pages retain every reachable live window rather than clipping long lists.
+        if(more.sub.size()>15){auto rest=MI(TrPick(L"Mais Janelas",L"More Windows"),0);rest.sub.assign(more.sub.begin()+15,more.sub.end());more.sub.resize(15);more.sub.push_back(std::move(rest));}
+        m.push_back(std::move(more));
+    }
+    if(!m.empty())m.push_back(MSep());
     // do próprio app, como no Mac: recentes (projetos do Ableton...) e tarefas ("Nova janela" do Chrome...)
     std::vector<atalhos::Item> jl;
     atalhos::Media media;
-    std::wstring mExe, mAumid;
-    if (!a.finder) {
+    std::wstring mExe,mAumid,newWindowArgs,privateArgs;
+    if (!a.finder && !wsm) {
         std::wstring exe, aumid;
         JumpIds(a, exe, aumid);
-        auto rec = atalhos::Recent(aumid, exe, 8);
-        auto tasks = atalhos::Tasks(exe);
+        auto rec=atalhos::Recent(aumid,exe,8);
+        bool compatible=false;
+        if(rec.empty()&&aumid.find(L'!')==std::wstring::npos){
+            rec=atalhos::CompatibleRecent(exe,8);compatible=!rec.empty();
+        }
+        auto tasks=atalhos::TasksFor(aumid,exe);
         media = atalhos::MediaOf(exe, aumid);
         mExe = exe; mAumid = aumid;
         if (media.has) {  // tocando agora (Spotify e afins), como no Dock do Mac
@@ -1500,40 +2173,126 @@ void ContextMenu(int i) {
             if (media.canPrev) m.push_back(MI(Tr(L"Anterior"), 7002));
             m.push_back(MSep());
         }
-        if (!rec.empty()) {
-            m.push_back(MI(Tr(L"Recentes"), 0, false, true));
-            for (auto& r : rec) { m.push_back(MI(r.title, 6000 + (int)jl.size())); jl.push_back(r); }
-            m.push_back(MSep());
+        // Application shortcuts first. A desktop AUMID (e.g. Zen) does
+        // not imply a UWP app: use its actual known executable.
+        auto hasTask=[&](bool priv){
+            for(auto& t:tasks){
+                auto args=t.args,label=t.title;
+                for(auto& c:args)c=towlower(c);for(auto& c:label)c=towlower(c);
+                if(priv){
+                    if(args.find(L"private")!=std::wstring::npos||args.find(L"incognito")!=std::wstring::npos||label.find(L"private window")!=std::wstring::npos||label.find(L"incognito")!=std::wstring::npos)return true;
+                }else if(args.find(L"new-window")!=std::wstring::npos||args==L"-n"||label==L"new window"||label==L"open new window"||label==L"open a new window"||label==L"nova janela")return true;
+            }return false;
+        };
+        if(aumid.find(L'!')==std::wstring::npos&&!exe.empty()){
+            newWindowArgs=dockmenu::NewWindowArgs(exe);privateArgs=dockmenu::PrivateWindowArgs(exe);
+            if(!newWindowArgs.empty()&&!hasTask(false))m.push_back(MI(Tr(L"Nova Janela"),24));
+            if(!privateArgs.empty()&&!hasTask(true))m.push_back(MI(TrPick(L"Nova Janela Privada",L"New Private Window"),30));
         }
-        if (!tasks.empty()) {
-            for (auto& t : tasks) { m.push_back(MI(t.title, 6000 + (int)jl.size())); jl.push_back(t); }
+        std::vector<ctxmenu::Item> taskRows;
+        for(auto& t:tasks){
+            if(t.title.empty()||t.path.empty()||taskRows.size()>=45)continue;
+            taskRows.push_back(MI(t.title,6000+(int)jl.size()));jl.push_back(t);
+        }
+        if(taskRows.size()<=4)m.insert(m.end(),taskRows.begin(),taskRows.end());
+        else {
+            m.insert(m.end(),taskRows.begin(),taskRows.begin()+3);
+            auto more=MI(TrPick(L"Mais Ações",L"More Actions"),0);
+            for(size_t j=3;j<taskRows.size();j+=12){
+                auto end=std::min(taskRows.size(),j+12);
+                if(taskRows.size()<=15)more.sub.assign(taskRows.begin()+j,taskRows.begin()+end);
+                else{auto page=MI(TrPick(L"Ações",L"Actions")+std::wstring(L" ")+std::to_wstring((j-3)/12+1),0);page.sub.assign(taskRows.begin()+j,taskRows.begin()+end);more.sub.push_back(std::move(page));}
+            }
+            m.push_back(std::move(more));
+        }
+        if(!m.empty()&&!m.back().separator)m.push_back(MSep());
+        if(!rec.empty()){
+            m.push_back(MI(compatible?TrPick(L"Arquivos recentes compatíveis",L"Recent Compatible Files"):Tr(L"Recentes"),0,false,true));
+            auto more=MI(TrPick(L"Mais Recentes",L"More Recent Items"),0);
+            size_t n=0;
+            for(auto& r:rec){
+                if(r.path.empty()||r.title.empty())continue;
+                auto item=MI(r.title,6000+(int)jl.size());jl.push_back(r);
+                if(n++<3)m.push_back(item);else more.sub.push_back(item);
+            }
+            if(!more.sub.empty())m.push_back(std::move(more));
             m.push_back(MSep());
         }
     }
-    if (a.finder) { m.push_back(MI(Tr(L"Nova Janela do Finder"), 20)); m.push_back(MI(Tr(L"Buscar…"), 21)); m.push_back(MSep()); }
+    if (mac) {
+        if (a.id == L"aumid:wsm.app.com.apple.finder")
+            m.push_back(MI(Tr(L"Nova Janela do Finder"), 24));
+        else if (a.id == L"aumid:wsm.app.com.apple.textedit")
+            m.push_back(MI(TrPick(L"Novo Documento", L"New Document"), 24));
+        else if (a.id == L"aumid:wsm.app.com.apple.safari" || a.id == L"aumid:wsm.app.com.apple.terminal")
+            m.push_back(MI(Tr(L"Nova Janela"), 24));
+        if (a.id == L"aumid:wsm.app.com.apple.safari")
+            m.push_back(MI(TrPick(L"Nova Janela Privada", L"New Private Window"), 27));
+        if (!m.empty() && !m.back().separator) m.push_back(MSep());
+    }
+    if(a.finder){
+        m.push_back(MI(Tr(L"Nova Janela do Finder"),20));m.push_back(MI(Tr(L"Buscar…"),21));
+        auto go=MI(TrPick(L"Ir para",L"Go To"),0);
+        go.sub={MI(TrPick(L"Início",L"Home"),40),MI(TrPick(L"Mesa",L"Desktop"),41),MI(TrPick(L"Documentos",L"Documents"),42),MI(L"Downloads",43)};
+        m.push_back(std::move(go));m.push_back(MSep());
+    }
+    if(!wsm&&a.id==L"aumid:microsoft.windowsstore_8wekyb3d8bbwe!app"){
+        m.push_back(MI(TrPick(L"Biblioteca",L"Library"),44));
+        m.push_back(MI(TrPick(L"Atualizações e Downloads",L"Updates and Downloads"),45));
+        m.push_back(MI(TrPick(L"Ajustes da Loja",L"Store Settings"),46));m.push_back(MSep());
+    }
+    if(!wsm&&_wcsicmp(a.exe.c_str(),(shell::dir+L"\\WacOSTerminal.exe").c_str())==0){
+        m.push_back(MI(Tr(L"Nova Janela"),47));m.push_back(MSep());
+    }
+    if(!wsm&&_wcsicmp(a.exe.c_str(),(shell::dir+L"\\WacOSSettings.exe").c_str())==0){
+        m.push_back(MI(TrPick(L"Aparência",L"Appearance"),50));
+        m.push_back(MI(TrPick(L"Mesa e Dock",L"Desktop & Dock"),51));
+        m.push_back(MI(TrPick(L"Notificações",L"Notifications"),52));
+        m.push_back(MI(L"Wi-Fi",53));m.push_back(MI(L"Bluetooth",54));m.push_back(MSep());
+    }
     ctxmenu::Item opts = MI(Tr(L"Opções"), 0);
     if (!a.finder) {
-        if (a.pinned || (a.recent && a.wins.empty())) opts.sub.push_back(MI(Tr(L"Remover do Dock"), 17));  // fixos e recentes, como no Mac
-        if (!a.pinned || !a.wins.empty()) opts.sub.push_back(MI(Tr(L"Manter no Dock"), 10, a.pinned));
+        if(a.pinned)opts.sub.push_back(MI(Tr(L"Remover do Dock"),17));
+        else{
+            opts.sub.push_back(MI(Tr(L"Manter no Dock"),10));
+            if(a.recent&&choices.empty())opts.sub.push_back(MI(Tr(L"Remover do Dock"),17));
+        }
     } else opts.sub.push_back(MI(Tr(L"Manter no Dock"), 23, g_mostraFinder));  // issue #65: o Finder pode sair do Dock
     opts.sub.push_back(MI(Tr(L"Abrir ao Iniciar Sessão"), 11, apps::OpenAtLogin(a)));
-    opts.sub.push_back(MI(Tr(L"Mostrar no Finder"), 12));
+    if(!wsm||mac){
+        if(!wsm&&a.id.find(L'!')!=std::wstring::npos)opts.sub.push_back(MI(TrPick(L"Mostrar em Aplicativos",L"Show in Applications"),48));
+        else opts.sub.push_back(MI(Tr(L"Mostrar no Finder"),12));
+    }
     // ícone próprio (pedido do Reddit, 20/11/2026): escolher uma imagem ou voltar ao original
     opts.sub.push_back(MSep());
-    opts.sub.push_back(MI(Tr(L"Alterar Ícone…"), 18));
-    if (!CustomIconPath(a).empty()) opts.sub.push_back(MI(Tr(L"Restaurar Ícone Original"), 19));
+    opts.sub.push_back(MI(Tr(L"Alterar Ícone…"),18));
+    if(liquid::On()&&!liquid::Golden()){
+        opts.sub.push_back(MI(TrPick(L"Alterar Ícone Escuro…",L"Change Dark Icon…"),28));
+        if(!apps::CustomDarkIcon(IconName(a),IconExe(a)).empty())opts.sub.push_back(MI(TrPick(L"Restaurar Ícone Escuro",L"Reset Dark Icon"),29));
+    }
+    if(!CustomIconPath(a).empty()||!apps::CustomDarkIcon(IconName(a),IconExe(a)).empty())opts.sub.push_back(MI(Tr(L"Restaurar Ícone Original"),19));
     if (!a.finder) opts.sub.push_back(MI(Tr(L"Renomear…"), 22));  // pedido no Discord
     m.push_back(opts);
     m.push_back(MSep());
-    if (!a.wins.empty()) {
-        m.push_back(MI(Tr(L"Mostrar Todas as Janelas"), 13));
-        m.push_back(MI(Tr(L"Ocultar"), 14));
-        if (!a.finder) m.push_back(MI(Tr(L"Encerrar"), 15));
+    if(!choices.empty()){
+        m.push_back(MI(Tr(L"Mostrar Todas as Janelas"),13));
+        m.push_back(MI(allHidden?TrPick(L"Mostrar",L"Show"):Tr(L"Ocultar"),allHidden?25:14));
+        if(!a.finder&&std::any_of(a.wins.begin(),a.wins.end(),[](const AppWin& w){return IsHungAppWindow(w.hwnd)!=FALSE;}))
+            m.push_back(MI(Tr(L"Forçar Encerrar…"),26));
+        if (!a.finder && a.id != L"aumid:wsm.app.com.apple.finder")
+            m.push_back(MI(Tr(L"Encerrar"), 15));
     } else m.push_back(MI(Tr(L"Abrir"), 16));
     std::wstring id0 = a.id;
     int id = ShowMenu(i, m);
     App* ap = apps::FindById(id0);
     if (!ap) return;
+    auto runMac = [&](unsigned action) {
+        if (HWND target = guestWindow(*ap)) {
+            static const UINT message = RegisterWindowMessageW(L"WSM.WacOS.DockAction.v1");
+            if (id != 15) apps::ActivateWindow(target);
+            PostMessageW(target, message, action, 0);
+        }
+    };
     switch (id) {
     case 10: apps::SetPinned(*ap, !ap->pinned); dock::Update(); break;
     case 17:
@@ -1542,29 +2301,60 @@ void ContextMenu(int i) {
         dock::Update();
         break;
     case 11: apps::SetOpenAtLogin(*ap, !apps::OpenAtLogin(*ap)); break;
-    case 12: apps::ShowInFinder(*ap); break;
-    case 18: apps::ChooseIcon(IconName(*ap), IconExe(*ap)); break;
+    case 12: if (wsm) runMac(3); else apps::ShowInFinder(*ap); break;
+    case 18: apps::ChooseIcon(IconName(*ap),IconExe(*ap));break;
+    case 28: apps::ChooseDarkIcon(IconName(*ap),IconExe(*ap));break;
+    case 29: apps::RestoreDarkIcon(IconName(*ap),IconExe(*ap));break;
     case 22: apps::Renomear(IconName(*ap), IconExe(*ap)); break;
     case 23: shell::SetSetting(L"dock_finder", g_mostraFinder ? L"0" : L"1"); dock::ReloadSettings(); break;
     case 19: apps::RestoreIcon(IconName(*ap), IconExe(*ap)); break;
     case 13: missioncontrol::ToggleApp(ap->id, ap->name); break;  // como no Mac: o Exposé do app
     case 14: apps::Hide(*ap); break;
-    case 15: apps::Quit(*ap); break;
+    case 15: if (wsm) runMac(2); else apps::Quit(*ap); break;
     case 16: apps::Launch(*ap); dock::Update(); break;
     case 20: OpenFinder(L""); break;
     case 21: OpenFinder(L"--spotlight"); break;
+    case 40: case 41: case 42: case 43:{
+        const KNOWNFOLDERID* ids[]={&FOLDERID_Profile,&FOLDERID_Desktop,&FOLDERID_Documents,&FOLDERID_Downloads};
+        PWSTR path=nullptr;if(SUCCEEDED(SHGetKnownFolderPath(*ids[id-40],0,nullptr,&path))&&path){OpenFinder(L"\""+std::wstring(path)+L"\"");CoTaskMemFree(path);}break;
+    }
+    case 44: case 45: case 46:{
+        const wchar_t* uris[]={L"ms-windows-store://mylibrary",L"ms-windows-store://downloadsandupdates",L"ms-windows-store://settings"};
+        if(!wsm&&ap->id==L"aumid:microsoft.windowsstore_8wekyb3d8bbwe!app")shell::Abrir(L"open",uris[id-44],nullptr,nullptr,SW_SHOWNORMAL);break;
+    }
+    case 47: if(!wsm)apps::Launch(*ap);break;
+    case 48: if(!wsm)OpenFinder(L"shell:AppsFolder");break;
+    case 50:case 51:case 52:case 53:case 54:{
+        const wchar_t* pages[]={L"aparencia",L"dock",L"notificacoes",L"wifi",L"bluetooth"};
+        if(!wsm)shell::OpenSettings(pages[id-50]);break;
+    }
+    case 24:
+        if (wsm) runMac(1);
+        else if(!newWindowArgs.empty()&&!mExe.empty()){shell::Abrir(L"open",mExe.c_str(),newWindowArgs.c_str(),nullptr,SW_SHOWNORMAL);}
+        break;
+    case 30:
+        if(!wsm&&!privateArgs.empty()&&!mExe.empty())shell::Abrir(L"open",mExe.c_str(),privateArgs.c_str(),nullptr,SW_SHOWNORMAL);
+        break;
+    case 27: runMac(4); break;
+    case 25: apps::Activate(*ap);break;
+    case 26: shell::OpenForceQuit(false);break;
     }
     if (id >= 6000 && id - 6000 < (int)jl.size()) { atalhos::Run(jl[id - 6000]); return; }
     if (id >= 7000 && id <= 7002) { atalhos::MediaCommand(mExe, mAumid, id - 7000); return; }
-    if (id >= 3000 && id - 3000 < (int)ap->wins.size()) {
-        HWND w = ap->wins[id - 3000].hwnd;
-        if (IsIconic(w)) shell::Restaurar(w);
-        SetForegroundWindow(w);
+    if(id>=3000&&id-3000<(int)choices.size()){
+        const auto choice=choices[id-3000];DWORD pid=0;
+        if(!IsWindow(choice.h)||!GetWindowThreadProcessId(choice.h,&pid)||
+           !dockmenu::SameWindow((UINT_PTR)choice.h,choice.pid,(UINT_PTR)choice.h,pid))return;
+        // Window order may change while the popup is open. Validate membership,
+        // not the old list index; never activate a reused HWND.
+        auto live=std::find_if(ap->wins.begin(),ap->wins.end(),[&](const AppWin& w){return w.hwnd==choice.h;});
+        if(live!=ap->wins.end())apps::ActivateWindow(choice.h);
     }
 }
 
 void BackgroundMenu() {
     POINT c; GetCursorPos(&c);
+    ShowWindow(g_owner, SW_SHOWNA);  // escondida fora do menu: visível, recebia o foco ao minimizar a janela da frente (#199)
     SetForegroundWindow(g_owner);
     if (!Vert()) { c.y = ToScreen(0, g_bg.top - 8).y; ctxmenu::AboveNext(); }  // como o menu dos ícones: logo acima do Dock
     std::wstring tema = shell::Setting(L"tema", L"auto");
@@ -1573,6 +2363,7 @@ void BackgroundMenu() {
                                                MI(Tr(L"Aparência Automática"), 4, tema != L"claro" && tema != L"escuro"),
                                                MI(Tr(L"Aparência Clara"), 5, tema == L"claro"), MI(Tr(L"Aparência Escura"), 6, tema == L"escuro"), MSep(),
                                                MI(Tr(L"Ajustes do Dock…"), 3) });
+    ShowWindow(g_owner, SW_HIDE);
     if (id >= 4 && id <= 6) {
         shell::SetSetting(L"tema", id == 4 ? L"auto" : id == 5 ? L"claro" : L"escuro");
         dock::ApplyTheme();
@@ -1600,16 +2391,26 @@ void LeftClick(int i) {
     auto& it = g_items[i];
     if (it.kind == I_MINWIN) {  // volta para a tela pelo funil (gênio ao contrário) e sai do Dock
         HWND h = it.win;
+        if(apps::OnOtherSpace(h)){apps::ActivateWindow(h);return;}
         float s = it.size, top = g_bg.top + PAD_TOP + g_tile - s;
         RECT from = ToScreenRect({ it.cx - s / 2, top, it.cx + s / 2, top + s });
         if (genio::Restore(h, from)) { apps::Refresh(); BuildItems(); Paint(); return; }
         shell::Restaurar(h);
-        shell::LiberaFrente(); SetForegroundWindow(h);
+        shell::TrazPraFrente(h);
         apps::Refresh(); BuildItems(); Paint();
         return;
     }
     if (it.kind == I_APP) {
         App& a = apps::list[it.app];
+        // O ícone também agrupa o Explorador, mas ele não substitui uma janela do Finder ao clicar.
+        if (a.finder && std::none_of(a.wins.begin(), a.wins.end(), [](const AppWin& win) {
+                wchar_t cls[32]{};
+                return GetClassNameW(win.hwnd, cls, _countof(cls)) && !wcscmp(cls, L"ArquivosJanela");
+            })) {
+            OpenFinder(L"");
+            ui::FrameClock(g_icons, WM_DOCKFRAME, true);
+            return;
+        }
         // o app já está na frente: o clique oculta (as janelas somem e voltam no próximo clique)
         HWND fg = GetForegroundWindow();
         HWND fgDono = fg ? GetAncestor(fg, GA_ROOTOWNER) : nullptr;  // diálogo ou janela de ferramenta do app: vale a dona
@@ -1624,17 +2425,21 @@ void LeftClick(int i) {
             if (fgDono && fgDono != fg) GetClassNameW(fgDono, c2, 64);
             Log(L"dock: clique em %ls ativa (frente: %ls, dona %ls; %zu janelas do app)", a.name.c_str(), c1, c2, a.wins.size());
         }
-        if (front && shell::Setting(L"dock_clique_oculta", L"1") == L"1") { apps::Hide(a); apps::Refresh(); BuildItems(); Paint(); return; }
+        if(front&&apps::OnOtherSpace(fgDono?fgDono:fg))front=false;
+        if (front && !apps::IsWsmApp(a.id) && shell::Setting(L"dock_clique_oculta", L"1") == L"1") {
+            apps::Hide(a); apps::Refresh(); BuildItems(); Paint(); return;
+        }
         if (g_minNoIcone && !a.wins.empty()) {  // minimizadas no ícone: tudo minimizado, a mais recente sai do ícone pelo funil
             bool anyShown = false;
             for (auto& w : a.wins) if (!w.minimized && !apps::IsHidden(w.hwnd)) anyShown = true;
             HWND m = nullptr;
-            for (auto& w : a.wins) if (w.minimized && !apps::IsHidden(w.hwnd)) { m = w.hwnd; break; }
+            for (auto& w : a.wins) if (w.minimized && !apps::IsHidden(w.hwnd) && !apps::OnOtherSpace(w.hwnd)) { m = w.hwnd; break; }
             if (!anyShown && m && genio::Restore(m, IconSlotRect(it))) { apps::Refresh(); BuildItems(); Paint(); return; }
         }
         apps::Activate(a); ui::FrameClock(g_icons, WM_DOCKFRAME, true); return;
     }
     if (it.kind == I_TRASH) { OpenFinder(L"shell:RecycleBinFolder"); return; }  // a Lixeira no Finder, não no Explorador
+    if (it.kind == I_FOLDER) { if (it.folder >= 0 && it.folder < (int)g_folders.size()) OpenFinder(g_folders[it.folder]); return; }  // a pasta no Finder
     if (it.kind == I_LAUNCHPAD && LEO_DOCK) { dock::OpenAppsStack(); return; }  // Leopard: a pasta Aplicativos como Pilha em Grade (10.5)
     if (it.kind == I_LAUNCHPAD) { launchpad::Toggle(); return; }
     if (it.kind == I_DOWNLOADS && shell::Setting(L"pilhas", L"1") == L"1") {  // Pilha em grade, como no Mac
@@ -1689,7 +2494,7 @@ struct DockDrop : IDropTarget {
     DWORD Effect(int i) {
         if (PinSpot(i)) return DROPEFFECT_LINK;
         if (i < 0) return DROPEFFECT_NONE;
-        if (g_items[i].kind == I_TRASH) return DROPEFFECT_MOVE;
+        if (g_items[i].kind == I_TRASH || g_items[i].kind == I_FOLDER) return DROPEFFECT_MOVE;  // pasta: move para dentro (issue #108)
         if (g_items[i].kind == I_APP) return DROPEFFECT_COPY;
         return DROPEFFECT_NONE;
     }
@@ -1731,12 +2536,32 @@ struct DockDrop : IDropTarget {
             GlobalUnlock(sm.hGlobal);
             ReleaseStgMedium(&sm);
         }
-        if (!files.empty() && g_items[i].kind == I_TRASH) {
+        if (!files.empty() && g_items[i].kind == I_FOLDER) {  // pasta do usuário no Dock (issue #108, PR #110): move para ela
+            int fi = g_items[i].folder;
+            if (fi >= 0 && fi < (int)g_folders.size()) {
+                std::wstring from;
+                int n = 0;
+                for (auto& f : files) {
+                    // issue #100: pasta especial ou raiz de disco não é movida (nem por engano)
+                    if (shell::PastaProtegida(f)) { Log(L"dock: '%ls' é uma pasta do sistema: não é movida", f.c_str()); continue; }
+                    from += f; from += L'\0'; n++;
+                }
+                from += L'\0';
+                std::wstring to = g_folders[fi] + L'\0' + L'\0';
+                if (n) { SHFILEOPSTRUCTW op{ g_icons, FO_MOVE, from.c_str(), to.c_str(), FOF_ALLOWUNDO }; SHFileOperationW(&op); }  // com desfazer, como na Lixeira
+            }
+        } else if (!files.empty() && g_items[i].kind == I_TRASH) {
+            // issue #100: pastas especiais (Downloads, Documentos, Mesa...) e raízes de disco nunca vão para a Lixeira por
+            // aqui; o resto vai e fica no shell.log
             std::wstring from;
-            for (auto& f : files) { from += f; from += L'\0'; }
+            int n = 0;
+            for (auto& f : files) {
+                if (shell::PastaProtegida(f)) { Log(L"dock: '%ls' é uma pasta do sistema: não vai para a Lixeira", f.c_str()); continue; }
+                Log(L"dock: para a Lixeira (soltado na Lixeira do Dock): %ls", f.c_str());
+                from += f; from += L'\0'; n++;
+            }
             from += L'\0';
-            SHFILEOPSTRUCTW op{ g_icons, FO_DELETE, from.c_str(), nullptr, FOF_ALLOWUNDO };
-            SHFileOperationW(&op);
+            if (n) { SHFILEOPSTRUCTW op{ g_icons, FO_DELETE, from.c_str(), nullptr, FOF_ALLOWUNDO }; SHFileOperationW(&op); }
             BuildItems();
         } else if (!files.empty() && g_items[i].kind == I_APP) {
             std::wstring args;
@@ -1797,19 +2622,23 @@ LRESULT CALLBACK IconsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         // acima dos ícones (fora da ampliação) já é fora do Dock: solta a faixa na hora, senão ela segurava
         // o clique de quem vai do Dock para algo logo acima dele (a etiqueta some, como no Mac)
-        float head = g_magnify ? g_large - g_tile : 0;
-        if (y < g_bg.top - head || x < g_bg.left - g_tile || x > g_bg.right + g_tile) {
+        float head = (g_magnify && g_mouseX >= 0) ? (g_large - g_tile) * g_magAmt : 0.f; float sidePad = (g_magnify && g_mouseX >= 0) ? g_tile * 0.25f * g_magAmt : 0.f;
+        if (y < g_bg.top - head || x < g_bg.left - sidePad || x > g_bg.right + sidePad) {
             if (g_mouseX >= 0 || g_hover >= 0) { g_mouseX = -1; g_hover = -1; if (Animating()) ui::FrameClock(g_icons, WM_DOCKFRAME, true); Paint(); }
             return 0;
         }
+        bool entered = (g_mouseX < 0);
         g_mouseX = g_lastMouseX = x;
         if (Animating()) ui::FrameClock(g_icons, WM_DOCKFRAME, true);
         int hv = HitTest(x, y);
+        // Raise Dock above all apps once when the cursor enters (never on every icon crossing, which caused blink/stutter).
+        if (entered && g_dropHit < 0 && !ctxmenu::IsOpen())
+            dock::Raise();
         if (hv != g_hover || g_magnify) { g_hover = hv; Paint(); }
         return 0;
     }
     case WM_MOUSELEAVE:
-        if (!g_dragging) { g_mouseX = -1; g_hover = -1; if (Animating()) ui::FrameClock(g_icons, WM_DOCKFRAME, true); Paint(); }
+        if (!g_dragging) { POINT c; GetCursorPos(&c); RECT ir{}; GetWindowRect(g_icons, &ir); D2D1_POINT_2F lp = ToLocal((c.x - ir.left) / sc, (c.y - ir.top) / sc); float head = g_magnify ? (g_large - g_tile) * g_magAmt : 0.f; if (!(lp.y >= g_bg.top - head && lp.y <= g_bg.bottom + 4 && lp.x >= g_bg.left && lp.x <= g_bg.right)) { g_mouseX = -1; g_hover = -1; if (Animating()) ui::FrameClock(g_icons, WM_DOCKFRAME, true); Paint(); } }
         return 0;
     case WM_LBUTTONDOWN: {
         D2D1_POINT_2F lp = ToLocal(GET_X_LPARAM(l) / sc, GET_Y_LPARAM(l) / sc);
@@ -1895,6 +2724,7 @@ LRESULT CALLBACK IconsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_RBUTTONUP: {
         D2D1_POINT_2F lp = ToLocal(GET_X_LPARAM(l) / sc, GET_Y_LPARAM(l) / sc);
         int i = HitTest(lp.x, lp.y);
+        ++g_menuRequest;
         g_hover = -1;
         if (i >= 0) ContextMenu(i);
         else if (lp.y >= g_bg.top) BackgroundMenu();
@@ -1903,6 +2733,8 @@ LRESULT CALLBACK IconsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_DOCKSTACK: Paint(); return 0;
     case WM_TIMER:
+        if(w==TIMER_WSM_NATIVE_DOCK){UpdateNativeDockAnchor();return 0;}
+        if(w==TIMER_WSM_BAR_GLASS){UpdateNativeBarGlass();return 0;}
         if (w == TIMER_HIDECHECK) {
             if (!g_autohide) { KillTimer(h, TIMER_HIDECHECK); return 0; }
             if (WantHidden() != g_hidden) { KillTimer(h, TIMER_HIDECHECK); ui::FrameClock(g_icons, WM_DOCKFRAME, true); }
@@ -1913,10 +2745,12 @@ LRESULT CALLBACK IconsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             double now = anim::Now();
             float dt = g_lastFrame ? (float)std::clamp((now - g_lastFrame) / 1000.0, 0.0, 0.05) : 0.016f;
             g_lastFrame = now;
-            // ampliação: chega ao alvo em ~0,15 s (exponencial por tempo, igual em 60 ou 144 Hz)
-            float magTarget = g_mouseX >= 0 && !g_dragging ? 1.f : 0.f;
-            g_magAmt += (magTarget - g_magAmt) * (1 - std::exp(-dt / 0.05f));
-            if (std::fabs(magTarget - g_magAmt) < 0.002f) g_magAmt = magTarget;
+            // Crisp non-linear macOS ease-out on enter (~150ms) and smooth ease-in-out on exit (~180ms)
+            // with 1:1 cursor tracking (zero sluggish mouse lag).
+            bool magIn = g_mouseX >= 0 && !g_dragging;
+            g_magT = std::clamp(g_magT + (magIn ? dt / 0.15f : -dt / 0.18f), 0.f, 1.f);
+            float u = g_magT;
+            g_magAmt = magIn ? (1.f - (1.f - u) * (1.f - u) * (1.f - u)) : (u * u * (3.f - 2.f * u));
             if (g_autohide) {  // aparece com o mouse na borda de baixo
                 g_hidden = WantHidden();
                 g_reveal = std::clamp(g_reveal + (g_hidden ? -dt : dt) / 0.32f, 0.f, 1.f);  // 0,32 s, com a curva do Mac
@@ -1945,6 +2779,15 @@ LRESULT CALLBACK BackProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 }  // namespace
 
+ID2D1Bitmap* dock::AppearanceBitmap(ID2D1RenderTarget* rt, App a){
+    std::map<std::wstring,ID2D1Bitmap*> cache;
+    std::map<std::wstring,bool> flags;
+    ID2D1RenderTarget* target=nullptr;
+    auto b=IconBitmapWithCache(rt,a,cache,target,flags);
+    if(b)b->AddRef();
+    for(auto& [key,v]:cache)if(v)v->Release();
+    return b;
+}
 HWND dock::Hwnd() { return g_icons; }
 HWND dock::Fundo() { return g_back; }
 // o vidro do Dock na tela (o que o último desenho guardou em "WacOSDockVidro"); false = Dock fora da tela/oculto
@@ -1963,7 +2806,7 @@ HMONITOR dock::MonitorHandle() { return DockMon(); }
 int dock::Posicao() { return Pos(); }
 
 int dock::ReservedHeight() {  // a espessura do Dock na borda dele (embaixo, à esquerda ou à direita: dock::Posicao)
-    if (!g_icons || g_autohide) return 0;
+    if (!g_icons || g_autohide || g_desligado) return 0;
     // + a folga (dock_folga): no Mac a janela maximizada encosta no Dock. A folga fixa de 4 pt (issue #8) deixava o
     // Dock "descolado" da janela (21/11/2026); agora é opcional, 0 por padrão. Na escala da tela; com o Dock oculto
     // (automático ou inteligente) não há reserva nem folga
@@ -1976,6 +2819,7 @@ static void ReadSettings() {
     g_magnify = shell::Setting(L"ampliacao", L"0") == L"1";
     std::wstring oc = shell::Setting(L"ocultar", L"0");  // 0, 1 (sempre) ou inteligente
     g_autohide = oc == L"1" || oc == L"inteligente";
+    g_desligado = oc == L"desligado";
     g_smart = oc == L"inteligente";
     g_tile = g_tileWant = std::clamp(g_tile, 16.f, 128.f);
     g_large = std::clamp(g_large, g_tile, 256.f);
@@ -1998,6 +2842,7 @@ static void ReadSettings() {
     std::wstring pos = shell::Setting(L"dock_posicao", L"baixo");
     g_pos = pos == L"esquerda" ? 1 : pos == L"direita" ? 2 : 0;
     g_customIcon.clear();  // a pasta de ícones próprios pode ter mudado
+    LoadFolders();  // o dock-pastas.txt pode ter mudado (issue #108)
     FitTile();
 }
 
@@ -2027,7 +2872,7 @@ void dock::ReloadSettings() {
     if (!g_icons) return;
     if (pos != g_pos) {  // mudou de lado: a área de trabalho reserva a borda nova (e as janelas maximizadas se ajeitam)
         Log(L"Dock: posição %ls", g_pos == 1 ? L"esquerda" : g_pos == 2 ? L"direita" : L"embaixo");
-        g_mouseX = g_lastMouseX = -1; g_hover = -1; g_magAmt = 0;
+        g_mouseX = g_lastMouseX = -1; g_hover = -1; g_magT = 0; g_magAmt = 0;
         // arrasto em andamento (ícone ou separador) é cancelado: a referência era do lado antigo (20/11/2026, o
         // separador arrastado durante a troca levou o tamanho a 128, depois a 16, e gravou um valor qualquer)
         if (g_resizing || g_dragging || g_press >= 0) { g_resizing = g_dragging = g_dragOut = false; g_press = -1; ReleaseCapture(); }
@@ -2066,7 +2911,7 @@ bool dock::Create(HINSTANCE hi) {
         g_back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, bc.lpszClassName, L"", WS_POPUP,
                                  0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
     }
-    g_owner = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, oc.lpszClassName, L"", WS_POPUP | WS_VISIBLE, -32000, -32000, 1, 1, nullptr, nullptr, hi, nullptr);
+    g_owner = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, oc.lpszClassName, L"", WS_POPUP, -32000, -32000, 1, 1, nullptr, nullptr, hi, nullptr);
     WNDCLASSW tc{}; tc.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
         if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         if (m == WM_NCHITTEST) return HTTRANSPARENT;  // o clique vai para a janela dos ícones, por cima
@@ -2112,7 +2957,79 @@ RECT dock::AppIconTarget(HWND h) {
     return { 0, 0, 0, 0 };
 }
 
+void dock::CacheMinPreview(HWND h,const std::vector<uint32_t>& pixels,int w,int height){
+    if(g_minNoIcone||w<4||height<4||pixels.size()!=(size_t)w*height)return;
+    DWORD affinity=0;if(GetWindowDisplayAffinity(h,&affinity)&&affinity)return;
+    UINT dw=(UINT)std::min(w,256),dh=std::max(1u,(UINT)((uint64_t)height*dw/w));
+    if(dh>256){dw=std::max(1u,(UINT)((uint64_t)dw*256/dh));dh=256;}
+    MinPreview p;GetWindowThreadProcessId(h,&p.pid);p.captured=GetTickCount();p.w=dw;p.h=dh;p.px.resize((size_t)dw*dh*4);
+    for(UINT y=0;y<dh;y++)for(UINT x=0;x<dw;x++){
+        uint32_t v=pixels[(size_t)(y*height/dh)*w+x*w/dw];memcpy(p.px.data()+((size_t)y*dw+x)*4,&v,4);
+    }
+    DropMin(h);g_minPreviews[h]=std::move(p);
+}
+void dock::DisplayPulse(){
+    if(!g_icons||!shell::Setting(L"dock_monitor",L"").empty()||bloqueio::Active()||jogo::Ativo()||
+       mesas::Busy()||genio::Busy(nullptr)||ctxmenu::IsOpen()||g_dragging||g_resizing||g_press>=0||g_dropHit>=0||
+       GetCapture()||GetAsyncKeyState(VK_LBUTTON)<0||GetAsyncKeyState(VK_RBUTTON)<0){
+        g_edgeDwell.Reset();return;
+    }
+    POINT p{};if(!GetCursorPos(&p)){g_edgeDwell.Reset();return;}
+    auto target=MonitorFromPoint(p,MONITOR_DEFAULTTONULL);
+    MONITORINFO mi{sizeof(mi)};
+    if(!target||target==DockMon()||!GetMonitorInfoW(target,&mi)||!dockedge::AtEdge(mi.rcMonitor,p.x,p.y,Pos())){
+        g_edgeDwell.Reset();return;
+    }
+    // Require an exposed physical edge, not the seam between adjacent displays.
+    POINT outside=p;
+    if(Pos()==1)outside.x=mi.rcMonitor.left-1;
+    else if(Pos()==2)outside.x=mi.rcMonitor.right;
+    else outside.y=mi.rcMonitor.bottom;
+    if(MonitorFromPoint(outside,MONITOR_DEFAULTTONULL)){g_edgeDwell.Reset();return;}
+    if(!g_edgeDwell.Update(target,GetTickCount64()))return;
+    g_edgeDwell.Reset();
+    if(shell::DisplayFullscreen(target))return;
+    g_roamingMonitor=target;
+    g_hover=-1;g_mouseX=g_lastMouseX=-1;g_magT=0;g_magAmt=0;g_covered=false;g_coverAt=0;
+    g_win={};g_lastBg={};g_hidden=false;g_reveal=g_autohide?0.f:1.f;
+    for(auto& it:g_items)it.cx=0;
+    g_fullscreen=false;
+    Paint();
+    if(g_autohide)ui::FrameClock(g_icons,WM_DOCKFRAME,true);
+    menubar::Displays();shell::ApplyWorkArea();
+    Log(L"dock: relocated after deliberate display-edge dwell");
+}
+void dock::PreviewPulse(){
+    if(g_minJob&&g_minJob->done.load(std::memory_order_acquire)){
+        auto j=g_minJob;g_minJob.reset();
+        if(SameMin(j->window,j->pid)&&IsIconic(j->window)&&!j->px.empty()&&!g_minPreviews.count(j->window)){
+            MinPreview p;p.pid=j->pid;p.captured=GetTickCount();p.w=j->w;p.h=j->h;p.px=std::move(j->px);g_minPreviews[j->window]=std::move(p);Paint();
+        }
+    }
+    if(g_minJob||g_minNoIcone||g_fullscreen||mesas::Busy()||bloqueio::Active()||jogo::Ativo())return;
+    for(HWND h:g_minOrder){
+        if(!IsIconic(h)||genio::Busy(h)||IsHungAppWindow(h))continue;
+        auto old=g_minPreviews.find(h);if(old!=g_minPreviews.end()){if(SameMin(h,old->second.pid))continue;DropMin(h);}
+        DWORD affinity=0;if(GetWindowDisplayAffinity(h,&affinity)&&affinity)continue;
+        auto& a=g_minAttempts[h];DWORD now=GetTickCount();
+        if(a.second>=2||(a.second&&now-a.first<2000))continue;
+        WINDOWPLACEMENT wp{sizeof(wp)};if(!GetWindowPlacement(h,&wp))continue;
+        int w=wp.rcNormalPosition.right-wp.rcNormalPosition.left,height=wp.rcNormalPosition.bottom-wp.rcNormalPosition.top;
+        if(w<4||height<4||w>4096||height>4096)continue;
+        auto j=std::make_shared<MinJob>();j->window=h;GetWindowThreadProcessId(h,&j->pid);j->src={0,0,w,height};a={now,a.second+1};g_minJob=j;
+        try{std::thread([j]{
+            HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+            try{if(SUCCEEDED(hr)&&SameMin(j->window,j->pid)&&IsIconic(j->window)){
+                if(!foto::StagePixels(j->window,j->src,j->px,j->w,j->h)||j->w>384||j->h>384||j->px.size()!=(size_t)j->w*j->h*4)j->px.clear();
+            }}catch(...){j->px.clear();}
+            if(SUCCEEDED(hr))CoUninitialize();j->done.store(true,std::memory_order_release);
+        }).detach();}catch(...){g_minJob.reset();}
+        break;
+    }
+}
 void dock::Update() {
+    static HWND glassTimer=nullptr;
+    if(g_icons&&glassTimer!=g_icons){SetTimer(g_icons,TIMER_WSM_BAR_GLASS,40,nullptr);glassTimer=g_icons;}
     BuildItems();
     g_lastFrame = 0;
     if (Animating()) ui::FrameClock(g_icons, WM_DOCKFRAME, true);
@@ -2122,6 +3039,7 @@ void dock::Update() {
 void dock::SetFullscreen(bool on) {
     if (!g_icons || on == g_fullscreen) return;
     g_fullscreen = on;
+    if(on){g_hover=-1;g_mouseX=-1;g_magT=0;g_magAmt=0;}
     // as miniaturas das janelas minimizadas também (ficavam por cima do YouTube em tela cheia, 19/11/2026)
     if (on) { ShowWindow(g_icons, SW_HIDE); ShowWindow(g_back, SW_HIDE); if (g_thumbWnd) ShowWindow(g_thumbWnd, SW_HIDE); return; }
     g_win = {}; g_lastBg = {};  // força reposicionar e mostrar
@@ -2154,11 +3072,12 @@ void dock::OpenDownloadsStack() {
     }
 }
 
-void dock::Raise() {  // por cima de janelas de tela inteira nossas (Launchpad)
-    if (!g_icons) return;
-    auto alheias = shell::AlheiasNoTopo();
-    SetWindowPos(g_back, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+void dock::Raise() {  // always on top of all apps when visible (only Shell menus & active drag previews stay above)
+    if (!g_icons || g_dropHit >= 0) return;
+    // Raise g_icons FIRST, then place thumbnails and glass strictly behind it so g_back never flashes over the icons.
     SetWindowPos(g_icons, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (g_thumbWnd) SetWindowPos(g_thumbWnd, g_icons, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (g_back) SetWindowPos(g_back, g_thumbWnd ? g_thumbWnd : g_icons, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     MenusPorCima();
-    shell::DevolveAlheias(alheias);
+    DragPorCima();
 }

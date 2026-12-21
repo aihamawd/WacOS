@@ -26,6 +26,7 @@
 // ajustes.txt ou C:\Users\Public\MacTitulo-desligado.txt. Roda numa thread própria (um programa travado
 // não segura o Dock nem a barra de menus).
 #include "shell.h"
+#include "compatibility-local.h"
 #include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <dwmapi.h>
 #include <d2d1.h>
@@ -39,11 +40,14 @@
 #include <vector>
 #include <uiautomation.h>
 #include "../comum/semaforo.h"
+#include "../comum/framegeometry-local.h"
+#include "../comum/jogos.h"
+#include <shellapi.h>
 
 namespace {
 
 const wchar_t* CLS = L"MacBarraTitulo";
-const float LX0 = 20, LPITCH = 23, LR = 7;  // botões: 14 pt, 23 pt entre centros (o padrão do projeto)
+ggframe::Theme FrameTheme(){return liquid::Leopard()?ggframe::Theme::Leopard:liquid::Golden()?ggframe::Theme::GoldenGate:liquid::On()?ggframe::Theme::Tahoe:ggframe::Theme::Sequoia;}
 const float PATCH_L = 88, PATCH_R = 3 * 46, BAR_PROPRIA = 32;  // barra própria (pt): botões do Mac, botões do Windows, altura padrão
 const float FURO_DIR = 150;                 // furo de leitura da cor: a 150 pt da direita (antes dos botões do Windows)
 
@@ -55,11 +59,14 @@ struct Info {
     COLORREF lida = CLR_INVALID;    // última leitura (só vale lida duas vezes igual)
     DWORD corAte = 0;               // modo deslocado: a cor está mudando (o programa escurecendo a janela): relê a cada quadro até aqui
     COLORREF bordaE = CLR_INVALID, bordaD = CLR_INVALID;  // cor do fio de 1 px da borda da janela (lida logo abaixo da faixa)
-    bool ativa = false, hover = false, zoom = false, sujo = true;
+    bool ativa = false, hover = false, zoom = false, fsSpace = false, sujo = true;
+    bool leo=false;
+    ggframe::Theme theme=ggframe::Theme::Sequoia;
     bool propria = false;           // o programa desenha a barra dele
     int acima = 0;                  // barra própria: 1 = modo deslocado (Chromium), 0 = remendos
     float direita = PATCH_R;        // modo deslocado: largura (pt) dos botões de janela do programa, que ficam de fora da cópia
     float corte = 8;                // modo deslocado: quanto da esquerda da linha fica de fora da cópia (pt)
+    DWORD oldCorner=0, appliedCorner=0; bool cornerOwned=false;
     int raio = 0;                   // a DLL recortou os cantos desta janela (propriedade "MacJanelaCanto"): raio em px
     HWND cantos = nullptr;          // os dois cantos de baixo suavizados (janela em camadas, não recebe cliques)
     RECT vis{};                     // a parte visível da janela (tela)
@@ -109,27 +116,48 @@ int AlturaPropria(HWND h, const RECT& f, float sc) {
         if (r == HTCLOSE || r == HTMAXBUTTON || r == HTMINBUTTON) ultimo = y; else if (ultimo) break;
     }
     if (ultimo >= (int)(20 * sc)) alt = ultimo + 2;
-    // A linha das abas costuma ser mais alta que os botões do Windows (Chrome: 41 pt contra ~30). Cobrindo só a altura
-    // dos botões, a parte de baixo das abas aparecia no lugar antigo, desalinhada da parte de cima (um degrau embaixo
-    // de cada aba). A altura certa é até onde o espaço vazio da linha (à esquerda dos botões) ainda arrasta a janela.
-    int xv = f.right - (int)((PATCH_R + 24) * sc), fim = 0;
-    for (int y = (int)(6 * sc); y <= (int)(72 * sc); y += 1) {
-        DWORD_PTR r = 0;
-        if (!SendMessageTimeoutW(h, WM_NCHITTEST, 0, MAKELPARAM(xv, f.top + y), SMTO_ABORTIFHUNG, 60, &r)) break;
-        if (r == HTCAPTION) fim = y; else if (fim) break;
+    // Probe multiple horizontal positions across the titlebar (Electron/Chromium/Office/Terminal apps
+    // often place buttons near the right edge, so a single x probe missed the true HTCAPTION height
+    // and sliced toolbar buttons horizontally at 32px).
+    const int fw = f.right - f.left;
+    const int probes[] = {
+        f.right - (int)((PATCH_R + 24) * sc),
+        f.left + fw / 2,
+        f.left + fw / 3,
+        f.left + (fw * 2) / 3,
+        f.left + (int)(110 * sc)
+    };
+    int fim = 0;
+    for (int xv : probes) {
+        if (xv <= f.left + (int)(8 * sc) || xv >= f.right - (int)(PATCH_R * sc)) continue;
+        int localFim = 0;
+        for (int y = (int)(6 * sc); y <= (int)(68 * sc); y += 1) {
+            DWORD_PTR r = 0;
+            if (!SendMessageTimeoutW(h, WM_NCHITTEST, 0, MAKELPARAM(xv, f.top + y), SMTO_ABORTIFHUNG, 40, &r)) break;
+            if (r == HTCAPTION) localFim = y; else if (localFim) break;
+        }
+        if (localFim > fim && localFim <= (int)(64 * sc)) fim = localFim;
     }
-    if (fim > alt && fim <= (int)(64 * sc)) alt = fim;  // sem o último px: ele já é a borda de cima da barra de endereço
+    if (fim > alt && fim <= (int)(64 * sc)) alt = fim;
     cache[h] = { chave, alt };
     return alt;
 }
 
 // Barra própria: só classes conhecidas de programas que põem os botões do Windows no canto de cima à direita
 bool Propria(HWND h, const wchar_t* cls, LONG st, RECT& bar, bool& zoom, int& acima) {
-    static const wchar_t* CLASSES[] = { L"Chrome_WidgetWin_1", L"WinUIDesktopWin32WindowClass", L"Notepad", L"ApplicationFrameWindow",
-                                        L"CASCADIA_HOSTING_WINDOW_CLASS", L"MozillaWindowClass" };
+    static const wchar_t* CLASSES[] = {
+        L"Chrome_WidgetWin_1", L"WinUIDesktopWin32WindowClass", L"Notepad", L"ApplicationFrameWindow",
+        L"CASCADIA_HOSTING_WINDOW_CLASS", L"MozillaWindowClass",
+        L"OpusApp", L"XLMAIN", L"PPTFrameClass", L"rctrl_renwnd32"
+    };
     bool known = false;
     for (auto c : CLASSES) if (!wcscmp(cls, c)) known = true;
+    // Telegram Desktop (Qt5/Qt6 custom titlebar)
+    bool isQtCustom = !known && wcsstr(cls, L"QWindowIcon") != nullptr;
+    if (isQtCustom) known = true;
     if (!known || shell::Setting(L"barras_proprias", L"1") == L"0") return false;
+    // Shifted thumbnail + synthetic mouse input cannot preserve browser editing.
+    if(!wcscmp(cls,L"MozillaWindowClass"))return false;
     // Só para ganhar a faixa: quem já tem continua com ela. O Bloco de Notas tira o "ampliar" da janela enquanto mostra
     // um diálogo dele (ex.: "arquivo não encontrado"): a faixa sumia e apareciam os botões do Windows até o diálogo fechar.
     if (!g_j.count(h) && (!(st & WS_THICKFRAME) || !(st & WS_MAXIMIZEBOX) || !(st & WS_MINIMIZEBOX))) return false;
@@ -137,8 +165,9 @@ bool Propria(HWND h, const wchar_t* cls, LONG st, RECT& bar, bool& zoom, int& ac
     float sc = Sc(h);
     RECT f{};
     if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &f, sizeof(f)))) GetWindowRect(h, &f);
-    zoom = IsZoomed(h) != FALSE;
-    if (!zoom && GetPropW(h, L"MacJanelaCanto")) {  // recortada pela DLL: a parte visível é a janela menos a borda invisível
+    bool fsSpace = GetPropW(h, L"WacOS.SpaceFrame.v1") != nullptr || mesas::Managed(h);
+    zoom = (IsZoomed(h) != FALSE) || fsSpace;
+    if (!zoom && (INT_PTR)GetPropW(h,L"MacJanelaCanto")>2 && !GetPropW(h,L"MacJanelaLeve")) {  // recortada pela DLL: a parte visível é a janela menos a borda invisível
         RECT wr{}; GetWindowRect(h, &wr);
         int bi = std::max(0, (int)(INT_PTR)GetPropW(h, L"MacJanelaCantoB") - 1);
         f = { wr.left + bi, wr.top, wr.right - bi, wr.bottom - bi };
@@ -151,14 +180,111 @@ bool Propria(HWND h, const wchar_t* cls, LONG st, RECT& bar, bool& zoom, int& ac
     // 1 = deslocado com cliques repassados por mensagem (Chromium); 2 = deslocado nos outros (as mensagens vão para a
     // janela filha que está no ponto)
     acima = shell::Setting(L"barras_deslocar", L"1") == L"0" ? 0 : chromium ? 1 : 2;
-    int top = zoom ? std::max(f.top, mi.rcWork.top) : f.top;
+    int top = fsSpace ? f.top : (zoom ? std::max(f.top, mi.rcWork.top) : f.top);
     RECT fv{ std::max(f.left, mi.rcMonitor.left), top, std::min(f.right, mi.rcMonitor.right), f.bottom };
     int alt = acima ? AlturaPropria(h, fv, sc) : (int)std::lround(BAR_PROPRIA * sc);
     if (acima && !wcscmp(cls, L"Notepad")) alt = (int)std::lround(42 * sc);  // a linha de abas dele é mais alta que os botões
+    if (acima && !wcscmp(cls, L"CASCADIA_HOSTING_WINDOW_CLASS")) alt = std::max(alt, (int)std::lround(40 * sc));  // Windows Terminal tab strip is 40 pt tall
     bar = { fv.left, top, fv.right, top + alt };
     return true;
 }
 
+// External fallback must not defeat injection exclusions or touch protected apps.
+const wchar_t* EXCLUDED_EXE[] = {
+    L"explorer.exe", L"dwm.exe", L"shell.exe", L"arquivos.exe", L"ajustes.exe", L"monitoratividade.exe", L"terminal.exe", L"calculadora.exe", L"notas.exe",
+    L"wacosshell.exe", L"wacosfinder.exe", L"wacossettings.exe", L"wacosactivitymonitor.exe", L"wacosterminal.exe", L"wacoscalculator.exe", L"wacosnotes.exe", L"wacoswindow32host.exe", L"searchhost.exe", L"startmenuexperiencehost.exe",
+    L"snippingtool.exe", L"screenclippinghost.exe",  // Ferramenta de Captura (gravação de tela parava: prints do Discord, 19/11/2026)
+    L"applicationframehost.exe", L"textinputhost.exe", L"lockapp.exe", L"shellexperiencehost.exe", L"systemsettings.exe", L"taskmgr.exe",
+    L"steam.exe", L"steamwebhelper.exe", L"gameoverlayui.exe", L"battle.net.exe", L"agent.exe", L"eadesktop.exe", L"eabackgroundservice.exe",
+    L"origin.exe", L"epicgameslauncher.exe", L"epicwebhelper.exe", L"riotclientservices.exe", L"riotclientux.exe", L"riotclientuxrender.exe",
+    L"leagueclient.exe", L"leagueclientux.exe", L"leagueclientuxrender.exe", L"league of legends.exe", L"valorant.exe", L"valorant-win64-shipping.exe",
+    L"vgc.exe", L"vgtray.exe", L"faceit.exe", L"faceitclient.exe", L"easyanticheat.exe", L"easyanticheat_eos.exe", L"beservice.exe",
+    L"beservice_x64.exe", L"ubisoftconnect.exe", L"upc.exe", L"galaxyclient.exe", L"xboxpcapp.exe", L"gamebar.exe", L"robloxplayerbeta.exe",
+    L"minecraftlauncher.exe", L"javaw.exe", L"rockstarlauncher.exe", L"socialclubhelper.exe", L"overwolf.exe", L"medal.exe",
+};
+
+struct OverlayPermission { ULONGLONG born=0; bool allowed=false; DWORD at=0; };
+std::map<DWORD,OverlayPermission> permission;
+std::vector<std::wstring> excludedUser;
+DWORD exclusionAt=0;
+void ReloadOverlayExclusions(){
+    DWORD now=GetTickCount();
+    if(exclusionAt && now-exclusionAt<5000)return;
+    exclusionAt=now|1;excludedUser.clear();permission.clear();
+    wchar_t base[MAX_PATH]={};
+    if(!GetEnvironmentVariableW(L"APPDATA",base,MAX_PATH))return;
+    for(auto file:{L"janelas-excluidas.txt",L"jogos.txt"}){
+        FILE* fp=nullptr;
+        auto path=std::wstring(base)+L"\\Shell\\"+file;
+        if(_wfopen_s(&fp,path.c_str(),L"r, ccs=UTF-8")||!fp)continue;
+        wchar_t line[512];
+        while(fgetws(line,512,fp)){
+            std::wstring t=line;
+            while(!t.empty()&&iswspace(t.back()))t.pop_back();
+            auto p=t.find_first_not_of(L" \t");
+            if(p!=std::wstring::npos&&t[p]!=L'#')excludedUser.push_back(jogos::Minusculo(t.substr(p)));
+        }
+        fclose(fp);
+    }
+}
+bool OverlayAllowed(HWND h,const wchar_t* cls){
+    if(jogos::ClasseDeJogo(cls)||jogo::Ativo())return false;
+    QUERY_USER_NOTIFICATION_STATE state{};
+    if(SUCCEEDED(SHQueryUserNotificationState(&state)) &&
+       (state==QUNS_RUNNING_D3D_FULL_SCREEN||state==QUNS_PRESENTATION_MODE))return false;
+    DWORD pid=0;GetWindowThreadProcessId(h,&pid);
+    if(!pid||pid==GetCurrentProcessId())return false;
+    ReloadOverlayExclusions();
+    HANDLE ph=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if(!ph)return false;
+    FILETIME c{},e{},k{},u{};
+    if(!GetProcessTimes(ph,&c,&e,&k,&u)){CloseHandle(ph);return false;}
+    ULONGLONG born=((ULONGLONG)c.dwHighDateTime<<32)|c.dwLowDateTime;
+    auto it=permission.find(pid);
+    if(it!=permission.end()&&it->second.born==born){CloseHandle(ph);return it->second.allowed;}
+    wchar_t path[MAX_PATH]={};DWORD len=MAX_PATH;
+    bool ok=QueryFullProcessImageNameW(ph,0,path,&len)!=FALSE;
+    HANDLE token=nullptr;
+    bool isAppContainer=false;
+    if(OpenProcessToken(ph,TOKEN_QUERY,&token)){
+        TOKEN_ELEVATION elevation{};DWORD got=0,container=0;
+        if(!GetTokenInformation(token,TokenElevation,&elevation,sizeof(elevation),&got)||elevation.TokenIsElevated)ok=false;
+        if(GetTokenInformation(token,TokenIsAppContainer,&container,sizeof(container),&got)&&container)isAppContainer=true;
+        CloseHandle(token);
+    }else ok=false;
+    CloseHandle(ph);
+    auto full=jogos::Minusculo(path),exe=full.substr(full.find_last_of(L'\\')+1);
+    // Allow packaged Windows Terminal & Notepad even when running inside an MSIX AppContainer.
+    if(isAppContainer && exe!=L"windowsterminal.exe" && exe!=L"notepad.exe")ok=false;
+    for(auto name:EXCLUDED_EXE)if(exe==name)ok=false;
+    if(compatibility::NativeChrome(exe))ok=false;
+    if(exe.find(L"wacos")!=std::wstring::npos)ok=false;
+    // ApplicationFrameHost and other protected/system windows retain their native controls.
+    for(auto& x:excludedUser)if(full.find(x)!=std::wstring::npos)ok=false;
+    if(ok&&jogos::ProgramaDeJogo(path))ok=false;
+    permission[pid]={born,ok,GetTickCount()};
+    return ok;
+}
+void RestoreOverlayCorner(Info& in){
+    if(!in.cornerOwned)return;
+    DWORD now=0;
+    if(IsWindow(in.alvo)&&!GetPropW(in.alvo,L"MacJanela")&&!GetPropW(in.alvo,L"MacJanelaLeve")&&
+       SUCCEEDED(DwmGetWindowAttribute(in.alvo,33,&now,sizeof(now)))&&now==in.appliedCorner)
+        DwmSetWindowAttribute(in.alvo,33,&in.oldCorner,sizeof(in.oldCorner));
+    in.cornerOwned=false;
+}
+void SyncOverlayCorner(Info& in){
+    if(GetPropW(in.alvo,L"WacOS.SpaceFrame.v1"))return;
+    if(GetPropW(in.alvo,L"MacJanelaLeve")||GetPropW(in.alvo,L"MacJanela")){RestoreOverlayCorner(in);return;}
+    DWORD desired=liquid::Leopard()?3:2; // DWM supports small or regular radius only; maximized windows stay square.
+    DWORD now=0;
+    if(FAILED(DwmGetWindowAttribute(in.alvo,33,&now,sizeof(now))))return;
+    if(in.cornerOwned&&now!=in.appliedCorner)in.cornerOwned=false;
+    if(!in.cornerOwned){in.oldCorner=now;}
+    if(now!=desired&&SUCCEEDED(DwmSetWindowAttribute(in.alvo,33,&desired,sizeof(desired)))){
+        in.appliedCorner=desired;in.cornerOwned=true;
+    }
+}
 bool Elegivel(HWND h, RECT& bar, bool& zoom, bool& propria, int& acima) {
     propria = false; acima = 0;
     if (!IsWindow(h) || GetAncestor(h, GA_ROOT) != h || !IsWindowVisible(h) || IsIconic(h)) return false;
@@ -175,7 +301,10 @@ bool Elegivel(HWND h, RECT& bar, bool& zoom, bool& propria, int& acima) {
     for (auto c : { L"ArquivosJanela", L"ArquivosEscolher", L"AjustesJanela", L"MonitorAtividadeJanela", L"TerminalMacJanela", L"CalculadoraJanela",
                     L"NotasJanela", L"NotasRapidaJanela", L"MacJanelaBarra", L"Shell_TrayWnd", L"Windows.UI.Core.CoreWindow" })
         if (!wcscmp(cls, c)) return false;
-    if (GetPropW(h, L"MacJanela")) return false;  // já tratada pela DLL (fora do nativo)
+    if (GetPropW(h, L"MacJanela") && !GetPropW(h, L"MacJanelaLeve")) return false;  // já tratada pela DLL (fora do nativo/leve)
+    if (!OverlayAllowed(h,cls)) return false; // Mozilla native caption is safe; Propria still rejects its custom frame.
+    // Respect the in-process renderer's explicit content-overlap refusal.
+    if (GetPropW(h,L"MacJanelaRecusa")) return false;
     auto tentaPropria = [&] { propria = Propria(h, cls, st, bar, zoom, acima); return propria; };
     if (!wcscmp(cls, L"ApplicationFrameWindow")) return tentaPropria();  // apps da Loja: a moldura desenha a barra
     if ((st & WS_CAPTION) != WS_CAPTION) return tentaPropria();
@@ -188,11 +317,12 @@ bool Elegivel(HWND h, RECT& bar, bool& zoom, bool& propria, int& acima) {
     RECT f{};
     if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &f, sizeof(f)))) GetWindowRect(h, &f);
     if (f.right - f.left < (LONG)(140 * sc)) return false;
-    zoom = IsZoomed(h) != FALSE;
+    bool fsSpace = GetPropW(h, L"WacOS.SpaceFrame.v1") != nullptr || mesas::Managed(h);
+    zoom = (IsZoomed(h) != FALSE) || fsSpace;
     if (zoom) {
         MONITORINFO mi{ sizeof(mi) };
         GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
-        bar = { std::max(f.left, mi.rcMonitor.left), tb.rcTitleBar.top, std::min(f.right, mi.rcMonitor.right), tb.rcTitleBar.bottom };
+        bar = { std::max(f.left, mi.rcMonitor.left), fsSpace ? std::min(f.top, tb.rcTitleBar.top) : tb.rcTitleBar.top, std::min(f.right, mi.rcMonitor.right), tb.rcTitleBar.bottom };
     } else bar = { f.left, std::min(f.top, tb.rcTitleBar.top), f.right, tb.rcTitleBar.bottom };
     return bar.bottom - bar.top >= (LONG)(16 * sc);
 }
@@ -234,7 +364,7 @@ void Pintar(Info& in) {
         float W = w / sc, HT = h / sc;
         float H = HT;
         // fundo: a cor da barra, com os cantos de cima arredondados como os da janela (ampliada: retos)
-        float R = in.zoom ? 0.f : in.raio ? in.raio / sc : 8.f;
+        float R=ggframe::CaptionCorner(in.theme,in.zoom,W,HT,in.raio?in.raio/sc:0.f);
         ID2D1PathGeometry* g = nullptr;
         g_d2d->CreatePathGeometry(&g);
         ID2D1GeometrySink* sk = nullptr;
@@ -290,9 +420,11 @@ void Pintar(Info& in) {
         }
         // os três botões
         static const D2D1_COLOR_F on_c[3] = { D2D1::ColorF(1.0f, 0.373f, 0.341f), D2D1::ColorF(0.996f, 0.737f, 0.18f), D2D1::ColorF(0.157f, 0.784f, 0.251f) }; const D2D1_COLOR_F* on = semaforo::Pick(on_c, semaforo::FILL);
-        bool can[3] = { true, (in.estilo & WS_MINIMIZEBOX) != 0, (in.estilo & WS_MAXIMIZEBOX) != 0 };
+        bool can[3] = { true, !in.fsSpace && ((in.estilo & WS_MINIMIZEBOX) != 0), in.fsSpace || ((in.estilo & WS_MAXIMIZEBOX) != 0) };
+        auto geometry=ggframe::Get(in.theme,false,false,false,in.propria);
+        float LR=geometry.radius;
         for (int k = 0; k < 3; k++) {
-            D2D1_POINT_2F c{ LX0 + k * LPITCH, H / 2 };
+            D2D1_POINT_2F c{ ggframe::Center(geometry,k), H / 2 };
             bool lit = (in.ativa || in.hover) && can[k];
             D2D1_COLOR_F col = lit ? on[k] : (escura ? D2D1::ColorF(1, 1, 1, 0.22f) : D2D1::ColorF(0, 0, 0, 0.18f));
             if (lit && in.press == k) { col.r *= 0.78f; col.g *= 0.78f; col.b *= 0.78f; }
@@ -315,12 +447,22 @@ void Pintar(Info& in) {
                 ID2D1PathGeometry* tg = nullptr; ID2D1GeometrySink* ts = nullptr;
                 g_d2d->CreatePathGeometry(&tg);
                 if (tg && SUCCEEDED(tg->Open(&ts))) {
-                    ts->BeginFigure({ c.x - q, c.y - q }, D2D1_FIGURE_BEGIN_FILLED);
-                    ts->AddLine({ c.x - q + cat, c.y - q }); ts->AddLine({ c.x - q, c.y - q + cat });
-                    ts->EndFigure(D2D1_FIGURE_END_CLOSED);
-                    ts->BeginFigure({ c.x + q, c.y + q }, D2D1_FIGURE_BEGIN_FILLED);
-                    ts->AddLine({ c.x + q - cat, c.y + q }); ts->AddLine({ c.x + q, c.y + q - cat });
-                    ts->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    if (in.fsSpace) {
+                        float o = 0.6f, ic = 3.6f;
+                        ts->BeginFigure({ c.x - o, c.y - o }, D2D1_FIGURE_BEGIN_FILLED);
+                        ts->AddLine({ c.x - o - ic, c.y - o }); ts->AddLine({ c.x - o, c.y - o - ic });
+                        ts->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        ts->BeginFigure({ c.x + o, c.y + o }, D2D1_FIGURE_BEGIN_FILLED);
+                        ts->AddLine({ c.x + o + ic, c.y + o }); ts->AddLine({ c.x + o, c.y + o + ic });
+                        ts->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    } else {
+                        ts->BeginFigure({ c.x - q, c.y - q }, D2D1_FIGURE_BEGIN_FILLED);
+                        ts->AddLine({ c.x - q + cat, c.y - q }); ts->AddLine({ c.x - q, c.y - q + cat });
+                        ts->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        ts->BeginFigure({ c.x + q, c.y + q }, D2D1_FIGURE_BEGIN_FILLED);
+                        ts->AddLine({ c.x + q - cat, c.y + q }); ts->AddLine({ c.x + q, c.y + q - cat });
+                        ts->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    }
                     ts->Close(); ts->Release();
                     rt->FillGeometry(tg, b);
                 }
@@ -479,6 +621,12 @@ void ConferirLinhaChrome(Info& in) {
     }
 }
 
+static int CropX(const Info& in, float sc, int w, int h) {
+    float cornerR = in.zoom ? 0.f : ggframe::CaptionCorner(in.theme, in.zoom, w / sc, h / sc, in.raio ? in.raio / sc : 0.f);
+    int minCornerCrop = in.zoom ? 0 : (int)std::ceil((cornerR - std::sqrt(std::max(0.f, cornerR * cornerR - (cornerR - 1.f) * (cornerR - 1.f))) + 1.f) * sc);
+    return std::max((int)std::lround(in.corte * sc), minCornerCrop);
+}
+
 void Miniatura(Info& in) {
     bool quer = in.propria && in.acima && IsWindowVisible(in.faixa);
     if (!quer) { if (in.mini) { DwmUnregisterThumbnail(in.mini); in.mini = nullptr; in.miniSrc = in.miniDst = RECT{}; } if (in.mini2) { DwmUnregisterThumbnail(in.mini2); in.mini2 = nullptr; } if (in.mini3) { DwmUnregisterThumbnail(in.mini3); in.mini3 = nullptr; } return; }
@@ -489,10 +637,13 @@ void Miniatura(Info& in) {
     int pl = (int)std::lround(PATCH_L * sc), pr = (int)std::lround(in.direita * sc);
     // a cópia começa 8 pt para dentro: sem a borda clara e o canto arredondado da janela (apareciam como um risco
     // vertical logo depois das bolinhas)
-    int c = (int)std::lround(in.corte * sc);
-    RECT src{ in.r.left - wr.left + c, in.r.top - wr.top, in.r.right - wr.left - pr, in.r.bottom - wr.top };
-    src.top += 1;
-    RECT dst{ pl, 1, pl + (w - pr - c), h };
+    float cornerR = in.zoom ? 0.f : ggframe::CaptionCorner(in.theme, in.zoom, w / sc, h / sc, in.raio ? in.raio / sc : 0.f);
+    int c = CropX(in, sc, w, h);
+    // Keep the shifted thumbnail cleanly inside the right rounded corner so it never clips over the Tahoe arc.
+    int rightSafe = in.zoom ? 0 : (int)std::lround(cornerR * 0.45f * sc);
+    int copyW = std::max(0, std::min(w - pr - c, w - pl - rightSafe));
+    RECT src{ in.r.left - wr.left + c, in.r.top - wr.top + 1, in.r.left - wr.left + c + copyW, in.r.bottom - wr.top };
+    RECT dst{ pl, 1, pl + copyW, h };
     if (in.corte > 20) {
         if (!in.mini3 && FAILED(DwmRegisterThumbnail(in.faixa, in.alvo, &in.mini3))) in.mini3 = nullptr;
         if (in.mini3) {
@@ -535,8 +686,8 @@ void Miniatura(Info& in) {
 bool PontoReal(const Info& in, POINT p, POINT& tela) {
     if (!in.propria || !in.acima) return false;
     float sc = Sc(in.alvo);
-    int pl = (int)std::lround(PATCH_L * sc), pr = (int)std::lround(in.direita * sc), w = in.r.right - in.r.left;
-    int c = (int)std::lround(in.corte * sc);
+    int pl = (int)std::lround(PATCH_L * sc), pr = (int)std::lround(in.direita * sc), w = in.r.right - in.r.left, h = in.r.bottom - in.r.top;
+    int c = CropX(in, sc, w, h);
     if (in.corte > 20) {  // a setinha do Chrome, na ponta direita
         int b8 = (int)std::lround(8 * sc), m = (int)std::lround(7 * sc), x0 = w - m - (c - b8);
         if (p.x >= x0 && p.x < w - m) { tela = { in.r.left + b8 + (p.x - x0), in.r.top + p.y }; return true; }
@@ -788,6 +939,7 @@ void LerCor(Info& in) {
     }
 }
 
+void RestoreCornerOnly(HWND h);
 void Atualizar(HWND alvo) {
     auto it = g_j.find(alvo);
     RECT bar{}; bool zoom = false;
@@ -795,12 +947,14 @@ void Atualizar(HWND alvo) {
     bool ok = Elegivel(alvo, bar, zoom, propria, acima);
     if (!ok) {
         if (it != g_j.end()) {
+            RestoreOverlayCorner(it->second);
             if (!IsWindow(alvo)) { if (it->second.mini) DwmUnregisterThumbnail(it->second.mini); if (it->second.cantos) DestroyWindow(it->second.cantos); DestroyWindow(it->second.faixa); g_j.erase(it); }
             else if (IsWindowVisible(it->second.faixa)) { ShowWindow(it->second.faixa, SW_HIDE); Miniatura(it->second); Cantos(it->second); }
         }
         return;
     }
     if (it == g_j.end()) {
+        RestoreCornerOnly(alvo);
         Info in;
         in.alvo = alvo;
         in.faixa = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, CLS, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, shell::inst, nullptr);
@@ -822,15 +976,22 @@ void Atualizar(HWND alvo) {
             if (b && (!_wcsicmp(b + 1, L"Discord.exe") || !_wcsicmp(b + 1, L"DiscordPTB.exe") || !_wcsicmp(b + 1, L"DiscordCanary.exe"))) in.direita = 114;
             if (b && !_wcsicmp(b + 1, L"chrome.exe") && shell::Setting(L"barras_chrome_seta", L"direita") != L"esquerda") { in.corte = 36; in.chrome = true; in.linhaEm = (GetTickCount() + 700) | 1; }  // o botão ocupa de 8 a 36 pt; a aba (com a curva dela) começa em 36
         }
+        if(GetWindow(in.faixa,GW_OWNER)!=alvo){DestroyWindow(in.faixa);return;}
+        Log(L"barras: external fallback %ls",propria?L"custom title bar":L"standard title bar");
         it = g_j.emplace(alvo, std::move(in)).first;
     }
     Info& in = it->second;
+    SyncOverlayCorner(in);
+    if(in.theme!=FrameTheme()){in.theme=FrameTheme();in.sujo=true;}
+    if(in.leo!=liquid::Leopard()){in.leo=liquid::Leopard();in.sujo=true;}
     wchar_t t[256] = {}; InternalGetWindowText(alvo, t, 256);
     LONG st = GetWindowLongW(alvo, GWL_STYLE);
     bool ativa = Ativa(alvo);
     if (in.titulo != t) { in.titulo = t; in.sujo = true; }
     if (in.estilo != st) { in.estilo = st; in.sujo = true; }
     if (in.ativa != ativa) { in.ativa = ativa; in.sujo = true; }
+    bool fsSpace = GetPropW(alvo, L"WacOS.SpaceFrame.v1") != nullptr || mesas::Managed(alvo);
+    if (in.fsSpace != fsSpace) { in.fsSpace = fsSpace; in.sujo = true; }
     if (in.zoom != zoom) { in.zoom = zoom; in.sujo = true; if (in.chrome) in.linhaEm = (GetTickCount() + 400) | 1; }
     if (in.propria != propria) { in.propria = propria; in.cor = in.lida = CLR_INVALID; in.sujo = true; }
     if (in.acima != acima) { in.acima = acima; in.sujo = true; }
@@ -838,7 +999,8 @@ void Atualizar(HWND alvo) {
     bool tamanho = bar.right - bar.left != in.pintado.cx || bar.bottom - bar.top != in.pintado.cy;
     in.r = bar;
     {   // recorte da DLL: raio e a parte visível da janela (área do programa), para os cantos de baixo
-        int raio = in.zoom ? 0 : (int)(INT_PTR)GetPropW(alvo, L"MacJanelaCanto");
+        int raio = in.zoom || GetPropW(alvo,L"MacJanelaLeve") ? 0 : (int)(INT_PTR)GetPropW(alvo,L"MacJanelaCanto");
+        if(raio<=2)raio=0;  // light-mode property values 1/2 are color flags, not pixel radii
         if (raio != in.raio) { in.raio = raio; in.sujo = true; }
         RECT wr{}; GetWindowRect(alvo, &wr);
         int bi = std::max(0, (int)(INT_PTR)GetPropW(alvo, L"MacJanelaCantoB") - 1);  // borda invisível (a DLL mediu)
@@ -859,8 +1021,43 @@ void Todas() {
     for (auto& [h, in] : g_j) { LerCor(in); if (in.sujo && IsWindowVisible(in.faixa)) Pintar(in); }
 }
 
-void Varrer() {  // janelas que já estavam abertas
-    EnumWindows([](HWND h, LPARAM) -> BOOL { Atualizar(h); return TRUE; }, 0);
+// Independent native DWM corner fallback. No clipping or synthetic input
+// for GPU/custom-client windows. Own only an attribute we actually change.
+struct CornerState {DWORD pid,original,applied;};
+std::map<HWND,CornerState> cornerOnly;
+void RestoreCornerOnly(HWND h){
+ auto it=cornerOnly.find(h);if(it==cornerOnly.end())return;
+ DWORD pid=0,cur=0;GetWindowThreadProcessId(h,&pid);
+ if(pid==it->second.pid&&IsWindow(h)&&!GetPropW(h,L"MacJanela")&&!GetPropW(h,L"MacJanelaLeve")&&
+   SUCCEEDED(DwmGetWindowAttribute(h,33,&cur,sizeof(cur)))&&cur==it->second.applied)
+   DwmSetWindowAttribute(h,33,&it->second.original,sizeof(cur));
+ cornerOnly.erase(it);
+}
+void CornerOnly(HWND h){
+ auto drop=[&]{RestoreCornerOnly(h);};
+ if(!IsWindow(h)||!IsWindowVisible(h)||IsIconic(h)||IsZoomed(h)||IsHungAppWindow(h)||GetAncestor(h,GA_ROOT)!=h||
+    GetPropW(h,L"MacJanela")||GetPropW(h,L"MacJanelaLeve")||(g_j.count(h)&&IsWindowVisible(g_j.at(h).faixa))||GetWindow(h,GW_OWNER)){drop();return;}
+ LONG st=GetWindowLongW(h,GWL_STYLE),ex=GetWindowLongW(h,GWL_EXSTYLE);
+ if(!(st&WS_THICKFRAME)||(st&WS_CHILD)||(ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED|WS_EX_TOPMOST))){drop();return;}
+ DWORD cloak=0;DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloak,sizeof(cloak));if(cloak){drop();return;}
+ wchar_t cls[128]{};GetClassNameW(h,cls,128);
+ if(!OverlayAllowed(h,cls)){drop();return;}
+ RECT f{};if(FAILED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&f,sizeof(f)))){drop();return;}
+ MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&mi)){drop();return;}
+ float sc=Sc(h);
+ if(f.right-f.left<300*sc||f.bottom-f.top<200*sc||
+   (f.left<=mi.rcMonitor.left&&f.top<=mi.rcMonitor.top&&f.right>=mi.rcMonitor.right&&f.bottom>=mi.rcMonitor.bottom)){drop();return;}
+ DWORD pid=0,now=0;GetWindowThreadProcessId(h,&pid);
+ if(FAILED(DwmGetWindowAttribute(h,33,&now,sizeof(now))))return;
+ auto it=cornerOnly.find(h);if(it!=cornerOnly.end()&&(it->second.pid!=pid||now!=it->second.applied)){cornerOnly.erase(it);it=cornerOnly.end();}
+ DWORD want=ggframe::DwmPreference(FrameTheme());
+ if(now==want)return;
+ DWORD original=it==cornerOnly.end()?now:it->second.original;
+ if(SUCCEEDED(DwmSetWindowAttribute(h,33,&want,sizeof(want))))cornerOnly[h]={pid,original,want};
+}
+void Varrer() {
+    EnumWindows([](HWND h, LPARAM) -> BOOL { Atualizar(h);CornerOnly(h);return TRUE; }, 0);
+    for(auto it=cornerOnly.begin();it!=cornerOnly.end();)if(!IsWindow(it->first))it=cornerOnly.erase(it);else ++it;
 }
 
 HWND g_seguir;          // janela sendo movida/redimensionada agora (a faixa segue quadro a quadro)
@@ -922,6 +1119,13 @@ void Arrastar(Info& in) {
         if (std::abs(dx) + std::abs(dy) < 4) return;  // clique parado não move
         if (g_arr.borda != HTCAPTION) g_arr.modo = 3;
         else {
+            if (in.fsSpace) {
+                SetForegroundWindow(in.alvo);
+                mesas::QueueZoom(in.alvo);
+                g_arr = Arrasto{};
+                if (GetCapture() == in.faixa) ReleaseCapture();
+                return;
+            }
             if (IsZoomed(in.alvo)) {  // ampliada: volta ao tamanho normal, com o cursor no mesmo ponto da barra
                 float ratio = (g_arr.ini.x - in.r.left) / (float)std::max<LONG>(in.r.right - in.r.left, 1);
                 int offY = g_arr.ini.y - in.r.top;
@@ -961,15 +1165,12 @@ void Arrastar(Info& in) {
 int BotaoEm(const Info& in, POINT p) {  // p em px da faixa
     float sc = Sc(in.alvo);
     float x = p.x / sc, y = p.y / sc, H = (in.r.bottom - in.r.top) / sc;
-    for (int k = 0; k < 3; k++) {
-        float dx = x - (LX0 + k * LPITCH), dy = y - H / 2;
-        if (dx * dx + dy * dy <= (LR + 2) * (LR + 2)) return k;
-    }
-    return -1;
+    return ggframe::Hit(ggframe::Get(in.theme,false,false,false,in.propria),x,y,H/2);
 }
 bool SobreBotoes(const Info& in, POINT p) {
     float sc = Sc(in.alvo);
-    return p.x / sc >= LX0 - LR - 6 && p.x / sc <= LX0 + 2 * LPITCH + LR + 6;
+    auto m=ggframe::Get(in.theme,false,false,false,in.propria);
+    return p.x / sc >= m.first-m.radius-6 && p.x / sc <= ggframe::Center(m,2)+m.radius+6;
 }
 // borda de cima (redimensionar): o que a barra do Windows responderia ali
 int Borda(const Info& in, POINT p) {
@@ -1070,6 +1271,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         SetForegroundWindow(alvo);
         if (m == WM_LBUTTONDBLCLK) {  // duplo clique na barra: ampliar / voltar
+            if (in.fsSpace) { mesas::QueueZoom(alvo); return 0; }
             if (in.estilo & WS_MAXIMIZEBOX) PostMessageW(alvo, WM_SYSCOMMAND, IsZoomed(alvo) ? SC_RESTORE : SC_MAXIMIZE, 0);
             return 0;
         }
@@ -1134,10 +1336,10 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (GetCapture() == h) ReleaseCapture();
         in.press = -1;
         if (was >= 0) {
-            bool can[3] = { true, (in.estilo & WS_MINIMIZEBOX) != 0, (in.estilo & WS_MAXIMIZEBOX) != 0 };
+            bool can[3] = { true, !in.fsSpace && ((in.estilo & WS_MINIMIZEBOX) != 0), in.fsSpace || ((in.estilo & WS_MAXIMIZEBOX) != 0) };
             if (BotaoEm(in, p) == was && can[was] && !IsHungAppWindow(alvo)) {
                 WPARAM cmd = was == 0 ? SC_CLOSE : was == 1 ? SC_MINIMIZE : (IsZoomed(alvo) ? SC_RESTORE : SC_MAXIMIZE);
-                if (was == 2) SetForegroundWindow(alvo);
+                if (was == 2) {SetForegroundWindow(alvo);if(mesas::QueueZoom(alvo)||in.fsSpace){Atualizar(alvo);return 0;}}
                 if (was == 0) {  // fechar animado: a foto da janela (com a nossa barra) encolhe e some; quem anima é a thread do Shell
                     static UINT jFechar = RegisterWindowMessageW(L"ShellJanelaFechar");
                     HWND msg = FindWindowExW(nullptr, nullptr, L"ShellMensagens", nullptr);
@@ -1148,6 +1350,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                         SendMessageTimeoutW(msg, jFechar, (WPARAM)alvo, (LPARAM)(in.propria ? 0 : (0x1000000 | (1 << 25) | (cor & 0xFFFFFF))), SMTO_ABORTIFHUNG, 400, &r) && r)
                         ShowWindow(in.faixa, SW_HIDE);  // a faixa some com a janela (se o programa não fechar, ela volta no próximo relógio)
                 }
+                if(was==1)genio::PrepareMinimize(alvo);
                 PostMessageW(alvo, WM_SYSCOMMAND, cmd, 0);
             }
             if (g_j.count(alvo)) Pintar(in);
@@ -1264,8 +1467,9 @@ void Thread() {
     }
     KillTimer(nullptr, rapido); KillTimer(nullptr, lento); KillTimer(nullptr, fino);
     for (auto& e : g_ev) if (e) { UnhookWinEvent(e); e = nullptr; }
-    for (auto& [h, in] : g_j) { if (in.cantos) DestroyWindow(in.cantos); DestroyWindow(in.faixa); }
+    for (auto& [h, in] : g_j) { RestoreOverlayCorner(in); if (in.cantos) DestroyWindow(in.cantos); DestroyWindow(in.faixa); }
     g_j.clear();
+    while(!cornerOnly.empty())RestoreCornerOnly(cornerOnly.begin()->first);
     CoUninitialize();
     g_rodando = false;
 }
@@ -1273,7 +1477,7 @@ void Thread() {
 }  // namespace
 
 void barras::Start() {
-    if (!shell::nativo || g_rodando) return;
+    if (g_rodando) return;
     if (shell::Setting(L"janelas_mac", L"1") == L"0" || GetFileAttributesW(L"C:\\Users\\Public\\MacTitulo-desligado.txt") != INVALID_FILE_ATTRIBUTES) {
         Log(L"barras: desligada (janelas_mac=0 ou MacTitulo-desligado.txt)");
         return;

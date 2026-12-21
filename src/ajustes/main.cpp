@@ -1,6 +1,7 @@
-﻿// Ajustes do Sistema: janela, barra lateral, barra de ferramentas, grupos e controles no visual do
+// Ajustes do Sistema: janela, barra lateral, barra de ferramentas, grupos e controles no visual do
 // macOS Sequoia. As medidas vêm de capturas do Ajustes do Sequoia (janela de 715 pt de largura).
 #include "ajustes.h"
+#include "../comum/bidi-local.h"
 #include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include "../menu/context_menu.h"
 #include "../comum/simbolos.h"
@@ -309,7 +310,7 @@ void aj::Push(const std::wstring& title, Builder b) {
 void aj::Text(Ctx& c, const std::wstring& s, D2D1_RECT_F r, IDWriteTextFormat* tf, D2D1_COLOR_F col) {
     c.br->SetColor(col);
     std::wstring t = Tr(s);  // todo texto das páginas passa por aqui: o idioma (Geral > Idioma) se aplica no desenho
-    c.dc->DrawTextW(t.c_str(), (UINT32)t.size(), tf, r, c.br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    bidi::Draw(gfx::dw,c.dc,t,tf,r,c.br,D2D1_DRAW_TEXT_OPTIONS_CLIP,true);
 }
 
 void aj::Tile(Ctx& c, D2D1_RECT_F r, wchar_t glyph, UINT32 color, const std::wstring& symbol) {
@@ -322,10 +323,11 @@ void aj::Tile(Ctx& c, D2D1_RECT_F r, wchar_t glyph, UINT32 color, const std::wst
         auto rr = D2D1::RoundedRect(r, w * 0.24f, w * 0.24f);
         D2D1_COLOR_F ink = D2D1::ColorF(1, 1, 1, 1);
         if (est == L"escuro") {
-            c.br->SetColor(D2D1::ColorF(0.17f, 0.17f, 0.18f, 1));
+            c.br->SetColor(D2D1::ColorF(0.20f, 0.205f, 0.225f, 1));
             c.dc->FillRoundedRectangle(rr, c.br);
+            vidro::Borda(c.dc, r, w * 0.24f, 1, true, 0.75f, false);
             ink = Rgb(color);
-            ink.r = std::min(1.f, ink.r * 1.15f + 0.08f); ink.g = std::min(1.f, ink.g * 1.15f + 0.08f); ink.b = std::min(1.f, ink.b * 1.15f + 0.08f);
+            ink.r = std::min(1.f, ink.r * 1.18f + 0.10f); ink.g = std::min(1.f, ink.g * 1.18f + 0.10f); ink.b = std::min(1.f, ink.b * 1.18f + 0.10f);
         } else {
             D2D1_COLOR_F acc = aj::Accent();
             if (est == L"tingido") c.br->SetColor(D2D1::ColorF(acc.r, acc.g, acc.b, c.dark ? 0.62f : 0.72f));
@@ -636,15 +638,40 @@ void Go(int delta) {
     Invalidate();
 }
 
+// Issue #292: a busca só olhava o nome do painel e umas palavras-chave; "gênio" não achava a opção do efeito. Agora
+// cada painel é montado uma vez (na primeira busca) e entram no texto procurado os títulos dos grupos, os rótulos, as
+// descrições e as opções de cada linha, no português do código e na língua do WacOS.
+std::vector<std::wstring> g_sideTexto;  // por item da barra lateral
+std::vector<bool> g_sideFeito;
+const std::wstring& TextoDoPainel(int i) {
+    auto& items = SidebarItems();
+    if (g_sideTexto.size() != items.size()) { g_sideTexto.assign(items.size(), std::wstring()); g_sideFeito.assign(items.size(), false); }
+    std::wstring& t = g_sideTexto[i];
+    if (!g_sideFeito[i]) { g_sideFeito[i] = true;
+        t.clear();
+        auto add = [&t](const std::wstring& s) { if (s.empty()) return; t += L' '; t += s; const wchar_t* tr = Tr(s.c_str()); if (s != tr) { t += L' '; t += tr; } };
+        try {
+            aj::Page pg = items[i].build();
+            for (auto& g : pg.groups) {
+                add(g.title); add(g.subtitle);
+                for (auto& r : g.rows) { add(r.label); add(r.detail); add(r.button); for (auto& o : r.options) add(o); }
+            }
+        } catch (...) {}
+        for (auto& ch : t) ch = towlower(ch);
+    }
+    return t;
+}
+
 void UpdateSideVisible() {
     g_sideVisible.clear();
     auto& items = SidebarItems();
     std::wstring q = g_search.text;
     for (auto& ch : q) ch = towlower(ch);
     for (int i = 0; i < (int)items.size(); i++) {
+        if(q.empty()&&items[i].group==8)continue; // nested pages remain searchable and deep-linkable
         if (items[i].id == L"conta") continue;  // é o cabeçalho da conta, no topo
         if (!q.empty()) {
-            std::wstring hay = items[i].name + L" " + Tr(items[i].name) + L" " + items[i].keywords;
+            std::wstring hay = items[i].name + L" " + Tr(items[i].name) + L" " + items[i].keywords + TextoDoPainel(i);
             for (auto& ch : hay) ch = towlower(ch);
             if (hay.find(q) == std::wstring::npos) continue;
         }
@@ -1103,20 +1130,41 @@ float SideRowsTop() { return ACCOUNT_Y + ACCOUNT_H + 10; }
 
 void DrawLights(aj::Ctx& c) {
     static const D2D1_COLOR_F on_c[3] = { D2D1::ColorF(1.0f, 0.373f, 0.341f), D2D1::ColorF(0.996f, 0.737f, 0.18f), D2D1::ColorF(0.157f, 0.784f, 0.251f) }; const D2D1_COLOR_F* on = semaforo::Pick(on_c, semaforo::FILL);
+    bool fsSpace = GetPropW(g_hwnd, L"WacOS.SpaceFrame.v1") != nullptr;
     for (int k = 0; k < 3; k++) {
         D2D1_POINT_2F p{ 23 + k * 23.f, 25 };  // padrão do projeto: 14 pt, 23 entre centros
-        bool lit = g_winActive || g_hoverLights;
+        bool enabled = !(fsSpace && k == 1);
+        bool lit = (g_winActive || g_hoverLights) && enabled;
         c.br->SetColor(lit ? on[k] : (g_dark ? D2D1::ColorF(1, 1, 1, 0.18f) : D2D1::ColorF(0, 0, 0, 0.16f)));
         c.dc->FillEllipse(D2D1::Ellipse(p, 7, 7), c.br);
         semaforo::Gloss(c.dc, p, 7, c.br);
         c.br->SetColor(D2D1::ColorF(0, 0, 0, 0.14f));
         c.dc->DrawEllipse(D2D1::Ellipse(p, 6.75f, 6.75f), c.br, 0.5f);
-        g_hits.push_back({ H_LIGHT, D2D1::RectF(p.x - 9, p.y - 9, p.x + 9, p.y + 9), k });
-        if (!g_hoverLights) continue;
+        if (enabled) g_hits.push_back({ H_LIGHT, D2D1::RectF(p.x - 9, p.y - 9, p.x + 9, p.y + 9), k });
+        if (!g_hoverLights || !enabled) continue;
         c.br->SetColor(D2D1::ColorF(0, 0, 0, 0.55f));
         float a = 2.6f;
         if (k == 0) { Line(c.dc, c.br, p.x - a, p.y - a, p.x + a, p.y + a, 1.2f); Line(c.dc, c.br, p.x - a, p.y + a, p.x + a, p.y - a, 1.2f); }
         else if (k == 1) Line(c.dc, c.br, p.x - 3.2f, p.y, p.x + 3.2f, p.y, 1.3f);
+        else if (fsSpace) {
+            ID2D1Factory* fac = nullptr; c.dc->GetFactory(&fac);
+            if (fac) {
+                ID2D1PathGeometry* tg = nullptr; ID2D1GeometrySink* ts = nullptr;
+                if (SUCCEEDED(fac->CreatePathGeometry(&tg)) && SUCCEEDED(tg->Open(&ts))) {
+                    float o = 0.6f, ic = 3.6f;
+                    ts->BeginFigure({ p.x - o, p.y - o }, D2D1_FIGURE_BEGIN_FILLED);
+                    ts->AddLine({ p.x - o - ic, p.y - o }); ts->AddLine({ p.x - o, p.y - o - ic });
+                    ts->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    ts->BeginFigure({ p.x + o, p.y + o }, D2D1_FIGURE_BEGIN_FILLED);
+                    ts->AddLine({ p.x + o + ic, p.y + o }); ts->AddLine({ p.x + o, p.y + o + ic });
+                    ts->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    ts->Close(); ts->Release();
+                    c.dc->FillGeometry(tg, c.br);
+                }
+                if (tg) tg->Release();
+                fac->Release();
+            }
+        }
         else { Line(c.dc, c.br, p.x - 3.2f, p.y, p.x + 3.2f, p.y, 1.3f); Line(c.dc, c.br, p.x, p.y - 3.2f, p.x, p.y + 3.2f, 1.3f); }
     }
 }
@@ -1202,9 +1250,9 @@ void DrawSidebar(aj::Ctx& c, const Pal& pal, float H) {
         auto& it = items[i];
         if (g_search.text.empty() && lastGroup != -100 && it.group != lastGroup) y += SIDE_GAP;
         lastGroup = it.group;
-        D2D1_RECT_F rr = g_tahoe && !Golden() ? D2D1::RectF(13, y, SIDE_W - 8, y + SIDE_ROW) : D2D1::RectF(10, y, SIDE_W - 10, y + SIDE_ROW);
+        D2D1_RECT_F rr = D2D1::RectF(10, y, SIDE_W - 10, y + SIDE_ROW);
         bool sel = i == cur;
-        float selR = Golden() ? 8.f : g_tahoe ? 9.f : 6.f;
+        float selR = Golden() ? 8.f : g_tahoe ? 8.f : 6.f;
         if (sel && Leo()) {
             D2D1_RECT_F full = D2D1::RectF(0, rr.top, SIDE_W, rr.bottom);
             LeoFill(c.dc, full, 0, { { 0, g_winActive ? D2D1::ColorF(0.43f, 0.60f, 0.85f, 1) : D2D1::ColorF(0.68f, 0.68f, 0.70f, 1) },
@@ -1214,10 +1262,27 @@ void DrawSidebar(aj::Ctx& c, const Pal& pal, float H) {
         } else
         if (sel) { c.br->SetColor(pal.sideSel); c.dc->FillRoundedRectangle(D2D1::RoundedRect(rr, selR, selR), c.br); }
 
-        g_tileBare = true;
-        aj::Tile(c, D2D1::RectF(14, y + 4, 34, y + 24), it.glyph, it.color, SymbolFor(it.name));
         g_tileBare = false;
-        aj::Text(c, it.name, D2D1::RectF(42, y, SIDE_W - 14, y + SIDE_ROW), g_tfSide, sel ? pal.sideSelText : pal.text);
+        {
+            float iconSz = 22.f;
+            float ty = y + (SIDE_ROW - iconSz) / 2.f;
+            auto tile = D2D1::RectF(18.f, ty, 18.f + iconSz, ty + iconSz);
+            std::wstring est = g_tahoe ? aj::Setting(L"estilo_icones", L"padrao") : L"padrao";
+            if (est == L"escuro" && aj::Setting(L"estilo_escuro_auto", L"0") == L"1" && !g_dark) est = L"padrao";
+            bool adapted = (est == L"escuro" || est == L"transparente" || est == L"tingido");
+            ID2D1Bitmap* native = nullptr;
+            if (g_tahoe && !Golden() && !adapted) {
+                wchar_t exe[MAX_PATH]{};
+                if (GetModuleFileNameW(nullptr, exe, MAX_PATH)) {
+                    std::wstring base(exe);
+                    base = base.substr(0, base.find_last_of(L"\\/"));
+                    native = aj::BitmapFromFile(base + L"\\..\\icones\\settings-macos\\" + it.id + L".png", 128);
+                }
+            }
+            if (native) { D2D1_RECT_F nt = D2D1::RectF(tile.left - 2.2f, tile.top - 2.2f, tile.right + 2.2f, tile.bottom + 2.2f); c.dc->DrawBitmap(native, nt, 1, D2D1_INTERPOLATION_MODE_LINEAR); }
+            else aj::Tile(c, tile, it.glyph, it.color, SymbolFor(it.name));
+        }
+        aj::Text(c, it.name, D2D1::RectF(48, y, SIDE_W - 14, y + SIDE_ROW), g_tfSide, sel ? pal.sideSelText : pal.text);
         g_hits.push_back({ H_SIDE, rr, i });
         y += SIDE_ROW;
     }
@@ -1647,6 +1712,52 @@ void RenderLeopard() {
     gfx::End();
 }
 
+static aj::Popover g_popover;
+static bool g_popoverDrag = false;
+static D2D1_RECT_F PopoverRect(float& caretX) {
+    auto s = ClientDip();
+    float cx = (g_popover.anchor.left + g_popover.anchor.right) * 0.5f;
+    float l = std::clamp(cx - g_popover.w * 0.5f, 12.f, std::max(12.f, s.width - g_popover.w - 14.f));
+    float t = g_popover.anchor.bottom + 10.f;
+    if (t + g_popover.h > s.height - 12.f) t = std::max(12.f, s.height - g_popover.h - 12.f);
+    caretX = std::clamp(cx, l + 22.f, l + g_popover.w - 22.f);
+    return D2D1::RectF(l, t, l + g_popover.w, t + g_popover.h);
+}
+static void DrawPopover(aj::Ctx& c) {
+    if (!g_popover.open) return;
+    float caretX = 0;
+    D2D1_RECT_F r = PopoverRect(caretX);
+    const float rad = 16.f;
+    for (int i = 5; i >= 1; --i) {
+        float sp = i * 2.4f;
+        c.br->SetColor(D2D1::ColorF(0, 0, 0, g_dark ? 0.09f : 0.045f));
+        c.dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - sp * 0.6f, r.top - sp * 0.3f + 4.f, r.right + sp * 0.6f, r.bottom + sp + 4.f), rad + sp * 0.5f, rad + sp * 0.5f), c.br);
+    }
+    D2D1_COLOR_F bg = g_dark ? D2D1::ColorF(0.14f, 0.15f, 0.17f, 0.96f) : D2D1::ColorF(0.97f, 0.97f, 0.98f, 0.97f);
+    D2D1_COLOR_F rim = g_dark ? D2D1::ColorF(1, 1, 1, 0.18f) : D2D1::ColorF(0, 0, 0, 0.11f);
+    c.br->SetColor(bg);
+    c.dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), c.br);
+    c.br->SetColor(rim);
+    c.dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), rad - 0.5f, rad - 0.5f), c.br, 1.f);
+    ID2D1Factory* fac = nullptr; c.dc->GetFactory(&fac);
+    ID2D1PathGeometry* tri = nullptr; ID2D1GeometrySink* sink = nullptr;
+    if (fac && SUCCEEDED(fac->CreatePathGeometry(&tri)) && SUCCEEDED(tri->Open(&sink))) {
+        sink->BeginFigure({ caretX - 9.f, r.top + 1.f }, D2D1_FIGURE_BEGIN_FILLED);
+        sink->AddLine({ caretX, r.top - 7.f });
+        sink->AddLine({ caretX + 9.f, r.top + 1.f });
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        if (SUCCEEDED(sink->Close())) {
+            c.br->SetColor(bg);
+            c.dc->FillGeometry(tri, c.br);
+            c.br->SetColor(rim);
+            c.dc->DrawLine({ caretX - 9.f, r.top + 0.5f }, { caretX, r.top - 7.f }, c.br, 1.f);
+            c.dc->DrawLine({ caretX, r.top - 7.f }, { caretX + 9.f, r.top + 0.5f }, c.br, 1.f);
+        }
+    }
+    if (sink) sink->Release(); if (tri) tri->Release(); if (fac) fac->Release();
+    if (g_popover.draw) g_popover.draw(c, r);
+}
+
 // ================= Quadro
 void Render() {
     if (Leo()) { RenderLeopard(); return; }  // Mac OS X Leopard: as Preferências do Sistema do 10.5 (desenho próprio)
@@ -1804,7 +1915,13 @@ void Render() {
     if (!(Golden() && g_page.title == L"Geral"))  // macOS 27: a Geral não tem título na barra (tem o cartão grande)
         aj::Text(c, g_page.title, D2D1::RectF(SIDE_W + (g_tahoe ? 94 : 88), 0, s.width - 20, 50), g_tfTitle, pal.text);
 
-    if (g_tahoe && !Golden()) tahoe::Panel(dc, br, PanelRect(s.height), PanelR(), g_dark);  // Golden Gate: sem painel flutuante
+    if (g_tahoe && !Golden()) {
+        D2D1_RECT_F pr = PanelRect(s.height);
+        br->SetColor(g_dark ? D2D1::ColorF(0.155f, 0.158f, 0.170f, 0.99f) : D2D1::ColorF(0.95f, 0.95f, 0.96f, 0.99f));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(pr, PanelR(), PanelR()), br);
+        br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.08f) : D2D1::ColorF(0, 0, 0, 0.08f));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(pr.left + 0.5f, pr.top + 0.5f, pr.right - 0.5f, pr.bottom - 0.5f), PanelR(), PanelR()), br, 1.f);
+    }
     if (float maxS = MaxScroll(); maxS > 0 && (GetTickCount() < g_barraAte || g_barraHover || g_barraPega >= 0) && !g_sheet.open) {
         float top, h, by, bh;
         BarraGeo(maxS, top, h, by, bh);
@@ -1818,6 +1935,7 @@ void Render() {
         dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, by, x1, by + bh), rr, rr), br);
     }
     DrawSidebar(c, pal, s.height);
+    if (g_popover.open) DrawPopover(c);
     if (g_sheet.open) { g_hits.clear(); DrawSheet(c, pal); }
     if (winClip) { dc->PopLayer(); tahoe::WindowRim(dc, br, s, winR, g_dark); }
     br->Release();
@@ -1936,6 +2054,12 @@ void ApplyWindowTheme() {
     shadow::SetRadius(0);
     COLORREF border = g_dark ? RGB(88, 88, 92) : RGB(196, 196, 200);
     DwmSetWindowAttribute(g_hwnd, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof(border));
+    // issue #235: sem a cor de destaque do Windows no topo da barra lateral (ver o mesmo trecho no Finder)
+    COLORREF semBarra = 0xFFFFFFFE;  // DWMWA_COLOR_NONE
+    if (FAILED(DwmSetWindowAttribute(g_hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &semBarra, sizeof(semBarra)))) {
+        COLORREF lateral = g_dark ? RGB(0x2D, 0x2D, 0x2F) : RGB(0xE9, 0xE9, 0xEA);
+        DwmSetWindowAttribute(g_hwnd, 35, &lateral, sizeof(lateral));
+    }
     int backdrop = 3;  // DWMSBT_TRANSIENTWINDOW: acrílico do sistema na barra lateral
     DwmSetWindowAttribute(g_hwnd, 38 /*DWMWA_SYSTEMBACKDROP_TYPE*/, &backdrop, sizeof(backdrop));
 }
@@ -1954,7 +2078,7 @@ void Click(D2D1_POINT_2F p, bool right) {
     switch (h.kind) {
     case H_LIGHT:
         if (h.a == 0) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
-        else if (h.a == 1) ShowWindow(g_hwnd, SW_MINIMIZE);
+        else if (h.a == 1) { if (!GetPropW(g_hwnd, L"WacOS.SpaceFrame.v1")) ShowWindow(g_hwnd, SW_MINIMIZE); }
         else ampliacao::Alternar(g_hwnd);
         break;
     case H_BACK: Go(-1); break;
@@ -2048,6 +2172,40 @@ void LigaRelogio(HWND h) {
 }
 
 bool PedidoRenomear(const std::wstring& id);  // Renomear… do Dock e do Launchpad (mais abaixo)
+// Posição e tamanho da janela entre uma abertura e outra (issue #236): %APPDATA%\Shell\ajustes-janela.txt com
+// "x y largura altura" em px. Fora do ajustes.txt de propósito: o Shell relê tudo a cada gravação dele.
+static std::wstring JanelaArq() {
+    wchar_t ad[MAX_PATH] = {};
+    if (!GetEnvironmentVariableW(L"APPDATA", ad, MAX_PATH)) return L"";
+    return std::wstring(ad) + L"\\Shell\\ajustes-janela.txt";
+}
+static void GuardaJanela(HWND h) {
+    if (!h || IsZoomed(h) || IsIconic(h) || !IsWindowVisible(h)) return;
+    RECT r; if (!GetWindowRect(h, &r)) return;
+    std::wstring f = JanelaArq(); if (f.empty()) return;
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, f.c_str(), L"w") || !fp) return;
+    fwprintf(fp, L"%ld %ld %ld %ld\n", r.left, r.top, r.right - r.left, r.bottom - r.top);
+    fclose(fp);
+}
+// a guardada, se ainda cabe num monitor (o monitor pode ter saído) e não é menor que o mínimo
+static bool LeJanela(int& x, int& y, int& w, int& hh, float scale) {
+    std::wstring f = JanelaArq(); if (f.empty()) return false;
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, f.c_str(), L"r") || !fp) return false;
+    int a = 0, b = 0, c = 0, d = 0;
+    int n = fwscanf_s(fp, L"%d %d %d %d", &a, &b, &c, &d);
+    fclose(fp);
+    if (n != 4 || c < (int)(680 * scale) || d < (int)(420 * scale)) return false;
+    RECT r{ a, b, a + c, b + d }, inter;
+    HMONITOR mon = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+    MONITORINFO mi{ sizeof(mi) };
+    if (!mon || !GetMonitorInfoW(mon, &mi) || !IntersectRect(&inter, &r, &mi.rcWork)) return false;
+    if (inter.right - inter.left < 200 || inter.bottom - inter.top < 100) return false;  // quase toda fora da tela
+    x = a; y = std::max<int>(b, mi.rcWork.top); w = std::min<int>(c, mi.rcWork.right - mi.rcWork.left); hh = std::min<int>(d, mi.rcWork.bottom - mi.rcWork.top);
+    return true;
+}
+
 LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_QUADRO) {
         g_quadroPendente = false;
@@ -2118,6 +2276,11 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEMOVE: {
         D2D1_POINT_2F p = ToDip(GET_X_LPARAM(l), GET_Y_LPARAM(l));
+        if (g_popover.open && g_popoverDrag && (w & MK_LBUTTON)) {
+            float cx = 0; D2D1_RECT_F pr = PopoverRect(cx);
+            if (g_popover.input) g_popover.input(p, pr, true);
+            return 0;
+        }
         if (g_drag.g >= 0 && (w & MK_LBUTTON)) { SliderTo({ H_SLIDER, g_drag.track, g_drag.g, g_drag.r }, p.x); return 0; }
         if (g_barraPega >= 0) {
             if (!(w & MK_LBUTTON)) { g_barraPega = -1; ReleaseCapture(); Invalidate(); return 0; }
@@ -2146,6 +2309,16 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_LBUTTONDOWN: {
         SetFocus(h);
         D2D1_POINT_2F p = ToDip(GET_X_LPARAM(l), GET_Y_LPARAM(l));
+        if (g_popover.open) {
+            float cx = 0; D2D1_RECT_F pr = PopoverRect(cx);
+            if (p.x >= pr.left && p.x <= pr.right && p.y >= pr.top && p.y <= pr.bottom) {
+                g_popoverDrag = true; SetCapture(h);
+                if (g_popover.input) g_popover.input(p, pr, false);
+                return 0;
+            }
+            aj::ClosePopover();
+            return 0;
+        }
         if (NaBarra(p)) {
             float maxS = MaxScroll(), top, hh, by, bh;
             BarraGeo(maxS, top, hh, by, bh);
@@ -2157,6 +2330,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_LBUTTONUP:
+        if (g_popoverDrag) { g_popoverDrag = false; ReleaseCapture(); return 0; }
         if (g_barraPega >= 0) { g_barraPega = -1; ReleaseCapture(); Invalidate(); return 0; }
         if (g_drag.g >= 0) { g_drag.g = g_drag.r = -1; g_sliding = false; FlushSlide(); ReleaseCapture(); ShowPage(); Invalidate(); }
         return 0;
@@ -2185,7 +2359,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (w == T_REFRESH) {
             if (tahoe::Reload()) { g_tahoe = tahoe::On(); g_dark = ReadDark(); ApplyWindowTheme(); shadow::Update(); Invalidate(); }
-            if (!g_sheet.open && g_drag.g < 0 && !ctxmenu::IsOpen()) {
+            if (!g_sheet.open && g_drag.g < 0 && !ctxmenu::IsOpen() && !g_rol.on && std::fabs(g_scrollTarget - g_scroll) < 0.5f) {
                 bool d = ReadDark();
                 if (d != g_dark) { g_dark = d; ApplyWindowTheme(); }
                 LoadSettings();
@@ -2198,7 +2372,9 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             double dt = g_rol.on ? (now.QuadPart - g_rol.ult.QuadPart) * 1000.0 / Qpf() : 15.0;
             if (g_rol.on) g_rol.ult = now;
             float diff = g_scrollTarget - g_scroll;
-            if (std::fabs(diff) < 0.5f) g_scroll = g_scrollTarget; else g_scroll += diff * (float)(1.0 - std::pow(0.7, std::clamp(dt, 1.0, 60.0) / 15.0));
+            // issue #176: 30% do que falta a cada 15 ms levava ~200 ms para assentar e parecia atrasado; 45% assenta em
+            // ~70 ms (95%), ainda suave, mais perto da rolagem do Mac, que segue a roda quase na hora
+            if (std::fabs(diff) < 0.5f) g_scroll = g_scrollTarget; else g_scroll += diff * (float)(1.0 - std::pow(0.55, std::clamp(dt, 1.0, 60.0) / 15.0));
             if (g_scroll == g_scrollTarget && g_rol.on) {
                 double tot = (now.QuadPart - g_rol.ini.QuadPart) * 1000.0 / Qpf();
                 double q = g_rol.n ? g_rol.n : 1;
@@ -2217,6 +2393,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_KEYDOWN: {
         bool shift = GetKeyState(VK_SHIFT) < 0, ctrl = GetKeyState(VK_CONTROL) < 0;
+        if (g_popover.open && w == VK_ESCAPE) { aj::ClosePopover(); return 0; }
         if (g_sheet.open) {
             if (w == VK_ESCAPE) { CloseSheet(); return 0; }
             if (w == VK_RETURN) { auto f = g_sheet.ok; std::wstring t = g_sheet.field.text; CloseSheet(); if (f) f(t); return 0; }
@@ -2292,7 +2469,8 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         Invalidate();
         return 0;
     }
-    case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_EXITSIZEMOVE: GuardaJanela(h); break;
+    case WM_CLOSE: GuardaJanela(h); DestroyWindow(h); return 0;
     case WM_DESTROY: shadow::Destroy(); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -2375,6 +2553,17 @@ void aj::PopupBadge(Ctx& c, float cx, float cy) {
 }
 
 void aj::ButtonFace(Ctx& c, D2D1_RECT_F b, const std::wstring& label) { DrawButton(c, b, label, true); }
+void aj::RectButtonFace(Ctx& c, D2D1_RECT_F b, const std::wstring& label) {
+    float rad = 6.5f;
+    c.br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.11f) : D2D1::ColorF(0, 0, 0, 0.06f));
+    c.dc->FillRoundedRectangle(D2D1::RoundedRect(b, rad, rad), c.br);
+    c.br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.10f) : D2D1::ColorF(0, 0, 0, 0.06f));
+    c.dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(b.left + 0.5f, b.top + 0.5f, b.right - 0.5f, b.bottom - 0.5f), rad - 0.5f, rad - 0.5f), c.br, 1.f);
+    aj::Text(c, label, b, g_tfCenter, c.text);
+}
+
+void aj::OpenPopover(Popover p) { p.open = true; g_popover = std::move(p); g_popoverDrag = false; Invalidate(); }
+void aj::ClosePopover() { if (g_popover.open) { g_popover.open = false; g_popoverDrag = false; Invalidate(); } }
 
 // Pedido de senha (Wi-Fi) e parecidos: folha por cima do conteúdo, como no Mac.
 void AskText(const std::wstring& title, const std::wstring& message, const std::wstring& okLabel, bool password,
@@ -2439,6 +2628,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     const bool th0 = tahoe::On(), gg0 = th0 && tahoe::Golden();  // Tahoe: 801 × 625 (guia, seção 43); macOS 27: 740 × 690 (captura)
     int ww = (int)((gg0 ? 740 : th0 ? 801 : 715) * g_scale), wh = (int)(std::min(gg0 ? 690.f : th0 ? 625.f : 640.f, (wa.bottom - wa.top) / g_scale - 60) * g_scale);
     int wx = wa.left + (wa.right - wa.left - ww) / 2, wy = wa.top + (wa.bottom - wa.top - wh) / 2 - (int)(20 * g_scale);
+    if (LeJanela(wx, wy, ww, wh, g_scale)) wa.top = std::min<LONG>(wa.top, wy);  // como estava ao fechar (issue #236)
     g_hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, TrPick(L"Ajustes do Sistema", L"System Settings"), WS_OVERLAPPEDWINDOW,
                              wx, std::max<int>(wy, wa.top), ww, wh, nullptr, nullptr, hi, nullptr);
     ampliacao::Janela(g_hwnd);  // abrir e fechar animados (o Shell anima)

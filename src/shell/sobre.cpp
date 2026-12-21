@@ -23,7 +23,7 @@ const float W = 280;
 // Mac OS X Leopard (About This Mac do 10.5): 280 × 384, janela cinza 232 com a barra de 22, maçã prateada, "Mac OS X",
 // a versão, "Atualização de Software…", Processador / Memória / Disco de Inicialização, "Mais Informações…" e o rodapé
 #define LEO (liquid::Leopard())
-#define H (LEO ? 384.f : GG ? 487.f : 474.f)
+#define H (LEO ? 384.f : GG ? 487.f : (liquid::On()&&ModoPC()) ? 525.f : 474.f)
 const float LIGHT_PITCH = 23, LIGHT_R = 7;  // padrão do projeto (o do Monitor de Atividade)
 // Tahoe (guia macOS26-Theme-Reference, seção 9.1): janela só com título = cantos de 16 e o 1º botão em x 9, y 9
 // (centro 16, 16); Sequoia: cantos de 10, centro em 19, 14
@@ -36,11 +36,11 @@ const float YEAR_CY = 262;
 #define ROW0_CY (GG ? 285.5f : 295.7f)
 #define ROW_PITCH (GG ? 16.f : 15.2f)
 const float COL_SPLIT = 119, COL_GAP = 10;
-#define BTN_TOP (GG ? 376.5f : 370.4f)
+#define BTN_TOP (GG ? 376.5f : (liquid::On()&&ModoPC()) ? 421.4f : 370.4f)
 #define BTN_H (GG ? 24.f : 20.f)
-#define REG_CY (GG ? 422.f : 411.f)
-#define TM_CY (GG ? 437.f : 425.f)
-#define RIGHTS_CY (GG ? 451.f : 439.4f)
+#define REG_CY (GG ? 422.f : (liquid::On()&&ModoPC()) ? 462.f : 411.f)
+#define TM_CY (GG ? 437.f : (liquid::On()&&ModoPC()) ? 476.f : 425.f)
+#define RIGHTS_CY (GG ? 451.f : (liquid::On()&&ModoPC()) ? 490.4f : 439.4f)
 
 HWND g_wnd, g_back;
 bool g_glass, g_active;
@@ -149,7 +149,7 @@ std::wstring Serial() {
 }
 
 void Text(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const std::wstring& s, float size, DWRITE_FONT_WEIGHT wgt,
-          DWRITE_TEXT_ALIGNMENT al, D2D1_RECT_F r, D2D1_COLOR_F c, bool underline = false, bool display = false) {
+          DWRITE_TEXT_ALIGNMENT al, D2D1_RECT_F r, D2D1_COLOR_F c, bool underline = false, bool display = false, bool wrap = false) {
     IDWriteTextFormat* tf = nullptr;
     if (display) {  // nome grande: SF Pro Display (mais justa que a Text nos tamanhos grandes)
         if (SUCCEEDED(cjk::Format(ui::dw, L"SF Pro Display", nullptr, wgt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf)))
@@ -157,7 +157,7 @@ void Text(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const std::wstring& 
     } else tf = ui::Format(size, wgt, false, al);
     if (!tf) return;
     tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    tf->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
     // texto mais largo que o espaço (nomes de placa de vídeo, processador...): corta com "…"
     IDWriteInlineObject* dots = nullptr;
     if (SUCCEEDED(ui::dw->CreateEllipsisTrimmingSign(tf, &dots))) {
@@ -323,8 +323,9 @@ void Paint() {
         if (g_glass) backdrop::Fade(g_back, mo.fade, mo.scale, wpx / 2.f, hpx / 2.f);
         return;
     }
-    if (!g_glass) {
-        br->SetColor(dark ? D2D1::ColorF(0.145f, 0.145f, 0.15f) : D2D1::ColorF(0.93f, 0.93f, 0.94f));
+    if (!g_glass || (liquid::On()&&!GG)) {
+        // Tahoe utility panel must not inherit the clear-glass user tint setting.
+        br->SetColor(dark ? D2D1::ColorF(0.145f, 0.145f, 0.15f) : D2D1::ColorF(liquid::On()&&!GG?.95f:.93f, liquid::On()&&!GG?.95f:.93f, liquid::On()&&!GG?.96f:.94f));
         dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, W, H), RADIUS, RADIUS), br);
     }
     // borda: linha clara por dentro (escuro) / escura (claro)
@@ -404,16 +405,38 @@ void Paint() {
         rows[1][0] = Tr(L"Gráficos");    rows[1][1] = info.gpu;
         rows[2][0] = Tr(L"Memória");     rows[2][1] = info.ram;
         rows[3][0] = Tr(L"Nome");        rows[3][1] = info.nome;
-        rows[4][0] = L"Windows";         rows[4][1] = info.windows.substr(info.windows.find(L"Windows ") == 0 ? 8 : 0);
-        nrows = 5;
+        nrows = 4;
+        if (shell::Setting(L"ocultar_windows", L"0") != L"1") {  // Experimental > "Ocultar menções ao Windows" (issue #159)
+            rows[4][0] = L"Windows";     rows[4][1] = info.windows.substr(info.windows.find(L"Windows ") == 0 ? 8 : 0);
+            nrows = 5;
+        }
     }
     float row0 = ROW0_CY + (pc && GG ? 6.f : 0.f);  // macOS 27: abaixo da linha do fabricante
     float split = pc ? 96.f : COL_SPLIT;  // este PC: nomes de processador e placa de vídeo mais longos
+    const bool tahoe=liquid::On()&&!GG;
+    float nextY=row0-8;
     for (int i = 0; i < nrows; i++) {
         float cy = row0 + i * ROW_PITCH;
+        float rowH=16;
+        if(pc&&tahoe){
+            // Keep all hardware rows within the information area, expanding long values
+            // only as far as the existing More Info button permits.
+            const float available=BTN_TOP-6-nextY-(nrows-i-1)*ROW_PITCH;
+            IDWriteTextFormat* fmt=ui::Format(11,DWRITE_FONT_WEIGHT_NORMAL);
+            if(fmt){
+                fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                IDWriteTextLayout* lay=nullptr;
+                if(SUCCEEDED(ui::dw->CreateTextLayout(rows[i][1].c_str(),(UINT32)rows[i][1].size(),fmt,W-8-split-COL_GAP,80,&lay))){
+                    DWRITE_TEXT_METRICS m{};if(SUCCEEDED(lay->GetMetrics(&m)))rowH=std::max(16.f,std::min(m.height+2,std::max(16.f,available)));
+                    lay->Release();
+                }
+                fmt->Release();
+            }
+            cy=nextY+8;nextY+=rowH;
+        }
         Text(dc, br, rows[i][0], 11, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, D2D1::RectF(0, cy - 8, split, cy + 8), text);
-        Text(dc, br, rows[i][1], 11, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(split + COL_GAP, cy - 8, W - 8, cy + 8),
-             dark ? D2D1::ColorF(1, 1, 1, 0.80f) : D2D1::ColorF(0, 0, 0, 0.75f));
+        Text(dc, br, rows[i][1], 11, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(split + COL_GAP, cy - 8, W - 8, cy - 8 + rowH),
+             dark ? D2D1::ColorF(1, 1, 1, 0.80f) : D2D1::ColorF(0, 0, 0, 0.75f),false,false,pc&&tahoe);
     }
 
     // botão "Mais Informações…": cinza translúcido, largura do texto
@@ -448,7 +471,7 @@ void Paint() {
     // vidro fosco de janela do Mac: bem desfocado mesmo com a "Transparência do vidro" no mínimo (antes dava
     // para ler o que estava atrás); a cor do papel de parede passa, o desenho não
     if (g_glass) backdrop::SetPieces(g_back, (float)wpx, (float)hpx, { { D2D1::RectF(0, 0, (float)wpx, (float)hpx), RADIUS * sc } },
-                                     dark ? D2D1::ColorF(0.12f, 0.12f, 0.13f, 0.72f) : D2D1::ColorF(0.93f, 0.93f, 0.94f, 0.55f), 30.f);
+                                     dark ? D2D1::ColorF(0.12f, 0.12f, 0.13f, tahoe?.88f:.72f) : D2D1::ColorF(tahoe?.96f:.93f, tahoe?.96f:.93f, tahoe?.97f:.94f, tahoe?.90f:.55f), tahoe?40.f:30.f);
     anim::Panel mo = anim::PanelIn(anim::Now() - g_openAt);  // aparece com a mola comum, em volta do centro
     ui::GpuMotion(g_s, mo.scale, wpx / 2.f, hpx / 2.f, mo.fade);
     if (g_glass) backdrop::Fade(g_back, mo.fade, mo.scale, wpx / 2.f, hpx / 2.f);

@@ -6,6 +6,13 @@
 // O tempo vem do Open-Meteo (sem chave), a cada 15 min, para a cidade em ajustes.txt (padrão: a do fuso do Windows, comum/cidade_padrao.h);
 // a última resposta fica em %APPDATA%\Shell\tempo.json para aparecer já ao ligar.
 #include "shell.h"
+#include "../comum/weather-units-local.h"
+#include "extensions.h"
+#include "aerial-handoff-local.h"
+#include "gallery-layout-local.h"
+#include <shellscalingapi.h>
+#include <windowsx.h>
+#include "../comum/temperatura.h"
 #include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include "../comum/cidade_padrao.h"
 #include "../menu/context_menu.h"
@@ -17,6 +24,7 @@
 #include <cmath>
 #include <ctime>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <atomic>
@@ -30,15 +38,20 @@ inline float WidgetRadius() { return liquid::On() ? 26.f : RADIUS_SEQ; }  // Tah
 const UINT WM_WX_READY = WM_APP + 60;
 const float PI = 3.14159265f;
 
-enum Kind { K_WORLD, K_WEATHER, K_CLOCK, K_CALENDAR, K_SUN };
+enum Kind { K_WORLD, K_WEATHER, K_CLOCK, K_CALENDAR, K_SUN, K_EXTENSION };
 struct Widget {
     Kind kind; const wchar_t* id; const wchar_t* name; float w, h;
     HWND wnd = nullptr, back = nullptr;
     bool glass = false, on = true;
-    int rc = -1, row = -1;  // casa na grade (rc: coluna da borda direita, contando da direita)
+    int rc = -1, row = -1;
+    float renderScale=1.f;  // casa na grade (rc: coluna da borda direita, contando da direita)
     ui::GpuSurface s;
+    const wex::Def* ext=nullptr;
+    std::shared_ptr<const wex::Def> ownedExt;
 };
 std::vector<Widget> g_w;
+bool g_widgetMenu=false;
+Widget* ById(const std::wstring& id){for(auto& w:g_w)if(id==w.id)return &w;return nullptr;}
 HWND g_menuOwner;        // dono invisível do menu de contexto (o menu precisa de um dono em primeiro plano)
 HWND g_ghost;            // sombra da casa de destino ao arrastar
 HWND g_timer;            // janela que recebe os relógios e a chegada do tempo
@@ -67,6 +80,10 @@ std::wstring City() { static cidade::Padrao def; return shell::Setting(L"tempoCi
 
 // Para a Siri (issue #38: ela não sabia nada do PC): a condição do código WMO do Open-Meteo, em inglês (o modelo responde
 // no idioma da pergunta)
+// a temperatura na unidade escolhida (Ajustes > Barra de menus > Temperatura; issues #247 e #264)
+static bool UnidadeF() { wchar_t measure[8]{}; bool imperial=GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT,LOCALE_IMEASURE,measure,8)&&measure[0]==L'1'; return wxunits::Temperature(shell::Setting(L"weather_temp_unit_local",L"C"),imperial)==wxunits::Temp::Fahrenheit; }
+static float TF(float c) { return temperatura::Mostra(c, UnidadeF()); }
+
 std::wstring widgets::ResumoTempo() {
     Weather w;
     { std::lock_guard<std::mutex> lk(g_mx); w = g_wx; }
@@ -76,7 +93,8 @@ std::wstring widgets::ResumoTempo() {
                         : c <= 57 ? L"drizzle" : c <= 67 ? L"rain" : c <= 77 ? L"snow" : c <= 82 ? L"rain showers"
                         : c <= 86 ? L"snow showers" : L"thunderstorm";
     wchar_t b[300];
-    swprintf_s(b, L"Weather now in %ls: %.0f°C, %ls; today's high %.0f°C, low %.0f°C.", City().c_str(), w.temp, cond, w.hi, w.lo);
+    const wchar_t* u = UnidadeF() ? L"°F" : L"°C";
+    swprintf_s(b, L"Weather now in %ls: %.0f%ls, %ls; today's high %.0f%ls, low %.0f%ls.", City().c_str(), TF(w.temp), u, cond, TF(w.hi), u, TF(w.lo), u);
     return b;
 }
 
@@ -376,6 +394,20 @@ void Sky(ID2D1DeviceContext* dc, float w, float h, int code, bool day) {
 // Tahoe, "Estilo de ícones e widgets" Transparente ou Tingido (macOS 26): o widget vira vidro claro e tudo por cima
 // fica branco — os mostradores também (anel translúcido, ponteiros e números brancos)
 bool g_vidroWidgets;
+// Tahoe desktop widgets have their own appearance, independent of app icons.
+bool IndependentWidgetStyle(){return liquid::On()&&!liquid::Golden();}
+std::wstring WidgetStyle(){
+    if(!IndependentWidgetStyle())return ui::IconStyle();
+    auto s=shell::Setting(L"widget_appearance",L"padrao");
+    return s==L"escuro"||s==L"transparente"||s==L"tingido"?s:L"padrao";
+}
+bool WidgetGlassDark(const std::wstring& style){
+    return IndependentWidgetStyle()?ui::Dark():ui::IconVariantDark(style);
+}
+std::wstring WidgetAppearanceKey(){
+    if(!IndependentWidgetStyle())return ui::IconStyleKey();
+    return WidgetStyle()+L"/"+shell::Setting(L"destaque",L"azul");
+}
 void Face(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, ID2D1StrokeStyle* st, float cx, float cy, float R,
           D2D1_COLOR_F face, D2D1_COLOR_F ink, float numSize, bool ticks, const SYSTEMTIME& t) {
     if (g_vidroWidgets) { face = C(1, 1, 1, 0.14f); ink = WHITE; }
@@ -464,8 +496,8 @@ void WorldOne(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, ID2D1StrokeStyle
     std::wstring dia = dayDiff > 0 ? Tr(L"Amanhã") : dayDiff < 0 ? Tr(L"Ontem") : Tr(L"Hoje");
     long long ad = diff < 0 ? -diff : diff;
     wchar_t b[24];
-    if (ad % 60) swprintf_s(b, L"%ls%lld:%02lld H", diff < 0 ? L"−" : L"+", ad / 60, ad % 60);
-    else swprintf_s(b, L"%ls%lld H", diff < 0 ? L"−" : L"+", ad / 60);
+    if (ad % 60) swprintf_s(b, Tr(L"%ls%lld:%02lld H"), diff < 0 ? L"−" : L"+", ad / 60, ad % 60);
+    else swprintf_s(b, Tr(L"%ls%lld H"), diff < 0 ? L"−" : L"+", ad / 60);
     if (junto) Txt(dc, br, dia + L", " + b, 10, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(cx - col / 2, y + 18, cx + col / 2, y + 33), sub);
     else {
         Txt(dc, br, dia, 10, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(cx - col / 2, y + 18, cx + col / 2, y + 33), sub);
@@ -494,19 +526,22 @@ void PaintWorld(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, ID2D1StrokeSty
 // ---------------------------------------------------------------- tempo
 void PaintWeather(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, float h, bool dark) {
     Weather wx; { std::lock_guard<std::mutex> lk(g_mx); wx = g_wx; }
+    wchar_t measure[8]{};bool imperial=GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT,LOCALE_IMEASURE,measure,8)&&measure[0]==L'1';
+    auto unit=wxunits::Temperature(shell::Setting(L"weather_temp_unit_local",L"C"),imperial);
+    auto display=[&](double c){return wxunits::Value(c,unit);};
     if (!dark) Sky(dc, w, h, wx.ok ? wx.code : 0, wx.ok ? wx.day : true);
-    std::wstring city = City();
+    std::wstring city = Tr(City());  // a cidade padrão (inglês, cidade_padrao.h) no idioma do WacOS
     wchar_t b[64];
     if (w < SMALL + 1) {  // pequeno: a cidade, a temperatura grande e, embaixo, o ícone, a condição e a máxima/mínima
         dc->PushAxisAlignedClip(D2D1::RectF(0, 0, w - 12, h), D2D1_ANTIALIAS_MODE_ALIASED);
         Txt(dc, br, city, 14, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(16, 12, 400, 30), WHITE);
         dc->PopAxisAlignedClip();
-        if (wx.ok) swprintf_s(b, L"%ld°", lround(wx.temp)); else wcscpy_s(b, L"--°");
+        if (wx.ok) wcscpy_s(b,wxunits::Text(display(wx.temp),wxunits::Unit(unit)).c_str()); else wcscpy_s(b, L"--°");
         Txt(dc, br, b, 40, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(13, 30, w, 80), WHITE, true);
         if (!wx.ok) return;
         DrawIcon(dc, br, IconOf(wx.code, wx.day), 27, 104, 18, dark);
         Txt(dc, br, ConditionOf(wx.code, wx.day), 12, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(16, 118, w - 10, 136), WHITE);
-        swprintf_s(b, Tr(L"Máx.: %ld° Mín.: %ld°"), lround(wx.hi), lround(wx.lo));
+        swprintf_s(b, Tr(L"Máx.: %ld° Mín.: %ld°"), lround(display(wx.hi)), lround(display(wx.lo)));
         Txt(dc, br, b, 12, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(16, 136, w - 10, 154), WHITE);
         return;
     }
@@ -524,7 +559,7 @@ void PaintWeather(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, flo
         }
         if (f) f->Release();
     }
-    if (wx.ok) swprintf_s(b, L"%ld°", lround(wx.temp)); else wcscpy_s(b, L"--°");
+    if (wx.ok) wcscpy_s(b,wxunits::Text(display(wx.temp),wxunits::Unit(unit)).c_str()); else wcscpy_s(b, L"--°");
     Txt(dc, br, b, 44, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(14, 32, 200, 86), WHITE, true);
     if (!wx.ok) {
         Txt(dc, br, Tr(L"Buscando o tempo…"), 13, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(0, 110, w, 140), C(1, 1, 1, 0.7f));
@@ -532,7 +567,7 @@ void PaintWeather(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, flo
     }
     DrawIcon(dc, br, IconOf(wx.code, wx.day), w - 26, 24, 22, dark);
     Txt(dc, br, ConditionOf(wx.code, wx.day), 13, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, D2D1::RectF(120, 38, w - 17, 56), WHITE);
-    swprintf_s(b, Tr(L"Máx.: %ld° Mín.: %ld°"), lround(wx.hi), lround(wx.lo));
+    swprintf_s(b, Tr(L"Máx.: %ld° Mín.: %ld°"), lround(display(wx.hi)), lround(display(wx.lo)));
     Txt(dc, br, b, 13, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, D2D1::RectF(120, 57, w - 17, 75), WHITE);
     // próximas horas: 6 no médio, 18 (três fileiras) no grande
     double now = (double)time(nullptr);
@@ -549,7 +584,7 @@ void PaintWeather(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, flo
             swprintf_s(b, L"%dh", LocalMinuteOfDay(hr.t, wx.utcOffset) / 60);
             Txt(dc, br, b, 11, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(cx - 30, 92 + dy, cx + 30, 108 + dy), C(1, 1, 1, 0.75f));
             DrawIcon(dc, br, IconOf(hr.code, hr.day), cx, 125 + dy, 21, dark);
-            swprintf_s(b, L"%ld°", lround(hr.temp));
+            wcscpy_s(b,wxunits::Text(display(hr.temp),L"°").c_str());
             Txt(dc, br, b, 13, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(cx - 30, 144 + dy, cx + 30, 162 + dy), WHITE);
         }
     }
@@ -559,7 +594,7 @@ void PaintWeather(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, flo
 // pequeno: o mostrador; grande: o mostrador maior; médio: o mostrador à esquerda e a hora e a data por extenso à direita
 void PaintClock(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, ID2D1StrokeStyle* st, float w, float h, bool dark) {
     SYSTEMTIME t; GetLocalTime(&t);
-    D2D1_COLOR_F face = dark ? C(0.07f, 0.07f, 0.08f, 0.92f) : WHITE, ink = dark ? WHITE : C(0, 0, 0);
+    D2D1_COLOR_F face = dark ? C(0.07f,0.07f,0.08f,(liquid::On()&&!liquid::Golden()&&!g_vidroWidgets)?1.f:.92f) : WHITE, ink = dark ? WHITE : C(0, 0, 0);
     if (h > SMALL + 1) { Face(dc, br, st, w / 2, h / 2, 160, face, ink, 40, true, t); return; }
     if (w < SMALL + 1) { Face(dc, br, st, w / 2, h / 2, 75, face, ink, 20, true, t); return; }
     Face(dc, br, st, h / 2, h / 2, 75, face, ink, 20, true, t);
@@ -658,28 +693,50 @@ void PaintSun(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, ID2D1StrokeStyle
     }
 }
 
+void PaintExtension(ID2D1DeviceContext* dc,ID2D1SolidColorBrush* br,const Widget& w,bool dark) {
+    if(!w.ext)return;
+    auto state=wex::Current(*w.ext);
+    auto ink=dark?WHITE:C(.10f,.10f,.12f), muted=dark?C(1,1,1,.65f):C(.1f,.1f,.12f,.65f);
+    br->SetColor(g_vidroWidgets?C(.06f,.07f,.09f,.10f):dark?C(.14f,.14f,.17f,.88f):C(.97f,.97f,.99f,.97f));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0,0,w.w,w.h),WidgetRadius(),WidgetRadius()),br);
+    Txt(dc,br,w.ext->title,13,DWRITE_FONT_WEIGHT_SEMI_BOLD,DWRITE_TEXT_ALIGNMENT_LEADING,D2D1::RectF(16,12,w.w-16,38),muted);
+    Txt(dc,br,state.value,32,DWRITE_FONT_WEIGHT_SEMI_BOLD,DWRITE_TEXT_ALIGNMENT_LEADING,D2D1::RectF(16,44,w.w-16,w.h-42),ink);
+    Txt(dc,br,state.detail,12,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_TEXT_ALIGNMENT_LEADING,D2D1::RectF(16,w.h-40,w.w-16,w.h-12),muted);
+    if(state.progress>=0){
+        const float y=w.h-49, width=w.w-32;
+        br->SetColor(dark?C(1,1,1,.18f):C(0,0,0,.12f));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(16,y,w.w-16,y+6),3,3),br);
+        if(state.progress>0){br->SetColor(ui::Accent());dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(16,y,16+width*state.progress/100.f,y+6),3,3),br);}
+    }
+}
 // ---------------------------------------------------------------- janelas
 void Paint(Widget& wd) {
-    if (!wd.on || !wd.wnd) return;
-    float sc = ui::Scale(wd.wnd);
+    if (!wd.on || !wd.wnd || wd.rc<0) return;
+    float sc = wd.renderScale;
     int wpx = (int)std::lround(wd.w * sc), hpx = (int)std::lround(wd.h * sc);
     auto* dc = ui::GpuBegin(wd.s, wpx, hpx, sc);
     if (!dc) return;
     ID2D1SolidColorBrush* br = nullptr;
     dc->CreateSolidColorBrush(WHITE, &br);
     ID2D1StrokeStyle* st = RoundCaps(dc);
-    std::wstring est = ui::IconStyle();  // Tahoe/Golden Gate: Aparência > Estilo de ícones e widgets (Escuro "Auto" incluído)
+    std::wstring est = WidgetStyle();  // Tahoe/Golden Gate: Aparência > Estilo de ícones e widgets (Escuro "Auto" incluído)
     // Só há vidro de verdade com o backdrop ligado e sem "Reduzir transparência": com ela a tinta vira cor sólida
     // (AdjustAlpha = 1) e o vidro claro do Transparente saía BRANCO, com o conteúdo branco por cima: só sobravam o
     // ponteiro laranja dos segundos e o vermelho do calendário (prints do Discord, 19/11/2026). Aí o widget volta
     // ao desenho normal do tema claro/escuro.
     g_vidroWidgets = (est == L"transparente" || est == L"tingido") && wd.glass && !backdrop::Current().reduce;
-    bool dark = g_dark || g_vidroWidgets;  // vidro: o conteúdo em branco, como no modo escuro
-    if (br && g_vidroWidgets && !g_dark && est == L"transparente") {
-        // vidro claro sobre papel de parede claro (e a tinta do vidro no 0): o branco some. Uma sombra fixa, fora do
-        // ajuste da tinta, mantém o conteúdo legível
-        br->SetColor(C(0, 0, 0, 0.16f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, wd.w, wd.h), WidgetRadius(), WidgetRadius()), br);
+    const bool tahoe=liquid::On()&&!liquid::Golden();
+    const bool glassDark=WidgetGlassDark(est);
+    bool dark = g_dark || g_vidroWidgets || (tahoe&&est==L"escuro");
+    const bool opaqueTahoe=tahoe&&!g_vidroWidgets&&wd.kind!=K_EXTENSION&&wd.kind!=K_CLOCK&&wd.kind!=K_WEATHER&&wd.kind!=K_SUN;
+    if(br&&tahoe&&!g_vidroWidgets&&dark&&wd.kind==K_WEATHER){
+        br->SetColor(C(.035f,.10f,.17f,.90f));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0,0,wd.w,wd.h),WidgetRadius(),WidgetRadius()),br);
+    }
+    if(br&&opaqueTahoe){
+        auto face=dark?C(.10f,.10f,.12f):C(.95f,.95f,.97f);
+        br->SetColor(face);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0,0,wd.w,wd.h),WidgetRadius(),WidgetRadius()),br);
     }
     if (br) {
         switch (wd.kind) {
@@ -687,9 +744,10 @@ void Paint(Widget& wd) {
         case K_WEATHER: PaintWeather(dc, br, wd.w, wd.h, dark); break;
         case K_CLOCK: PaintClock(dc, br, st, wd.w, wd.h, dark); break;
         case K_CALENDAR: PaintCalendar(dc, br, wd.w, wd.h, dark); break;
-        case K_SUN: PaintSun(dc, br, st, wd.w, wd.h, dark); break;
+        case K_SUN: PaintSun(dc, br, st, wd.w, wd.h, tahoe&&!g_vidroWidgets?false:dark); break;
+        case K_EXTENSION: PaintExtension(dc,br,wd,dark);break;
         }
-        if (liquid::On()) liquid::Rim(dc, D2D1::RectF(0, 0, wd.w, wd.h), WidgetRadius(), dark, 0.9f);  // Tahoe: contorno especular
+        if (liquid::On()&&!opaqueTahoe) liquid::Rim(dc,D2D1::RectF(0,0,wd.w,wd.h),WidgetRadius(),dark,g_vidroWidgets?1.0f:(tahoe?.65f:.9f),g_vidroWidgets?1.25f:1.f);  // Tahoe: contorno especular
         else if (dark) {  // borda clarinha do vidro
             br->SetColor(C(1, 1, 1, 0.10f));
             dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, wd.w - 0.5f, wd.h - 0.5f), WidgetRadius() - 0.5f, WidgetRadius() - 0.5f), br, 1);
@@ -700,11 +758,20 @@ void Paint(Widget& wd) {
     ui::GpuEnd(wd.s);
     D2D1_COLOR_F tint = dark ? C(0.10f, 0.10f, 0.11f, 0.38f)
                       : wd.kind == K_CLOCK ? C(0.96f, 0.95f, 1.0f, 0.30f) : C(1, 1, 1, 0);
-    if (g_vidroWidgets) {  // vidro claro (Transparente) ou na cor de destaque (Tingido), o papel de parede aparece
-        if (est == L"tingido") { D2D1_COLOR_F a = ui::Accent(); tint = C(a.r, a.g, a.b, 0.42f); }
-        else tint = C(1, 1, 1, g_dark ? 0.12f : 0.22f);
+    if (g_vidroWidgets) {  // Exact same Clear & Tinted optical glass tint as Notification Center widgets
+        if (est == L"tingido") { D2D1_COLOR_F a = ui::Accent(); tint = C(a.r * 0.65f, a.g * 0.65f, a.b * 0.65f, 0.22f); }
+        else tint = C(0.055f, 0.065f, 0.08f, glassDark ? 0.24f : 0.12f);
     }
-    if (wd.glass) backdrop::Set(wd.back, (float)wpx, (float)hpx, WidgetRadius() * sc, tint);
+    if(opaqueTahoe)tint=dark?C(.10f,.10f,.12f,1):C(.95f,.95f,.97f,1);
+    if(tahoe&&!g_vidroWidgets&&wd.kind==K_CLOCK)tint=C(.96f,.95f,1.f,.30f);
+    if (wd.glass) {
+        if (g_vidroWidgets && liquid::On()) {
+            std::vector<backdrop::Piece> pcs = { { 0.f, 0.f, (float)wpx, (float)hpx, WidgetRadius() * sc } };
+            backdrop::SetPiecesStable(wd.back, (float)wpx, (float)hpx, pcs, tint, 18.f, true);
+        } else {
+            backdrop::Set(wd.back, (float)wpx, (float)hpx, WidgetRadius() * sc, tint);
+        }
+    }
 }
 
 void PaintAll() { for (auto& w : g_w) Paint(w); }
@@ -719,7 +786,9 @@ HWND DesktopTop() {
 }
 bool IsOurs(HWND h) { if (h && h == g_ghost) return true; for (auto& w : g_w) if (w.wnd == h || w.back == h) return true; return false; }
 
+bool StageWidgetsVisible(){return !palco::On()||revelar::DesktopShown()||shell::Setting(L"palco_widgets",L"1")!=L"0";}
 void PlaceAtDesktop(Widget& wd) {
+    if(!StageWidgetsVisible())return;
     HWND desk = DesktopTop();
     HWND above = desk ? GetWindow(desk, GW_HWNDPREV) : nullptr;
     while (above && IsOurs(above)) above = GetWindow(above, GW_HWNDPREV);  // acima dos outros widgets também
@@ -746,42 +815,71 @@ const float PITCH = SMALL + GAP;
 const float SPRING_RESPONSE = 0.40f, SPRING_DAMPING = 0.86f;
 const UINT WM_WG_FRAME = WM_APP + 61;
 
-struct Grid { float left, top, right, bottom, sc; };
-Grid GridNow(HWND h) {
-    MONITORINFO mi{ sizeof(mi) };
-    GetMonitorInfoW(MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &mi);
-    float sc = ui::Scale(h);
-    RECT r = shell::WorkAreaFor(MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));  // a do Shell (issue #1)
-    return { r.left / sc, r.top / sc, r.right / sc, r.bottom / sc, sc };
+bool g_gridLeft=false;
+struct Grid { float left, top, right, bottom, sc; int cols; };
+Grid GridNow(HWND h,const Widget* prospective=nullptr,wchar_t size=0) {
+    auto mon=MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY);
+    RECT r=shell::WorkAreaFor(mon);
+    float dpi=ui::Scale(g_timer?g_timer:h);
+    if(dpi<=0)dpi=1;
+    float W=(r.right-r.left)/dpi,H=(r.bottom-r.top)/dpi;
+    int minCols=1;
+    std::vector<std::pair<int,int>> shapes;
+    for(auto& w:g_w)if(w.on||&w==prospective){
+        int c=&w==prospective?(size==L'p'?1:2):(w.w>SMALL+1?2:1);
+        int rr=&w==prospective?(size==L'g'?2:1):(w.h>SMALL+1?2:1);
+        minCols=std::max(minCols,c);shapes.emplace_back(c,rr);
+    }
+    // Keep the established column count to preserve adjacent saved widget groups.
+    int n=std::max(minCols,(int)std::floor((W-2*MARGIN+GAP)/PITCH));
+    n=std::clamp(n,1,128);
+    // One isotropic scale for widgets AND pitch; no uneven gaps around wide widgets.
+    float factor=std::min(.80f,W/(2*MARGIN+n*PITCH-GAP));
+    std::stable_sort(shapes.begin(),shapes.end(),[](auto a,auto b){return a.first*a.second>b.first*b.second;});
+    // Compute rows by the same first-fit packing used by the compact fallback.
+    // ceil(total area / columns) alone underestimates rows for 2x2 widgets.
+    std::vector<std::vector<bool>> occupied(10,std::vector<bool>(n,false));
+    int rows=1;
+    for(auto [cw,ch]:shapes){
+        bool placed=false;
+        for(int y=0;y+ch<=10&&!placed;y++)for(int x=0;x+cw<=n&&!placed;x++){
+            bool free=true;
+            for(int j=y;j<y+ch;j++)for(int i=x;i<x+cw;i++)if(occupied[j][i])free=false;
+            if(!free)continue;
+            for(int j=y;j<y+ch;j++)for(int i=x;i<x+cw;i++)occupied[j][i]=true;
+            rows=std::max(rows,y+ch);placed=true;
+        }
+    }
+    factor=std::min(factor,H/(2*MARGIN+rows*PITCH-GAP));
+    factor=std::max(.05f,factor);
+    float sc=dpi*factor;
+    float right=g_gridLeft?std::min(r.right/sc,r.left/sc+2*MARGIN+n*PITCH-GAP):r.right/sc;
+    return {r.left/sc,r.top/sc,right,r.bottom/sc,sc,n};
 }
-int Cols(const Widget& w) { return w.w > SMALL + 1 ? 2 : 1; }
-int Rows(const Widget& w) { return w.h > SMALL + 1 ? 2 : 1; }  // o grande ocupa 2 × 2 casas
-// issue #47: as colunas contadas da direita com o passo fixo deixavam sobrar até quase uma casa inteira na esquerda,
-// e nenhum widget ia até a borda esquerda. O passo na horizontal agora se estica um pouco (as colunas cobrem a largura
-// toda, de margem a margem): a última coluna fica rente à margem esquerda. Os índices das casas não mudam.
-int Colunas(const Grid& g) { return std::max(1, (int)std::floor((g.right - g.left - 2 * MARGIN - SMALL) / PITCH) + 1); }
-float PassoX(const Grid& g) { int n = Colunas(g); return n > 1 ? (g.right - g.left - 2 * MARGIN - SMALL) / (n - 1) : PITCH; }
-int MaxRc(const Grid& g, const Widget& w) { return std::max(0, Colunas(g) - Cols(w)); }
-int MaxRow(const Grid& g, const Widget& w) { return std::max(0, (int)std::floor((g.bottom - g.top - 2 * MARGIN - w.h) / PITCH)); }
-POINT CellPx(const Grid& g, const Widget& w, int rc, int row) {  // rc: casa da borda direita do widget, contando da direita
-    float x = g.right - MARGIN - w.w - rc * PassoX(g), y = g.top + MARGIN + row * PITCH;
-    return { (LONG)std::lround(x * g.sc), (LONG)std::lround(y * g.sc) };
+int Cols(const Widget& w) { return w.w>SMALL+1?2:1; }
+int Rows(const Widget& w) { return w.h>SMALL+1?2:1; }
+int Colunas(const Grid& g) { return g.cols; }
+int MaxRc(const Grid& g,const Widget& w){return Colunas(g)-Cols(w);}
+int MaxRow(const Grid& g,const Widget& w){return (int)std::floor((g.bottom-g.top-2*MARGIN-w.h+.01f)/PITCH);}
+POINT CellPx(const Grid& g,const Widget& w,int rc,int row){
+    float x=g.right-MARGIN-w.w-rc*PITCH,y=g.top+MARGIN+row*PITCH;
+    return {(LONG)std::lround(x*g.sc),(LONG)std::lround(y*g.sc)};
 }
-bool Overlaps(const Widget& w, int rc, int row) {
+bool Overlaps(const Widget& w, int rc, int row,const Widget* exclude=nullptr) {
     int a0 = rc, a1 = rc + Cols(w) - 1, r0 = row, r1 = row + Rows(w) - 1;
     for (auto& o : g_w) {
-        if (&o == &w || !o.on || o.rc < 0) continue;
+        if (&o == &w || &o==exclude || !o.on || o.rc < 0) continue;
         int b0 = o.rc, b1 = o.rc + Cols(o) - 1, s0 = o.row, s1 = o.row + Rows(o) - 1;
         if (a0 <= b1 && b0 <= a1 && r0 <= s1 && s0 <= r1) return true;
     }
     return false;
 }
 // a casa livre mais perto de px (canto superior esquerdo do widget, em px)
-void Nearest(const Grid& g, const Widget& w, POINT px, int& rc, int& row) {
-    double best = 1e300; rc = 0; row = 0;
+void Nearest(const Grid& g, const Widget& w, POINT px, int& rc, int& row,const Widget* exclude=nullptr) {
+    double best = 1e300; rc = -1; row = -1;
     for (int r = 0; r <= MaxRow(g, w); r++)
         for (int c = 0; c <= MaxRc(g, w); c++) {
-            if (Overlaps(w, c, r)) continue;
+            if (Overlaps(w, c, r,exclude)) continue;
             POINT p = CellPx(g, w, c, r);
             double dx = p.x - px.x, dy = p.y - px.y, d = dx * dx + dy * dy;
             if (d < best) { best = d; rc = c; row = r; }
@@ -794,6 +892,7 @@ void DefaultCell(const Widget& wd, int& rc, int& row) {
     case K_CLOCK: rc = 1; row = 1; break;
     case K_CALENDAR: rc = 0; row = 1; break;
     case K_SUN: rc = 2; row = 1; break;
+    case K_EXTENSION: rc=0;row=0;break;
     }
 }
 
@@ -824,7 +923,7 @@ void AnimateTo(Widget& w, POINT to) {
 }
 
 void PaintGhost(const Widget& w) {
-    float sc = ui::Scale(w.wnd);
+    float sc = w.renderScale;
     int wpx = (int)std::lround(w.w * sc), hpx = (int)std::lround(w.h * sc);
     auto* rt = ui::Begin(g_ghostS, wpx, hpx, sc);
     if (!rt) return;
@@ -867,17 +966,27 @@ void SaveCell(const Widget& w) {
     shell::SetSetting((std::wstring(L"widget.") + w.id).c_str(), b);
 }
 
-void Position(Widget& wd, bool reset, bool animate = false) {
+void Position(Widget& wd, bool reset, bool animate = false,bool compact=false) {
     Grid g = GridNow(wd.wnd);
+    // Preserve the local uniform horizontal and vertical pitch.
+    wd.w = Cols(wd) == 2 ? SMALL + PITCH : SMALL;
     int rc = -1, row = -1, a, b;
     std::wstring saved = reset ? L"" : shell::Setting((std::wstring(L"widget.") + wd.id).c_str(), L"");
     wd.rc = -1;
     if (!saved.empty() && swscanf_s(saved.c_str(), L"g:%d,%d", &a, &b) == 2) { rc = a; row = b; }
     else if (!saved.empty() && swscanf_s(saved.c_str(), L"%d,%d", &a, &b) == 2) Nearest(g, wd, { a, b }, rc, row);  // posição antiga, em px
     else DefaultCell(wd, rc, row);
+    if(MaxRc(g,wd)<0||MaxRow(g,wd)<0){wd.rc=wd.row=-1;return;}
+    if(rc<0||row<0)DefaultCell(wd,rc,row);
     rc = std::clamp(rc, 0, MaxRc(g, wd)); row = std::clamp(row, 0, MaxRow(g, wd));
-    if (Overlaps(wd, rc, row)) Nearest(g, wd, CellPx(g, wd, rc, row), rc, row);
+    if(compact){
+        rc=row=-1;
+        for(int y=0;y<=MaxRow(g,wd)&&rc<0;y++)for(int x=0;x<=MaxRc(g,wd);x++)
+            if(!Overlaps(wd,x,y)){rc=x;row=y;break;}
+    }else if (Overlaps(wd, rc, row)) Nearest(g, wd, CellPx(g, wd, rc, row), rc, row);
     wd.rc = rc; wd.row = row;
+    if(rc<0||row<0)return;
+    wd.renderScale=g.sc;
     POINT p = CellPx(g, wd, rc, row);
     int wpx = (int)std::lround(wd.w * g.sc), hpx = (int)std::lround(wd.h * g.sc);
     g_placing = true;
@@ -888,25 +997,55 @@ void Position(Widget& wd, bool reset, bool animate = false) {
     if (animate) AnimateTo(wd, p);
 }
 
+// Reflow atomically from saved preferences, ignoring previous-resolution occupancy.
+void Reflow(bool reset=false,bool animate=false){
+    if(g_drag)return;
+    g_moves.clear();
+    // Preserve the edge of a saved left-side cluster when unused screen width remains.
+    // Right-oriented and mixed layouts retain the default right-edge anchor.
+    auto baseGrid=GridNow(g_timer);
+    bool any=false,allLeft=!reset;
+    for(auto& w:g_w)if(w.on&&w.wnd){
+        int c=0,row=0;
+        auto saved=shell::Setting((std::wstring(L"widget.")+w.id).c_str(),L"");
+        if(swscanf_s(saved.c_str(),L"g:%d,%d",&c,&row)!=2||c<baseGrid.cols/2)allLeft=false;
+        any=true;
+    }
+    g_gridLeft=any&&allLeft;
+    for(auto& w:g_w)w.rc=w.row=-1;
+    // Larger widgets first avoids unnecessary fragmentation in cramped layouts.
+    std::vector<Widget*> order;
+    for(auto& w:g_w)if(w.on&&w.wnd)order.push_back(&w);
+    std::stable_sort(order.begin(),order.end(),[](Widget*a,Widget*b){return Cols(*a)*Rows(*a)>Cols(*b)*Rows(*b);});
+    bool overflow=false;
+    for(auto* w:order){Position(*w,reset,animate);overflow=overflow||w->rc<0;}
+    if(overflow){
+        g_moves.clear();
+        for(auto& w:g_w)w.rc=w.row=-1;
+        for(auto* w:order)Position(*w,reset,animate,true);
+    }
+    for(auto* w:order){
+        if(w->rc<0||!StageWidgetsVisible()){ShowWindow(w->wnd,SW_HIDE);ShowWindow(w->back,SW_HIDE);continue;}
+        ShowWindow(w->back,SW_SHOWNOACTIVATE);ShowWindow(w->wnd,SW_SHOWNOACTIVATE);
+        PlaceAtDesktop(*w);Paint(*w);
+    }
+}
 void Show(Widget& wd, bool on) {
     wd.on = on;
     if (!on) wd.rc = -1;  // a casa fica livre
     if (on) {
-        Position(wd, false);
-        ShowWindow(wd.back, SW_SHOWNOACTIVATE);
-        ShowWindow(wd.wnd, SW_SHOWNOACTIVATE);
-        PlaceAtDesktop(wd);
-        Paint(wd);
+        Reflow();
     } else {
         ShowWindow(wd.wnd, SW_HIDE);
         ShowWindow(wd.back, SW_HIDE);
+        Reflow();
     }
 }
 
 // Tamanho (issue #39): widget.<id>.tam = p, m ou g. O Nascer do Sol não tem o grande.
 const float LARGE = MEDIUM;
-bool TemTamanho(const Widget& wd, wchar_t t) { return !(wd.kind == K_SUN && t == L'g'); }
-wchar_t TamanhoPadrao(const Widget& wd) { return wd.kind == K_WEATHER || wd.kind == K_WORLD ? L'm' : L'p'; }
+bool TemTamanho(const Widget& wd, wchar_t t) { return wd.ext ? wd.ext->sizes.find(t)!=std::wstring::npos : !(wd.kind == K_SUN && t == L'g'); }
+wchar_t TamanhoPadrao(const Widget& wd) { return wd.ext ? wd.ext->sizes[0] : wd.kind == K_WEATHER || wd.kind == K_WORLD ? L'm' : L'p'; }
 void AplicaTamanho(Widget& wd, wchar_t t) {
     if (!TemTamanho(wd, t)) t = TamanhoPadrao(wd);
     wd.w = t == L'p' ? SMALL : MEDIUM;
@@ -917,6 +1056,7 @@ wchar_t TamanhoDe(const Widget& wd) { return wd.h > SMALL + 1 ? L'g' : wd.w > SM
 Widget* Of(HWND h) { for (auto& w : g_w) if (w.wnd == h || w.back == h) return &w; return nullptr; }
 
 void Click(Widget& wd) {
+    if(wd.ext){wex::Invoke(*wd.ext);return;}
     const wchar_t* target = nullptr;
     std::wstring url;
     switch (wd.kind) {
@@ -928,15 +1068,23 @@ void Click(Widget& wd) {
         target = url.c_str(); break;
     }
     case K_CLOCK: case K_WORLD: target = L"ms-clock:"; break;
-    case K_CALENDAR: target = L"outlookcal:"; break;
+    case K_CALENDAR: {  // o app Calendário do WacOS (o "outlookcal:" dá erro sem o Outlook)
+        std::wstring app = shell::dir + L"\\" EXE_CALENDAR;
+        if (GetFileAttributesW(app.c_str()) != INVALID_FILE_ATTRIBUTES) { shell::Abrir(L"open", app.c_str(), nullptr, shell::dir.c_str(), SW_SHOWNORMAL); return; }
+        target = L"outlookcal:"; break;
+    }
     }
     if (target) shell::Abrir(L"open", target, nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+namespace wg { void Open(POINT pt,bool center=false); }
+void PublishCentral();
+void RefreshWidgets();
 void Menu(Widget* wd, POINT pt) {  // wd nulo: "Editar Widgets…" da mesa (só ligar/desligar e organizar)
+    struct MenuGuard { MenuGuard(){g_widgetMenu=true;} ~MenuGuard(){g_widgetMenu=false;} } guard;
     std::vector<ctxmenu::Item> items;
     for (size_t i = 0; i < g_w.size(); i++) {
-        ctxmenu::Item it; it.label = Tr(g_w[i].name); it.id = 10 + (int)i; it.checked = g_w[i].on; items.push_back(it);
+        ctxmenu::Item it; it.label = Tr(g_w[i].name); it.id = 100 + (int)i; it.checked = g_w[i].on; items.push_back(it);
     }
     ctxmenu::Item sep; sep.separator = true; items.push_back(sep);
     // Tempo e Nascer do Sol: o local é o "Meu Local" do app Tempo; daqui abre o Tempo já na busca (Reddit, 21/11/2026:
@@ -953,13 +1101,31 @@ void Menu(Widget* wd, POINT pt) {  // wd nulo: "Editar Widgets…" da mesa (só 
         ctxmenu::Item s2; s2.separator = true; items.push_back(s2);
         ctxmenu::Item rm; rm.label = Tr(L"Remover Widget"); rm.id = 1; items.push_back(rm);
     }
+    if(IndependentWidgetStyle()){
+        ctxmenu::Item appearance;appearance.label=L"Widget Appearance";
+        const wchar_t* labels[]={L"Default (System)",L"Dark",L"Clear",L"Tinted"};
+        const wchar_t* modes[]={L"padrao",L"escuro",L"transparente",L"tingido"};
+        auto current=WidgetStyle();
+        for(int i=0;i<4;++i){ctxmenu::Item m;m.label=labels[i];m.id=70+i;m.checked=current==modes[i];appearance.sub.push_back(m);}
+        items.push_back(appearance);
+    }
+    ctxmenu::Item gallery; gallery.label=L"Edit Widgets..."; gallery.id=4; items.push_back(gallery);
     ctxmenu::Item reset; reset.label = Tr(L"Organizar Widgets"); reset.id = 2; items.push_back(reset);
     HWND fg = GetForegroundWindow();
     DWORD ft = fg ? GetWindowThreadProcessId(fg, nullptr) : 0, me = GetCurrentThreadId();
     bool att = ft && ft != me && AttachThreadInput(me, ft, TRUE);
+    // visível só enquanto o menu está aberto: sempre visível, o Windows passava o foco para ela ao minimizar
+    // a janela da frente, e o teclado ia para uma janela invisível (#199)
+    ShowWindow(g_menuOwner, SW_SHOWNA);
     SetForegroundWindow(g_menuOwner);
     if (att) AttachThreadInput(me, ft, FALSE);
     int id = ctxmenu::ShowItems(g_menuOwner, pt, items);
+    ShowWindow(g_menuOwner, SW_HIDE);
+    if(id>=70&&id<=73&&IndependentWidgetStyle()){
+        const wchar_t* modes[]={L"padrao",L"escuro",L"transparente",L"tingido"};
+        shell::SetSetting(L"widget_appearance",modes[id-70]);PaintAll();return;
+    }
+    if(id==4){wg::Open(pt);return;}
     if (id == 3) {
         std::wstring exe = shell::dir + L"\\" EXE_WEATHER;
         shell::Abrir(L"open", exe.c_str(), L"--meu-local", shell::dir.c_str(), SW_SHOWNORMAL);
@@ -968,22 +1134,521 @@ void Menu(Widget* wd, POINT pt) {  // wd nulo: "Editar Widgets…" da mesa (só 
         if (t != TamanhoDe(*wd)) {
             AplicaTamanho(*wd, t);
             shell::SetSetting((std::wstring(L"widget.") + wd->id + L".tam").c_str(), std::wstring(1, t));
-            Position(*wd, false);
-            SaveCell(*wd);
-            PlaceAtDesktop(*wd);
-            Paint(*wd);
+            Reflow();
+            if(wd->rc>=0)SaveCell(*wd);
         }
     } else if (id == 1 && wd) { Show(*wd, false); shell::SetSetting((std::wstring(L"widget.") + wd->id + L".on").c_str(), L"0"); }
     else if (id == 2) {
         for (auto& w : g_w) w.rc = -1;
-        for (auto& w : g_w) { shell::SetSetting((std::wstring(L"widget.") + w.id).c_str(), L""); if (w.on) Position(w, true, true); }
-    } else if (id >= 10 && id < 10 + (int)g_w.size()) {
-        Widget& t = g_w[id - 10];
+        for (auto& w : g_w) shell::SetSetting((std::wstring(L"widget.") + w.id).c_str(), L"");
+        Reflow(true,true);
+    } else if (id >= 100 && id < 100 + (int)g_w.size()) {
+        Widget& t = g_w[id - 100];
         Show(t, !t.on);
         shell::SetSetting((std::wstring(L"widget.") + t.id + L".on").c_str(), t.on ? L"1" : L"0");
     }
 }
 
+
+// Native widget gallery: the existing desktop grid and renderers own placement and appearance.
+namespace wg {
+HWND wnd=nullptr,back=nullptr,dragWindow=nullptr;
+ui::GpuSurface dragSurface;
+bool dragging=false,dragRendered=false;
+float dragSc=0;
+bool glass=false;
+ui::GpuSurface surface;
+float W=1200,H=640,scale=1,scroll=0,content=0,sideScroll=0;
+int selected=-1,pressed=-1;
+wchar_t pressSize=L'p';
+POINT down{};
+std::wstring query;
+struct Hit{int kind,index;wchar_t size;D2D1_RECT_F r;};
+std::vector<Hit> hits;
+float SIDE=250;
+const float TOP=24,FOOT=54,ROW=38;
+int hoverIndex=-1;wchar_t hoverSize=0;
+bool searchFocused=false;
+bool centralMode=false;
+std::wstring CenterKey(const Widget& w){return std::wstring(L"central.widget.")+w.id;}
+wchar_t CenterSize(const Widget& w){auto value=shell::Setting(CenterKey(w).c_str(),w.kind==K_CLOCK||w.kind==K_CALENDAR?L"p":L"0");return !value.empty()&&value[0]!=L'0'&&TemTamanho(w,value[0])?value[0]:0;}
+bool Inside(D2D1_RECT_F r,float x,float y){return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom;}
+void Hide(){
+    pressed=-1;hoverIndex=-1;hoverSize=0;dragging=false;dragRendered=false;
+    if(dragWindow)ShowWindow(dragWindow,SW_HIDE);
+    if(wnd){if(GetCapture()==wnd)ReleaseCapture();ShowWindow(wnd,SW_HIDE);KillTimer(wnd,1);}
+    if(back)ShowWindow(back,SW_HIDE);
+}
+LRESULT CALLBACK GalleryBackProc(HWND h,UINT m,WPARAM wp,LPARAM lp){
+    if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
+    if(m==WM_NCHITTEST)return HTTRANSPARENT;
+    return DefWindowProcW(h,m,wp,lp);
+}
+void Text(ID2D1DeviceContext* dc,ID2D1SolidColorBrush* br,const std::wstring& t,float sz,D2D1_RECT_F r,D2D1_COLOR_F c,bool bold=false,bool center=false){
+    Txt(dc,br,t,sz,bold?DWRITE_FONT_WEIGHT_SEMI_BOLD:DWRITE_FONT_WEIGHT_NORMAL,center?DWRITE_TEXT_ALIGNMENT_CENTER:DWRITE_TEXT_ALIGNMENT_LEADING,r,c);
+}
+void Preview(ID2D1DeviceContext* dc,ID2D1SolidColorBrush* br,ID2D1StrokeStyle* st,const Widget& w,wchar_t size,float x,float y,float factor,bool dark,bool central=false){
+    Widget sample{w.kind,w.id,w.name,SMALL,SMALL};sample.ext=w.ext;AplicaTamanho(sample,size);
+    D2D1_MATRIX_3X2_F old;dc->GetTransform(&old);
+    dc->SetTransform(D2D1::Matrix3x2F::Scale(factor,factor)*D2D1::Matrix3x2F::Translation(x,y)*old);
+    bool was=g_vidroWidgets;
+    auto style=WidgetStyle();
+    // Widget renderers normally rely on a separate backdrop window. A gallery
+    // preview has no such window: draw the card material before its content.
+    g_vidroWidgets=(style==L"transparente"||style==L"tingido")&&(glass||central)&&!backdrop::Current().reduce;
+    const bool tahoe=liquid::On()&&!liquid::Golden();
+    const bool glassDark=WidgetGlassDark(style);
+    dark=dark||g_vidroWidgets||(tahoe&&style==L"escuro");
+    auto bounds=D2D1::RectF(0,0,sample.w,sample.h);
+    auto card=dark?C(.12f,.12f,.15f,.96f):C(.96f,.96f,.98f,.98f);
+    if(tahoe&&w.kind==K_WEATHER&&!g_vidroWidgets)card=dark?C(.035f,.10f,.17f,.90f):C(.10f,.31f,.56f,.98f);
+    if(g_vidroWidgets){
+        if(style==L"tingido"){auto c=ui::Accent();float k=tahoe?(glassDark?.38f:.75f):.60f;card=C(c.r*k,c.g*k,c.b*k,.78f);}
+        else card=tahoe&&!glassDark?C(.46f,.46f,.49f,.76f):C(.20f,.20f,.24f,.72f);
+    }
+    if(central&&g_vidroWidgets){
+        // The Notification Center backdrop owns the optical body; do not cover it.
+        if(style==L"tingido"){auto a=ui::Accent();card=C(a.r*.65f,a.g*.65f,a.b*.65f,.22f);}
+        else card=C(.055f,.065f,.08f,style==L"escuro"?.24f:.12f);
+    }
+    br->SetColor(card);
+    dc->FillRoundedRectangle(D2D1::RoundedRect(bounds,WidgetRadius(),WidgetRadius()),br);
+    ID2D1Factory* factory=nullptr;dc->GetFactory(&factory);
+    ID2D1RoundedRectangleGeometry* mask=nullptr;
+    if(factory){factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(bounds,WidgetRadius(),WidgetRadius()),&mask);factory->Release();}
+    if(mask)dc->PushLayer(D2D1::LayerParameters1(bounds,mask),nullptr);
+    else dc->PushAxisAlignedClip(bounds,D2D1_ANTIALIAS_MODE_ALIASED);
+    switch(w.kind){
+        case K_WORLD:PaintWorld(dc,br,st,sample.w,sample.h,dark);break;
+        case K_WEATHER:PaintWeather(dc,br,sample.w,sample.h,dark);break;
+        case K_CLOCK:PaintClock(dc,br,st,sample.w,sample.h,dark);break;
+        case K_CALENDAR:PaintCalendar(dc,br,sample.w,sample.h,dark);break;
+        case K_SUN:PaintSun(dc,br,st,sample.w,sample.h,dark);break;
+        case K_EXTENSION:PaintExtension(dc,br,sample,dark);break;
+    }
+    if(mask){dc->PopLayer();mask->Release();}else dc->PopAxisAlignedClip();
+    if(liquid::On()&&(central||!tahoe||g_vidroWidgets))liquid::Rim(dc,bounds,WidgetRadius(),dark,central?1.0f:tahoe?.65f:.9f,central?1.25f:1.f);
+    else{
+        br->SetColor(dark?C(1,1,1,.16f):C(0,0,0,.10f));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(.5f,.5f,sample.w-.5f,sample.h-.5f),WidgetRadius()-.5f,WidgetRadius()-.5f),br,1);
+    }
+    g_vidroWidgets=was;
+    dc->SetTransform(old);
+}
+void CardShadow(ID2D1DeviceContext* dc,ID2D1SolidColorBrush* br,D2D1_RECT_F r,float factor,bool dark){
+    float radius=WidgetRadius()*factor;
+    // Six nested low-alpha contours approximate a small soft ambient shadow.
+    // The gallery's viewport clips it; no extra HWND, capture, or effect texture.
+    for(int i=6;i>=1;--i){
+        float spread=i*factor*.95f,dy=2.5f*factor;
+        auto b=D2D1::RectF(r.left-spread,r.top-spread+dy,r.right+spread,r.bottom+spread+dy);
+        br->SetColor(C(0,0,0,(dark?.033f:.025f)*(7-i)/3.f));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(b,radius+spread,radius+spread),br);
+    }
+}
+struct IconPixels{UINT w=0,h=0;std::vector<BYTE> px;};
+std::map<std::wstring,IconPixels> galleryIcons;
+void CategoryIcon(ID2D1DeviceContext* dc,ID2D1SolidColorBrush* br,int index,D2D1_RECT_F r,D2D1_COLOR_F ink){
+    const wchar_t* name=nullptr;
+    if(index>=0)switch(g_w[index].kind){
+    case K_WEATHER:case K_SUN:name=L"Weather";break;
+    case K_CLOCK:case K_WORLD:name=L"Clock";break;
+    case K_CALENDAR:name=L"Calendar";break;
+    default:break;
+    }
+    if(name){
+        auto path=ui::PackIcon(name);
+        if(!path.empty()){
+            auto it=galleryIcons.find(path);
+            if(it==galleryIcons.end()){
+                IconPixels image;
+                if(ui::LoadPng(path,image.w,image.h,image.px))ui::Downscale(image.w,image.h,image.px,64);
+                if(galleryIcons.size()>=24)galleryIcons.clear();
+                it=galleryIcons.emplace(path,std::move(image)).first;
+            }
+            auto& im=it->second;
+            if(im.w&&im.h&&im.px.size()==(size_t)im.w*im.h*4){
+                ID2D1Bitmap* bmp=nullptr;
+                auto props=D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED));
+                if(SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(im.w,im.h),im.px.data(),im.w*4,props,&bmp))&&bmp){
+                    dc->DrawBitmap(bmp,r);bmp->Release();return;
+                }
+            }
+        }
+    }
+    // Built-in grid glyph for All Widgets; a generic tile for local extensions.
+    br->SetColor(ink);
+    float w=r.right-r.left,h=r.bottom-r.top;
+    for(int y=0;y<2;y++)for(int x=0;x<2;x++){
+        auto b=D2D1::RectF(r.left+w*(.12f+x*.44f),r.top+h*(.12f+y*.44f),r.left+w*(.46f+x*.44f),r.top+h*(.46f+y*.44f));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(b,2,2),br,1.2f);
+    }
+}
+std::vector<int> CategoryOrder(){
+    std::vector<int> order;
+    for(int i=0;i<(int)g_w.size();i++)order.push_back(i);
+    std::stable_sort(order.begin(),order.end(),[](int a,int b){
+        return CompareStringEx(LOCALE_NAME_USER_DEFAULT,NORM_IGNORECASE,Tr(g_w[a].name),-1,Tr(g_w[b].name),-1,nullptr,nullptr,0)==CSTR_LESS_THAN;
+    });
+    return order;
+}
+bool Match(const Widget& w){
+    std::wstring name=Tr(w.name),q=query;for(auto& c:name)c=towlower(c);for(auto& c:q)c=towlower(c);
+    return q.empty()||name.find(q)!=std::wstring::npos;
+}
+void Paint(bool opening=false){
+    if(!wnd||(!opening&&!IsWindowVisible(wnd)))return;
+    auto* dc=ui::GpuBegin(surface,(int)std::lround(W*scale),(int)std::lround(H*scale),scale);
+    if(!dc)return;
+    ID2D1SolidColorBrush* br=nullptr;dc->CreateSolidColorBrush(WHITE,&br);
+    if(!br){ui::GpuEnd(surface);return;}
+    auto* st=RoundCaps(dc);bool dark=ui::Dark();
+    auto ink=dark?WHITE:C(.12f,.12f,.14f),muted=dark?C(1,1,1,.58f):C(.12f,.12f,.14f,.58f),blue=C(.03f,.49f,1);
+    auto fill=[&](D2D1_RECT_F r,float rad,D2D1_COLOR_F c){br->SetColor(c);dc->FillRoundedRectangle(D2D1::RoundedRect(r,rad,rad),br);};
+    // Match the existing shell panel material path. Only the fallback is opaque.
+    const bool translucent=glass&&!backdrop::Current().reduce;
+    const bool tahoe=liquid::On()&&!liquid::Golden();
+    if(!translucent)fill(D2D1::RectF(0,0,W,H),24,dark?C(.13f,.13f,.15f,1):C(.96f,.96f,.98f,1));
+    else if(tahoe)fill(D2D1::RectF(0,0,W,H),24,dark?C(.13f,.13f,.15f,.36f):C(.96f,.96f,.98f,.38f));
+    ID2D1Factory* panelFactory=nullptr;dc->GetFactory(&panelFactory);
+    ID2D1RoundedRectangleGeometry* panelMask=nullptr;
+    if(panelFactory){panelFactory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(D2D1::RectF(0,0,W,H),24,24),&panelMask);panelFactory->Release();}
+    if(panelMask)dc->PushLayer(D2D1::LayerParameters1(D2D1::RectF(0,0,W,H),panelMask),nullptr);
+    // Sidebar, catalogue and footer share a common grid and independent clipping.
+    fill(D2D1::RectF(1,1,SIDE,H-FOOT),0,dark?C(1,1,1,.035f):C(1,1,1,.10f));
+    auto line=dark?C(1,1,1,.16f):C(0,0,0,.15f);
+    br->SetColor(line);dc->DrawLine({SIDE,0},{SIDE,H-FOOT},br,1);
+    fill(D2D1::RectF(18,20,SIDE-18,52),tahoe?16:9,dark?C(1,1,1,.10f):C(1,1,1,.58f));
+    if(tahoe&&searchFocused){br->SetColor(ui::Accent());dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(17,19,SIDE-17,53),17,17),br,1.8f);}
+    br->SetColor(muted);dc->DrawEllipse(D2D1::Ellipse({31,35},5,5),br,1.4f);dc->DrawLine({35,39},{40,44},br,1.4f);
+    Text(dc,br,query.empty()?TrPick(L"Buscar Widgets",L"Search Widgets"):query,13,D2D1::RectF(46,20,SIDE-23,52),query.empty()?muted:ink);
+    hits.clear();
+    auto order=CategoryOrder();order.insert(order.begin(),-1);
+    sideScroll=std::clamp(sideScroll,0.f,std::max(0.f,order.size()*ROW-(H-FOOT-64)));
+    dc->PushAxisAlignedClip(D2D1::RectF(10,64,SIDE-3,H-FOOT),D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    float sy=64-sideScroll;
+    for(int i:order){
+        auto r=D2D1::RectF(15,sy,SIDE-14,sy+ROW-3);
+        if(gallerylayout::Visible(r.top,r.bottom,64,H-FOOT)){
+            if(i==selected)fill(r,9,dark?C(1,1,1,.18f):C(.40f,.44f,.50f,.15f));
+            CategoryIcon(dc,br,i,D2D1::RectF(22,sy+4,49,sy+31),ink);
+            Text(dc,br,i<0?TrPick(L"Todos os Widgets",L"All Widgets"):Tr(g_w[i].name),14,D2D1::RectF(58,sy,SIDE-19,sy+ROW-3),ink,i==selected);
+            auto hit=r;hit.top=std::max(hit.top,64.f);hit.bottom=std::min(hit.bottom,H-FOOT);hits.push_back({0,i,0,hit});
+        }
+        sy+=ROW;
+    }
+    dc->PopAxisAlignedClip();
+    auto area=D2D1::RectF(SIDE+1,TOP,W-8,H-FOOT);
+    auto grid=gallerylayout::Make(SIDE+28,W-SIDE-56);
+    float factor=grid.cell/SMALL;
+    dc->PushAxisAlignedClip(area,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    float y=TOP+5-scroll;
+    auto heading=[&](const std::wstring& name){Text(dc,br,name,tahoe?13.f:15.f,D2D1::RectF(grid.left,y,W-20,y+26),tahoe?muted:ink,true);y+=tahoe?32.f:40.f;};
+    auto divider=[&](){br->SetColor(line);dc->DrawLine({grid.left,y},{W-28,y},br,1);y+=16;};
+    auto card=[&](int i,wchar_t size,float x,float yy,bool label){
+        auto& w=g_w[i];float ww=(size==L'p'?SMALL:MEDIUM)*factor,hh=(size==L'g'?LARGE:SMALL)*factor;
+        auto r=D2D1::RectF(x,yy,x+ww,yy+hh);
+        if(!gallerylayout::Visible(r.top,r.bottom+(label?22:0),area.top,area.bottom))return;
+        CardShadow(dc,br,r,factor,dark);Preview(dc,br,st,w,size,x,yy,factor,dark);
+        bool current=centralMode?CenterSize(w)==size:w.on&&TamanhoDe(w)==size;
+        if(current||(hoverIndex==i&&hoverSize==size)){
+            br->SetColor(current?C(.40f,.43f,.47f):blue);
+            dc->FillEllipse(D2D1::Ellipse({r.right-11,r.top+12},10,10),br);
+            Text(dc,br,current?L"\x2212":L"+",15,D2D1::RectF(r.right-21,r.top+2,r.right-1,r.top+22),WHITE,true,true);
+        }
+        if(label)Text(dc,br,size==L'p'?TrPick(L"Pequeno",L"Small"):size==L'm'?TrPick(L"Médio",L"Medium"):TrPick(L"Grande",L"Large"),12,D2D1::RectF(x,yy+hh+5,x+ww,yy+hh+25),muted,false,true);
+        auto hit=r;hit.top=std::max(hit.top,area.top);hit.bottom=std::min(hit.bottom,area.bottom);
+        if(hit.bottom>hit.top)hits.push_back({1,i,size,hit});
+    };
+    if(selected<0&&query.empty()){
+        if(tahoe){
+            const float artLeft=std::max(grid.left+105,W-140);
+            fill(D2D1::RectF(grid.left,y,W-28,y+104),14,dark?C(1,1,1,.07f):C(0,0,0,.055f));
+            Text(dc,br,(centralMode?L"Notification Center Widgets":TrPick(L"Widgets na Mesa",L"Widgets on Desktop")),15,D2D1::RectF(grid.left+15,y+11,artLeft-10,y+38),ink,true);
+            Text(dc,br,(centralMode?L"Choose widgets for Notification Center.":TrPick(L"Arraste widgets da galeria para a mesa.",L"Drag widgets from the gallery to your desktop.")),12,D2D1::RectF(grid.left+15,y+42,artLeft-10,y+76),muted);
+            auto art=D2D1::RectF(artLeft,y+14,W-43,y+90);
+            fill(art,8,dark?C(.17f,.29f,.42f,.8f):C(.45f,.68f,.86f,.8f));
+            float ax=art.left+8,ay=art.top+8,sz=std::clamp((art.right-art.left-21)/2,1.f,23.f);
+            fill(D2D1::RectF(ax,ay,ax+sz,ay+sz),5,C(1,1,1,.86f));
+            fill(D2D1::RectF(ax+sz+5,ay,ax+2*sz+5,ay+sz),5,C(.13f,.35f,.65f,.90f));
+            fill(D2D1::RectF(ax,ay+sz+5,ax+2*sz+5,ay+2*sz+5),5,C(1,1,1,.58f));
+            y+=118;
+        }
+        heading(TrPick(L"Sugestões",L"Suggestions"));
+        gallerylayout::Mosaic mosaic(grid.cols);
+        // Clock and calendar, wide forecast, large world clock, sunrise, then
+        // actual registered extensions. No fabricated providers or iPhone tiles.
+        const Kind preferred[]={K_CLOCK,K_CALENDAR,K_WORLD,K_WEATHER,K_SUN};
+        const wchar_t sizes[]={L'p',L'p',L'g',L'm',L'p'};
+        auto suggest=[&](int i,wchar_t size){
+            if(!TemTamanho(g_w[i],size))return;
+            auto slot=mosaic.Add(size==L'p'?1:2,size==L'g'?2:1);
+            card(i,size,grid.X(slot.x),y+slot.y*(grid.cell+grid.gap),false);
+        };
+        for(int k=0;k<5;k++)for(int i=0;i<(int)g_w.size();i++)if(g_w[i].kind==preferred[k]){suggest(i,sizes[k]);break;}
+        int extra=0;
+        for(int i=0;i<(int)g_w.size()&&extra<2;i++)if(g_w[i].kind==K_EXTENSION){
+            wchar_t size=TemTamanho(g_w[i],L'p')?L'p':TemTamanho(g_w[i],L'm')?L'm':L'g';suggest(i,size);++extra;
+        }
+        y+=mosaic.rows*(grid.cell+grid.gap)+12;divider();
+    }
+    bool found=false;
+    for(int i:order){
+        if(i<0||(selected>=0&&i!=selected)||!Match(g_w[i]))continue;
+        found=true;heading(Tr(g_w[i].name));
+        if(tahoe){
+            const float rowH=grid.Width(2);
+            for(int j=0;j<3;++j){
+                wchar_t size=L"pmg"[j];if(!TemTamanho(g_w[i],size))continue;
+                float ww=(size==L'p'?SMALL:MEDIUM)*factor,hh=(size==L'g'?LARGE:SMALL)*factor;
+                float x=grid.X(j*2)+(grid.Width(2)-ww)*.5f;
+                card(i,size,x,y+(rowH-hh)*.5f,false);
+                Text(dc,br,Tr(g_w[i].name),12,D2D1::RectF(grid.X(j*2),y+rowH+6,grid.X(j*2)+grid.Width(2),y+rowH+24),ink,true,true);
+                Text(dc,br,size==L'p'?TrPick(L"Pequeno",L"Small"):size==L'm'?TrPick(L"Médio",L"Medium"):TrPick(L"Grande",L"Large"),11,D2D1::RectF(grid.X(j*2),y+rowH+24,grid.X(j*2)+grid.Width(2),y+rowH+42),muted,false,true);
+            }
+            y+=rowH+50;divider();continue;
+        }
+        int col=0;float rowHeight=0;
+        for(wchar_t size:std::wstring(L"pmg")){
+            if(!TemTamanho(g_w[i],size))continue;
+            int span=size==L'p'?1:2;
+            if(col+span>grid.cols){y+=rowHeight+36;col=0;rowHeight=0;}
+            float hh=(size==L'g'?LARGE:SMALL)*factor;
+            card(i,size,grid.X(col),y,true);col+=span;rowHeight=std::max(rowHeight,hh);
+        }
+        y+=rowHeight+42;divider();
+    }
+    if(!found&&!query.empty())Text(dc,br,TrPick(L"Nenhum resultado",L"No Results"),15,D2D1::RectF(grid.left,y,W-20,y+40),muted);
+    content=std::max(0.f,y+scroll-TOP);
+    dc->PopAxisAlignedClip();
+    if(tahoe){
+        auto bar=[&](float x,float top,float bottom,float total,float offset){
+            float view=bottom-top;if(view<30||total<=view+1)return;
+            float len=std::max(22.f,view*view/total),pos=top+(view-len)*std::clamp(offset/(total-view),0.f,1.f);
+            fill(D2D1::RectF(x,top,x+4,bottom),2,dark?C(0,0,0,.15f):C(0,0,0,.06f));
+            fill(D2D1::RectF(x,pos,x+4,pos+len),2,dark?C(1,1,1,.40f):C(0,0,0,.27f));
+        };
+        bar(SIDE-7,66,H-FOOT-2,(float)order.size()*ROW,sideScroll);
+        bar(W-7,TOP,H-FOOT,content,scroll);
+    }
+    fill(D2D1::RectF(0,H-FOOT,W,H),0,dark?C(.10f,.10f,.12f,.28f):C(1,1,1,.24f));
+    br->SetColor(line);dc->DrawLine({0,H-FOOT},{W,H-FOOT},br,1);
+    Text(dc,br,TrPick(L"Arraste um widget para colocá-lo na mesa…",L"Drag a widget to place it on the desktop…"),13,D2D1::RectF(22,H-FOOT,W-130,H),ink,true);
+    auto done=D2D1::RectF(W-100,H-43,W-20,H-11);fill(done,8,ui::Accent());
+    Text(dc,br,TrPick(L"Concluído",L"Done"),13,done,WHITE,true,true);hits.push_back({2,0,0,done});
+    if(panelMask){dc->PopLayer();panelMask->Release();}
+    if(liquid::On())liquid::Rim(dc,D2D1::RectF(0,0,W,H),24,dark,tahoe?.65f:1.f);
+    if(st)st->Release();br->Release();ui::GpuEnd(surface);
+    if(glass){
+        float wp=(float)std::lround(W*scale),hp=(float)std::lround(H*scale);
+        auto tint=dark?C(.13f,.13f,.15f,tahoe?.78f:.60f):C(.96f,.96f,.98f,tahoe?.80f:.64f);
+        if(liquid::On())backdrop::SetPiecesStable(back,wp,hp,{{D2D1::RectF(0,0,wp,hp),24*scale}},tint,tahoe?26.f:12.f,!opening);
+        else backdrop::Set(back,wp,hp,24*scale,tint);
+    }
+}
+struct DropCell {int rc=-1,row=-1;POINT pixel{};float scale=1;};
+bool DesktopTarget(POINT p){
+    if(!StageWidgetsVisible()||g_drag)return false;
+    // Desktop widgets currently belong to the primary monitor only.
+    auto primary=MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY);
+    if(MonitorFromPoint(p,MONITOR_DEFAULTTONULL)!=primary)return false;
+    RECT work=shell::WorkAreaFor(primary),panel{};
+    if(!PtInRect(&work,p)||!GetWindowRect(wnd,&panel)||PtInRect(&panel,p))return false;
+    // Ignore only our floating drag preview, not ordinary application windows.
+    struct Target {POINT point;HWND result=nullptr;};Target target{p};
+    EnumWindows([](HWND h,LPARAM lp)->BOOL{
+        auto& t=*reinterpret_cast<Target*>(lp);
+        if(h==dragWindow||!IsWindowVisible(h)||IsIconic(h))return TRUE;
+        DWORD cloak=0;if(SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloak,sizeof(cloak)))&&cloak)return TRUE;
+        if(GetWindowLongPtrW(h,GWL_EXSTYLE)&WS_EX_TRANSPARENT)return TRUE;
+        RECT r{};if(!GetWindowRect(h,&r)||!PtInRect(&r,t.point))return TRUE;
+        t.result=h;return FALSE;
+    },reinterpret_cast<LPARAM>(&target));
+    wchar_t cls[80]{};if(target.result)GetClassNameW(target.result,cls,80);
+    return target.result&&(mesa::IsDeskClass(cls)||IsOurs(target.result));
+}
+Widget Sample(int index,wchar_t size){
+    auto& w=g_w[index];Widget sample{w.kind,w.id,w.name,SMALL,SMALL};sample.ext=w.ext;AplicaTamanho(sample,size);return sample;
+}
+bool FindDrop(int index,wchar_t size,POINT p,DropCell& out){
+    if(index<0||index>=(int)g_w.size()||!DesktopTarget(p))return false;
+    auto& w=g_w[index];if(!w.wnd||!TemTamanho(w,size))return false;
+    auto sample=Sample(index,size);auto grid=GridNow(w.wnd,&w,size);
+    POINT origin{p.x-(LONG)std::lround(sample.w*grid.sc/2),p.y-(LONG)std::lround(sample.h*grid.sc/2)};
+    Nearest(grid,sample,origin,out.rc,out.row,&w);
+    if(out.rc<0||out.row<0)return false;
+    out.pixel=CellPx(grid,sample,out.rc,out.row);out.scale=grid.sc;return true;
+}
+void CancelDrag(){
+    dragging=false;dragRendered=false;pressed=-1;
+    if(dragWindow)ShowWindow(dragWindow,SW_HIDE);
+    if(GetCapture()==wnd)ReleaseCapture();
+}
+void MoveDrag(POINT p){
+    if(pressed<0||pressed>=(int)g_w.size())return;
+    if(!dragging){
+        int limit=std::max(8,GetSystemMetrics(SM_CXDRAG)*2);
+        if(abs(p.x-down.x)<=limit&&abs(p.y-down.y)<=limit)return;
+        dragging=true;
+    }
+    if(!dragWindow){
+        HINSTANCE hi=GetModuleHandleW(nullptr);WNDCLASSW wc{};
+        wc.lpfnWndProc=GalleryBackProc;wc.hInstance=hi;wc.lpszClassName=L"ShellWidgetGalleryDrag";
+        RegisterClassW(&wc);
+        dragWindow=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_NOREDIRECTIONBITMAP|WS_EX_TRANSPARENT,
+            wc.lpszClassName,L"",WS_POPUP,0,0,1,1,nullptr,nullptr,hi,nullptr);
+        if(!dragWindow)return;
+        apps::ours.push_back(dragWindow);dragSurface.hwnd=dragWindow;
+    }
+    auto& w=g_w[pressed];auto sample=Sample(pressed,pressSize);auto grid=GridNow(w.wnd,&w,pressSize);
+    DropCell cell;bool valid=FindDrop(pressed,pressSize,p,cell);
+    float sc=grid.sc;int pw=(int)std::lround(sample.w*sc),ph=(int)std::lround(sample.h*sc);
+    POINT at{p.x-pw/2,p.y-ph/2};
+    // Snap visually only near a valid destination, otherwise follow the pointer.
+    if(valid&&abs(cell.pixel.x-at.x)<pw/3&&abs(cell.pixel.y-at.y)<ph/3)at=cell.pixel;
+    SetCursor(LoadCursorW(nullptr,valid?IDC_ARROW:IDC_NO));
+    SetWindowPos(dragWindow,HWND_TOPMOST,at.x,at.y,pw,ph,SWP_NOACTIVATE);
+    if(!dragRendered||dragSc!=sc){
+        auto* dc=ui::GpuBegin(dragSurface,pw,ph,sc);
+        if(dc){
+            ID2D1SolidColorBrush* br=nullptr;dc->CreateSolidColorBrush(WHITE,&br);
+            if(br){auto* st=RoundCaps(dc);Preview(dc,br,st,w,pressSize,0,0,1,ui::Dark());if(st)st->Release();br->Release();dragRendered=true;dragSc=sc;}
+            ui::GpuEnd(dragSurface);
+        }
+    }
+    if(dragRendered)SetWindowPos(dragWindow,HWND_TOPMOST,at.x,at.y,pw,ph,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+}
+void Apply(int index,wchar_t size,bool drop,POINT point){
+    if(index<0||index>=(int)g_w.size()||g_drag)return;
+    auto& w=g_w[index];if(!w.wnd||!TemTamanho(w,size))return;
+    if(centralMode){
+        if(drop)return;
+        shell::SetSetting(CenterKey(w).c_str(),CenterSize(w)==size?L"0":std::wstring(1,size));
+        PublishCentral();return;
+    }
+    auto key=std::wstring(L"widget.")+w.id;
+    if(!drop&&w.on&&TamanhoDe(w)==size){Show(w,false);shell::SetSetting((key+L".on").c_str(),L"0");return;}
+    DropCell cell;
+    // No preference or live widget changes until the complete drop is validated.
+    if(drop&&!FindDrop(index,size,point,cell))return;
+    AplicaTamanho(w,size);shell::SetSetting((key+L".tam").c_str(),std::wstring(1,size));
+    if(drop){w.rc=cell.rc;w.row=cell.row;SaveCell(w);}
+    Show(w,true);shell::SetSetting((key+L".on").c_str(),L"1");
+    if(w.rc>=0)SaveCell(w);
+    if(drop)Log(L"widget gallery: placed index=%d size=%c cell=%d,%d",index,size,w.rc,w.row);
+}
+LRESULT CALLBACK Proc(HWND h,UINT m,WPARAM wp,LPARAM lp){
+    switch(m){
+        case WM_PAINT:{PAINTSTRUCT ps;BeginPaint(h,&ps);EndPaint(h,&ps);Paint();return 0;}
+        case WM_TIMER:Paint();return 0;
+        case WM_MOUSEMOVE:{
+            if(pressed>=0){if(!centralMode){POINT p;GetCursorPos(&p);MoveDrag(p);}return 0;}
+            TRACKMOUSEEVENT tr{sizeof(tr),TME_LEAVE,h,0};TrackMouseEvent(&tr);
+            int index=-1;wchar_t size=0;
+            float x=GET_X_LPARAM(lp)/scale,y=GET_Y_LPARAM(lp)/scale;
+            for(auto& hit:hits)if(hit.kind==1&&Inside(hit.r,x,y)){index=hit.index;size=hit.size;break;}
+            if(index!=hoverIndex||size!=hoverSize){hoverIndex=index;hoverSize=size;Paint();}
+            return 0;
+        }
+        case WM_MOUSELEAVE:if(hoverIndex>=0){hoverIndex=-1;hoverSize=0;Paint();}return 0;
+        case WM_MOUSEWHEEL:{
+            if(pressed>=0)return 0;
+            POINT p;GetCursorPos(&p);ScreenToClient(h,&p);
+            if(p.x/scale<SIDE)sideScroll=std::clamp(sideScroll-GET_WHEEL_DELTA_WPARAM(wp)/120.f*58,0.f,std::max(0.f,(g_w.size()+1)*ROW-(H-FOOT-64)));
+            else scroll=std::clamp(scroll-GET_WHEEL_DELTA_WPARAM(wp)/120.f*84,0.f,std::max(0.f,content-(H-TOP-FOOT)));
+            Paint();return 0;
+        }
+        case WM_CHAR:
+            if(pressed>=0)return 0;
+            if(wp==8){if(!query.empty())query.pop_back();}
+            else if(wp>=32&&query.size()<80)query+=(wchar_t)wp;
+            else return 0;
+            searchFocused=true;selected=-1;scroll=0;Paint();return 0;
+        case WM_KEYDOWN:if(wp==VK_ESCAPE){if(pressed>=0){CancelDrag();Paint();}else Hide();return 0;}break;
+        case WM_LBUTTONDOWN:{
+            float x=GET_X_LPARAM(lp)/scale,y=GET_Y_LPARAM(lp)/scale;
+            searchFocused=Inside(D2D1::RectF(18,20,SIDE-18,52),x,y);
+            if(searchFocused){Paint();return 0;}
+            for(auto& hit:hits)if(Inside(hit.r,x,y)){
+                if(hit.kind==0){selected=hit.index;query.clear();scroll=0;hoverIndex=-1;hoverSize=0;Paint();}
+                else if(hit.kind==2)Hide();
+                else{pressed=hit.index;pressSize=hit.size;dragging=false;dragRendered=false;GetCursorPos(&down);SetCapture(h);if(GetCapture()!=h)CancelDrag();}
+                break;
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP:{
+            if(pressed<0)return 0;
+            int i=pressed;wchar_t t=pressSize;
+            POINT pos;GetCursorPos(&pos);
+            bool moved=dragging||abs(pos.x-down.x)>8||abs(pos.y-down.y)>8;
+            CancelDrag();
+            if(!moved){
+                POINT local=pos;ScreenToClient(h,&local);
+                for(auto& hit:hits)if(hit.kind==1&&hit.index==i&&hit.size==t&&Inside(hit.r,local.x/scale,local.y/scale)){
+                    Apply(i,t,false,pos);break;
+                }
+            }
+            else Apply(i,t,true,pos);
+            Paint();return 0;
+        }
+        case WM_CANCELMODE:case WM_CAPTURECHANGED:CancelDrag();return 0;
+        case WM_ACTIVATE:if(LOWORD(wp)==WA_INACTIVE&&pressed<0)Hide();return 0;
+        case WM_CLOSE:Hide();return 0;
+    }
+    return DefWindowProcW(h,m,wp,lp);
+}
+void Open(POINT pt,bool center){
+    RefreshWidgets();
+    centralMode=center;
+    if(!wnd){
+        HINSTANCE hi=GetModuleHandleW(nullptr);WNDCLASSW wc{};wc.lpfnWndProc=Proc;wc.hInstance=hi;wc.lpszClassName=L"ShellWidgetGallery";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);RegisterClassW(&wc);
+        wnd=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,wc.lpszClassName,L"Widget Gallery",WS_POPUP,0,0,10,10,nullptr,nullptr,hi,nullptr);
+        if(!wnd){Log(L"widget gallery: front creation failed");return;}apps::ours.push_back(wnd);surface.hwnd=wnd;
+        WNDCLASSW bc{};bc.lpfnWndProc=GalleryBackProc;bc.hInstance=hi;bc.lpszClassName=L"ShellWidgetGalleryFundo";RegisterClassW(&bc);
+        back=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_NOREDIRECTIONBITMAP,bc.lpszClassName,L"",WS_POPUP,0,0,10,10,nullptr,nullptr,hi,nullptr);
+        if(back){glass=backdrop::Attach(back);if(glass){
+            DWORD corner=1;DwmSetWindowAttribute(back,33,&corner,sizeof(corner));
+            COLORREF none=0xFFFFFFFE;DwmSetWindowAttribute(back,34,&none,sizeof(none));
+            apps::ours.push_back(back);
+        }else{DestroyWindow(back);back=nullptr;}}
+        Log(L"widget gallery: backdrop attached=%d",glass);
+    }
+    HMONITOR mon=MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(mon,&mi))return;
+    UINT dx=96,dy=96;scale=SUCCEEDED(GetDpiForMonitor(mon,MDT_EFFECTIVE_DPI,&dx,&dy))&&dx?dx/96.f:ui::Scale(wnd);
+    W=std::min(1200.f,(mi.rcWork.right-mi.rcWork.left)/scale-32);
+    H=std::min(640.f,(mi.rcWork.bottom-mi.rcWork.top)/scale-32);
+    SIDE=std::clamp(W*.235f,145.f,260.f);
+    if(W<450||H<240){Hide();Log(L"widget gallery: display too small");return;}
+    int w=(int)std::lround(W*scale),h=(int)std::lround(H*scale);
+    selected=-1;query.clear();scroll=sideScroll=0;hoverIndex=-1;hoverSize=0;searchFocused=true;
+    int x=mi.rcWork.left+(mi.rcWork.right-mi.rcWork.left-w)/2,y=mi.rcWork.bottom-h-12;
+    SetWindowPos(wnd,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE);
+    if(glass)SetWindowPos(back,wnd,x,y,w,h,SWP_NOACTIVATE);
+    Paint(true);
+    if(glass)SetWindowPos(back,wnd,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    ShowWindow(wnd,SW_SHOW);
+    SetForegroundWindow(wnd);SetFocus(wnd);SetTimer(wnd,1,5000,nullptr);
+}
+}
+void PublishCentral(){
+    std::vector<notificacoes::Widget> items;
+    for(size_t i=0;i<g_w.size();++i){
+        auto& w=g_w[i];auto size=wg::CenterSize(w);if(!size)continue;
+        float width=size==L'p'?164.f:344.f, height=size==L'g'?344.f:164.f;
+        std::wstring id=w.id;
+        items.push_back({width,height,[id,size](ID2D1DeviceContext* dc,float ww,float hh,bool dark){
+            auto* current=ById(id);if(!current||!TemTamanho(*current,size))return;
+            ID2D1SolidColorBrush* br=nullptr;if(FAILED(dc->CreateSolidColorBrush(WHITE,&br)))return;
+            auto* st=RoundCaps(dc);
+            Widget sample{current->kind,current->id,current->name,SMALL,SMALL};sample.ext=current->ext;AplicaTamanho(sample,size);
+            wg::Preview(dc,br,st,*current,size,0,0,std::min(ww/sample.w,hh/sample.h),dark,true);
+            if(st)st->Release();br->Release();
+        },[id]{if(auto* w=ById(id))Click(*w);},[id]{if(auto* w=ById(id)){shell::SetSetting(wg::CenterKey(*w).c_str(),L"0");PublishCentral();}}});
+    }
+    notificacoes::SetWidgets(std::move(items),[]{POINT p{};GetCursorPos(&p);wg::Open(p,true);});
+}
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     Widget* wd = Of(h);
     switch (m) {
@@ -1025,7 +1690,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 MoveWin(*g_drag, p.x, p.y);
                 Grid g = GridNow(g_drag->wnd);
                 Nearest(g, *g_drag, p, g_targetRc, g_targetRow);
-                g_ghostTo = CellPx(g, *g_drag, g_targetRc, g_targetRow);
+                if(g_targetRc>=0)g_ghostTo = CellPx(g, *g_drag, g_targetRc, g_targetRow);
             }
         }
         return 0;
@@ -1036,8 +1701,8 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if (m == WM_LBUTTONUP) ReleaseCapture();
             if (dragged) {  // encaixa na casa com a mola
                 d->rc = g_targetRc; d->row = g_targetRow;
-                SaveCell(*d);
-                AnimateTo(*d, CellPx(GridNow(d->wnd), *d, d->rc, d->row));
+                if(d->rc>=0){SaveCell(*d);AnimateTo(*d,CellPx(GridNow(d->wnd),*d,d->rc,d->row));}
+                else Reflow();
                 Animate(true);
             } else if (m == WM_LBUTTONUP) Click(*d);
         }
@@ -1058,9 +1723,73 @@ void CALLBACK OnForeground(HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG, DWORD, 
     if (mesa::IsDeskClass(c)) PostMessageW(g_timer, WM_WG_DESK, 0, 0);
 }
 
+void InitWidget(Widget& wd,HINSTANCE hi){
+        wd.back = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, L"ShellWidgetFundo", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
+        if (!wd.back) return;
+        wd.glass = backdrop::Attach(wd.back);
+        if (!wd.glass) {
+            DestroyWindow(wd.back);
+            wd.back = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"ShellWidgetFundo", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
+            DWORD corner = 2; DwmSetWindowAttribute(wd.back, 33, &corner, sizeof(corner));
+            ui::Acrylic(wd.back, g_dark ? 0x60201E1Eu : 0x30F6F6F6u);
+        } else { DWORD corner = 1; DwmSetWindowAttribute(wd.back, 33, &corner, sizeof(corner)); }
+        COLORREF none = 0xFFFFFFFE;
+        DwmSetWindowAttribute(wd.back, 34, &none, sizeof(none));
+        BOOL off = TRUE; DwmSetWindowAttribute(wd.back, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off));
+        wd.wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, L"ShellWidget", wd.name, WS_POPUP, 0, 0, 10, 10, wd.back, nullptr, hi, nullptr);
+        if (!wd.wnd) {if(wd.back)DestroyWindow(wd.back);wd.back=nullptr;return;}
+        DwmSetWindowAttribute(wd.wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off));
+        apps::ours.push_back(wd.wnd);
+        apps::ours.push_back(wd.back);
+        wd.s.hwnd = wd.wnd;
+        {
+            std::wstring t = shell::Setting((std::wstring(L"widget.") + wd.id + L".tam").c_str(), L"");
+            if (!t.empty()) AplicaTamanho(wd, t[0]);
+        }
+        wd.on=shell::Setting((std::wstring(L"widget.") + wd.id + L".on").c_str(), wd.ext?L"0":L"1") != L"0";
+    }
+void BindExtension(Widget& w,const wex::Def& d){
+    w.ownedExt=std::make_shared<const wex::Def>(d);
+    w.ext=w.ownedExt.get();w.id=w.ext->id.c_str();w.name=w.ext->name.c_str();
+}
+void DropWidget(Widget& w){
+    auto forget=[](HWND h){auto& v=apps::ours;v.erase(std::remove(v.begin(),v.end(),h),v.end());};
+    if(w.wnd){ui::GpuFree(w.s);forget(w.wnd);DestroyWindow(w.wnd);w.wnd=nullptr;}
+    if(w.back){if(w.glass)backdrop::Detach(w.back);forget(w.back);DestroyWindow(w.back);w.back=nullptr;}
+}
+void RefreshWidgets(){
+    // No mutation when gallery, drag, animated placement or a nested menu owns widget pointers.
+    if(g_widgetMenu||g_drag||!g_moves.empty()||(wg::wnd&&IsWindowVisible(wg::wnd)))return;
+    auto defs=wex::WidgetCatalog();bool changed=false;
+    for(size_t i=0;i<g_w.size();){
+        auto& w=g_w[i];if(!w.ext){++i;continue;}
+        auto d=std::find_if(defs.begin(),defs.end(),[&](const wex::Def& def){return def.id==w.id;});
+        if(d==defs.end()){
+            DropWidget(w);g_w.erase(g_w.begin()+i);changed=true;continue;
+        }
+        if(!wex::SameDefinition(*w.ext,*d)){
+            auto size=TamanhoDe(w);auto centerKey=wg::CenterKey(w);
+            auto center=shell::Setting(centerKey.c_str(),L"0");
+            BindExtension(w,*d);AplicaTamanho(w,size);
+            if(w.wnd)SetWindowTextW(w.wnd,w.name);
+            if(!center.empty()&&center[0]!=L'0'&&!TemTamanho(w,center[0])){
+                shell::SetSetting(centerKey.c_str(),std::wstring(1,TamanhoPadrao(w)));
+            }
+            changed=true;
+        }
+        ++i;
+    }
+    for(auto& d:defs){
+        if(ById(d.id)||g_w.size()>=21)continue;
+        Widget w{K_EXTENSION,nullptr,nullptr,SMALL,SMALL};
+        BindExtension(w,d);AplicaTamanho(w,TamanhoPadrao(w));w.on=false;
+        g_w.push_back(std::move(w));InitWidget(g_w.back(),GetModuleHandleW(nullptr));changed=true;
+    }
+    if(changed){Reflow();PublishCentral();Log(L"widgets: extension catalog reconciled");}
+}
 LRESULT CALLBACK TimerProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_WG_FRAME) { Frame(); return 0; }
-    if (m == WM_WG_DESK) { if (!g_drag) for (auto& w : g_w) if (w.on && BelowDesktop(w)) { for (auto& x : g_w) if (x.on) PlaceAtDesktop(x); break; } return 0; }
+    if (m == WM_WG_DESK) { if (!g_drag) for (auto& w : g_w) if (w.on && w.rc>=0 && BelowDesktop(w)) { for (auto& x : g_w) if (x.on && x.rc>=0) PlaceAtDesktop(x); break; } return 0; }
     if (m == WM_WX_READY) { for (auto& w : g_w) if (w.kind == K_WEATHER || w.kind == K_SUN) Paint(w); return 0; }
     if (m == WM_TIMER && wp == 1) {
         SYSTEMTIME t; GetLocalTime(&t);
@@ -1071,30 +1800,33 @@ LRESULT CALLBACK TimerProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         static int tick;
         bool checkZ = true;  // ordem das janelas: todo segundo, só pelo primeiro widget ligado (barato: para no primeiro achado)
         ++tick;
+        if(tick%5==0){RefreshWidgets();aerial_handoff::Service(shell::dir+L"\\WacOSAerial.scr");}
         {   // área de trabalho mudou (a barra de menus reservou a faixa de cima depois que os widgets nasceram, ou o
             // Dock mudou): reposiciona. O Shell muda a área sem avisar todo mundo, então o WM_SETTINGCHANGE não chegava
             // e os widgets ficavam por cima da barra de menus (17/11/2026)
-            static RECT lastWork{};
+            static RECT lastWork{}; static UINT lastDpi=0;
             RECT work = shell::WorkAreaFor(MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));  // a do Shell (issue #1)
-            if (!EqualRect(&work, &lastWork) && !g_drag && g_moves.empty()) {
+            UINT dpi=GetDpiForWindow(g_timer);
+            if ((!EqualRect(&work, &lastWork)||dpi!=lastDpi) && !g_drag && g_moves.empty()) {
+                lastDpi=dpi;
                 bool first = lastWork.right == 0;
                 lastWork = work;
                 (void)first;  // também na primeira: os widgets podem ter nascido com a área antiga (sem a barra)
-                for (auto& w : g_w) if (w.on) { Position(w, false); Paint(w); }
+                Reflow();
             }
         }
         bool below = false;
         if (checkZ) for (auto& w : g_w) if (w.on) { below = BelowDesktop(w); break; }
         for (auto& w : g_w) {
-            if (!w.on) continue;
+            if (!w.on || w.rc<0) continue;
             if (below) PlaceAtDesktop(w);
-            if (all || w.kind == K_CLOCK || w.kind == K_WORLD) Paint(w);
+            if (all || w.kind == K_CLOCK || w.kind == K_WORLD || (w.ext && tick%5==0)) Paint(w);
         }
         return 0;
     }
     if (m == WM_TIMER && wp == 2) { Fetch(); return 0; }
-    if (m == WM_DISPLAYCHANGE || (m == WM_SETTINGCHANGE && wp == SPI_SETWORKAREA)) {
-        for (auto& w : g_w) if (w.on) { Position(w, false); Paint(w); }
+    if (m == WM_DISPLAYCHANGE || m==WM_DPICHANGED || (m == WM_SETTINGCHANGE && wp == SPI_SETWORKAREA)) {
+        Reflow();
         return 0;
     }
     return DefWindowProcW(h, m, wp, lp);
@@ -1110,10 +1842,21 @@ LRESULT CALLBACK BackProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 // "Editar Widgets…" (menu da mesa e da Central): a lista dos widgets para ligar ou desligar, mesmo sem nenhum na
 // tela (antes só dava pelo menu de um widget: removidos todos, não havia como trazer de volta)
-void widgets::EditMenu(POINT pt) { if (!g_w.empty()) Menu(nullptr, pt); }
+void widgets::EditMenu(POINT pt) { if (!g_w.empty()) wg::Open(pt); }
 
 // Ajustes > Mesa e Dock > Personalizar a Mesa liga/desliga cada widget (widget.<id>.on): segue o arquivo
+void widgets::StageVisibilityChanged(){
+    bool show=StageWidgetsVisible();
+    for(auto& w:g_w){
+        if(!w.on||w.rc<0||!w.wnd)continue;
+        if(!show){ShowWindow(w.wnd,SW_HIDE);ShowWindow(w.back,SW_HIDE);}
+        else if(!IsWindowVisible(w.wnd)){ShowWindow(w.back,SW_SHOWNOACTIVATE);ShowWindow(w.wnd,SW_SHOWNOACTIVATE);PlaceAtDesktop(w);Paint(w);}
+    }
+}
 void widgets::SettingsChanged() {
+    static std::wstring appearanceKey;
+    auto nextKey=WidgetAppearanceKey()+std::wstring(ui::Dark()?L"/system-dark":L"/system-light");
+    if(nextKey!=appearanceKey){appearanceKey=nextKey;g_dark=ui::Dark();PaintAll();}
     // a cidade do tempo mudou (Tempo > Usar como Meu Local, ou "Editar Local…" do widget): busca já, sem esperar 15 min
     static cidade::Padrao def;
     static std::wstring lastPlace = shell::Setting(L"tempoLat", def.lat.c_str()) + L"," + shell::Setting(L"tempoLon", def.lon.c_str());
@@ -1121,7 +1864,8 @@ void widgets::SettingsChanged() {
     if (place != lastPlace) { lastPlace = place; Fetch(); }
     for (auto& wd : g_w) {
         if (!wd.wnd) continue;
-        bool want = shell::Setting((std::wstring(L"widget.") + wd.id + L".on").c_str(), L"1") != L"0";
+        if(wd.kind==K_WEATHER&&wd.on)InvalidateRect(wd.wnd,nullptr,FALSE);
+        bool want = shell::Setting((std::wstring(L"widget.") + wd.id + L".on").c_str(), wd.ext?L"0":L"1") != L"0";
         if (want != wd.on) Show(wd, want);
     }
 }
@@ -1138,7 +1882,7 @@ void widgets::Create(HINSTANCE hi) {
     RegisterClassW(&gc);
     g_ghost = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT, gc.lpszClassName, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
     g_ghostS.hwnd = g_ghost;
-    g_menuOwner = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, tc.lpszClassName, L"", WS_POPUP | WS_VISIBLE, -32000, -32000, 1, 1, nullptr, nullptr, hi, nullptr);
+    g_menuOwner = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, tc.lpszClassName, L"", WS_POPUP, -32000, -32000, 1, 1, nullptr, nullptr, hi, nullptr);
     SetLayeredWindowAttributes(g_menuOwner, 0, 0, LWA_ALPHA);
     apps::ours.push_back(g_menuOwner);
     apps::ours.push_back(g_ghost);
@@ -1148,34 +1892,16 @@ void widgets::Create(HINSTANCE hi) {
             { K_CALENDAR, L"calendario", L"Calendário", SMALL, SMALL },
             { K_WORLD, L"mundial", L"Relógio Mundial", MEDIUM, SMALL },
             { K_SUN, L"sol", L"Nascer do Sol", SMALL, SMALL } };
-    g_w.reserve(g_w.size());
+    g_w.reserve(g_w.size()+16);
+    for(auto& d:wex::WidgetCatalog()){
+        Widget w{K_EXTENSION,nullptr,nullptr,SMALL,SMALL};
+        BindExtension(w,d);AplicaTamanho(w,TamanhoPadrao(w));w.on=false;g_w.push_back(std::move(w));
+    }
     g_dark = ui::Dark();
     LoadCache();
-    for (auto& wd : g_w) {
-        wd.back = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, bc.lpszClassName, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
-        if (!wd.back) continue;
-        wd.glass = backdrop::Attach(wd.back);
-        if (!wd.glass) {
-            DestroyWindow(wd.back);
-            wd.back = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, bc.lpszClassName, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
-            DWORD corner = 2; DwmSetWindowAttribute(wd.back, 33, &corner, sizeof(corner));
-            ui::Acrylic(wd.back, g_dark ? 0x60201E1Eu : 0x30F6F6F6u);
-        } else { DWORD corner = 1; DwmSetWindowAttribute(wd.back, 33, &corner, sizeof(corner)); }
-        COLORREF none = 0xFFFFFFFE;
-        DwmSetWindowAttribute(wd.back, 34, &none, sizeof(none));
-        BOOL off = TRUE; DwmSetWindowAttribute(wd.back, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off));
-        wd.wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, wd.name, WS_POPUP, 0, 0, 10, 10, wd.back, nullptr, hi, nullptr);
-        if (!wd.wnd) continue;
-        DwmSetWindowAttribute(wd.wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off));
-        apps::ours.push_back(wd.wnd);
-        apps::ours.push_back(wd.back);
-        wd.s.hwnd = wd.wnd;
-        {
-            std::wstring t = shell::Setting((std::wstring(L"widget.") + wd.id + L".tam").c_str(), L"");
-            if (!t.empty()) AplicaTamanho(wd, t[0]);
-        }
-        Show(wd, shell::Setting((std::wstring(L"widget.") + wd.id + L".on").c_str(), L"1") != L"0");
-    }
+    for(auto& wd:g_w) InitWidget(wd,hi);
+    Reflow();
+    PublishCentral();
     SetTimer(g_timer, 1, 1000, nullptr);
     SetTimer(g_timer, 2, 15 * 60 * 1000, nullptr);
     SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForeground, 0, 0, WINEVENT_OUTOFCONTEXT);

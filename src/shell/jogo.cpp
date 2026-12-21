@@ -18,6 +18,7 @@
 namespace {
 
 std::atomic<bool> g_on{ false };  // lido também pela thread do índice
+bool g_frente = false;          // o jogo está na frente (o vidro real só sai enquanto ele estiver)
 bool g_enabled = true;
 DWORD g_pid = 0;
 int g_gone = 0;                 // verificações seguidas sem janela do jogo
@@ -39,7 +40,10 @@ const wchar_t* NOT_GAMES[] = { L"chrome.exe", L"msedge.exe", L"firefox.exe", L"o
                                // vidro real até reiniciar (22/11/2026). O jogo que ele abre é pego pelo motor ou pela tela cheia.
                                L"riot client.exe", L"riotclientux.exe", L"riotclientuxrender.exe", L"riotclientservices.exe",
                                L"eadesktop.exe", L"ealauncher.exe", L"upc.exe", L"ubisoftconnect.exe", L"battle.net.exe",
-                               L"galaxyclient.exe", L"rockstarlauncher.exe", L"epicwebhelper.exe", L"hoyoplay.exe" };
+                               L"galaxyclient.exe", L"rockstarlauncher.exe", L"epicwebhelper.exe", L"hoyoplay.exe",
+                               // o Wallpaper Engine fica em steamapps\common, mas é app de papel de parede: com a janela dele na frente
+                               // o modo jogo ligava e o vidro real ficava fosco (liga/desliga a cada poucos segundos)
+                               L"wallpaperui.exe", L"wallpaper32.exe", L"wallpaper64.exe", L"webwallpaper32.exe", L"webwallpaper64.exe" };
 
 std::wstring Lower(std::wstring s) { for (auto& c : s) c = towlower(c); return s; }
 
@@ -145,7 +149,8 @@ void Ganchos(bool on) {
 }
 
 void Eco(bool on) {
-    SetPriorityClass(GetCurrentProcess(), on ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
+    // fora do modo jogo: um pouco acima do normal (o Dock não trava quando outro app ocupa o processador; memoria.cpp)
+    SetPriorityClass(GetCurrentProcess(), on ? BELOW_NORMAL_PRIORITY_CLASS : ABOVE_NORMAL_PRIORITY_CLASS);
     PROCESS_POWER_THROTTLING_STATE s{ PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
                                       on ? (ULONG)PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0UL };
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s, sizeof(s));
@@ -153,6 +158,7 @@ void Eco(bool on) {
 
 void Apply(bool on) {
     g_on = on;
+    g_frente = on;
     Log(on ? L"modo jogo: ligado (%ls, pid %lu)" : L"modo jogo: desligado (%ls fechou)", g_name.c_str(), g_pid);
     backdrop::Reload();      // vidro real fora (backdrop.cpp confere jogo::Ativo)
     ponteiro::Pausar(on);    // sem Raw Input do mouse
@@ -166,6 +172,11 @@ void Apply(bool on) {
 void Check(HWND fg) {
     if (!g_enabled) return;
     if (g_on) {
+        // issue #160: com o jogo aberto mas outro app (ou a mesa) na frente, o vidro real volta; o vidro comum ficava
+        // cinza no Dock e nos widgets com a mesa do WacOS no lugar da do Windows
+        DWORD fp = 0; GetWindowThreadProcessId(fg, &fp);
+        bool frente = fp == g_pid;
+        if (frente != g_frente) { g_frente = frente; backdrop::Reload(); }
         if (HasWindow(g_pid)) { g_gone = 0; return; }
         if (++g_gone < 2) return;  // ~4 s sem janela nenhuma: o jogo fechou
         Apply(false);
@@ -215,3 +226,4 @@ void jogo::SoltarPosicao(WINEVENTPROC fn) {
         if (g_ganchos[i].fn == fn) { g_ganchos.erase(g_ganchos.begin() + i); Ganchos(!g_on); return; }
 }
 bool jogo::Ativo() { return g_on; }
+bool jogo::VidroPausado() { return g_on && g_frente; }

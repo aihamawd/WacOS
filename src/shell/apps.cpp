@@ -1,7 +1,12 @@
-﻿// Apps do Dock: os fixos (dock.txt; na primeira vez, os fixados na barra de tarefas do Windows),
+#include "../comum/iconnorm.h"
+// Apps do Dock: os fixos (dock.txt; na primeira vez, os fixados na barra de tarefas do Windows),
 // os abertos (janelas que apareceriam na barra de tarefas) e os recentes. Abrir, ativar, ocultar,
 // encerrar, fixar, abrir ao iniciar sessão.
 #include "shell.h"
+#include "wsm-icon-style-local.h"
+#include "compatibility-local.h"
+#include "dock-space-local.h"
+#include "dock-recents-local.h"
 #include "../comum/ajustes_arquivo.h"
 #include "../comum/jogos.h"
 #include <mutex>
@@ -24,6 +29,20 @@ std::vector<HWND> apps::ours;
 static std::wstring g_finderExe;
 
 static std::wstring Lower(std::wstring s) { for (auto& c : s) c = towlower(c); return s; }
+static constexpr wchar_t WSM_ID[] = L"aumid:wsm.app.";
+static constexpr wchar_t WSM_APPS_FOLDER[] = L"shell:AppsFolder\\WSM.App.";
+
+bool apps::IsWsmApp(const std::wstring& id) {
+    return id.starts_with(WSM_ID) && id.size() > std::size(WSM_ID) - 1 &&
+           id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789.-_", std::size(WSM_ID) - 1) == std::wstring::npos;
+}
+
+static std::wstring WsmBin(const std::wstring& exe) {
+    const auto lower = Lower(exe);
+    if (!lower.ends_with(L"\\bin\\wsmd.exe") && !lower.ends_with(L"\\bin\\wsmlaunch.exe")) return {};
+    return exe.substr(0, exe.find_last_of(L'\\'));
+}
+
 static std::wstring VerKey(const std::wstring& name);   // apps que se atualizam numa pasta nova (mais abaixo, perto de Launch)
 static std::vector<unsigned> VerNums(const std::wstring& name);
 static bool Heal(App& a);
@@ -122,8 +141,9 @@ static std::wstring AumidOfWindow(HWND h) {
 }
 
 // Os nossos apps aparecem só com o nome do app (como no Mac), na língua escolhida, nunca "Sequoia ...".
-// Vazio: não é um dos nossos.
-static std::wstring OurName(const std::wstring& exe) {
+// Vazio: não é um dos nossos. Todos os apps do pacote: antes só os 7 primeiros, e os outros (Relógio, Clima...)
+// apareciam na barra de menus com a descrição em inglês do .exe em qualquer idioma. O Launchpad usa o mesmo.
+std::wstring apps::OurName(const std::wstring& exe) {
     std::wstring f = Lower(exe.substr(exe.find_last_of(L'\\') + 1));
     struct N { const wchar_t* exe; const wchar_t* pt; const wchar_t* en; };
     static const N names[] = {
@@ -134,10 +154,23 @@ static std::wstring OurName(const std::wstring& exe) {
         { L"wacoscalculator.exe", L"Calculadora", L"Calculator" },
         { L"wacosnotes.exe", L"Notas", L"Notes" },
         { L"wacosscreenshot.exe", L"Captura de Tela", L"Screenshot" },
+        { L"wacospreview.exe", L"Pré-Visualização", L"Preview" },
+        { L"wacosreminders.exe", L"Lembretes", L"Reminders" },
+        { L"wacoscalendar.exe", L"Calendário", L"Calendar" },
+        { L"wacostextedit.exe", L"TextEdit", L"TextEdit" },
+        { L"wacosclock.exe", L"Relógio", L"Clock" },
+        { L"wacosweather.exe", L"Clima", L"Weather" },
+        { L"wacoscontacts.exe", L"Contatos", L"Contacts" },
+        { L"wacosphotos.exe", L"Fotos", L"Photos" },
+        { L"wacostimemachine.exe", L"Time Machine", L"Time Machine" },
+        { L"wacosmusic.exe", L"Música", L"Music" },
+        { L"wacosquicktime.exe", L"QuickTime Player", L"QuickTime Player" },
+        { L"wacosforcequit.exe", L"Forçar Encerrar Aplicativos", L"Force Quit Applications" },
     };
     for (auto& n : names) if (f == n.exe) return TrPick(n.pt, n.en);
     return L"";
 }
+using apps::OurName;
 
 void apps::Relabel() {
     for (auto& a : list) {
@@ -240,7 +273,9 @@ bool apps::LoneOwned(HWND h) {
 }
 
 // Janela que o Windows mostraria na barra de tarefas (as mesmas regras do Alt+Tab).
-static bool IsTaskbarWindow(HWND h) {
+// Global running-app inventory may include a verified off-Space shell cloak.
+// Current-desktop callers continue to use the original visibility rule.
+static bool IsTaskbarWindow(HWND h,IVirtualDesktopManager* desktops=nullptr) {
     if (!IsWindowVisible(h) || apps::IsShellWindow(h)) return false;
     // nenhuma janela do próprio Shell é "app" (no Alt+Tab rápido o "app anterior" chegava a ser o Shell,
     // e trocar para ele não fazia nada)
@@ -252,8 +287,16 @@ static bool IsTaskbarWindow(HWND h) {
     else if (owner && apps::LoneOwned(h)) lone = true;
     else if (owner || (ex & WS_EX_TOOLWINDOW) || (ex & WS_EX_NOACTIVATE)) return false;
     DWORD cloaked = 0;
-    DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-    if (cloaked) return false;
+    HRESULT cloakHr=DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof(cloaked));
+    if(desktops){
+        bool other=false;
+        if(dockspace::NeedsDesktopSwitch(cloaked)&&!lone){
+            BOOL current=TRUE;GUID id{};
+            other=SUCCEEDED(desktops->IsWindowOnCurrentVirtualDesktop(h,&current))&&!current&&
+                SUCCEEDED(desktops->GetWindowDesktopId(h,&id))&&!IsEqualGUID(id,GUID_NULL);
+        }
+        if(!dockspace::Include(true,true,SUCCEEDED(cloakHr),cloaked,other))return false;
+    }else if(cloaked)return false;
     wchar_t cls[64]; GetClassNameW(h, cls, 64);
     if (mesa::IsDeskClass(cls)) return false;
     for (auto c : { L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd" }) if (!wcscmp(cls, c)) return false;
@@ -262,11 +305,17 @@ static bool IsTaskbarWindow(HWND h) {
 }
 
 bool apps::IsAppWindow(HWND h) { return IsTaskbarWindow(h); }
+bool apps::OnOtherSpace(HWND h){
+    DWORD cloak=0;
+    if(!IsWindow(h)||FAILED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloak,sizeof(cloak))))return false;
+    return dockspace::NeedsDesktopSwitch(cloak);
+}
 
 App* apps::OfWindow(HWND h) {
     std::wstring id = IdOfWindow(h);
     if (App* a = FindById(id)) return a;
     std::wstring exe = Lower(ExeOfWindow(h));
+    if (IsWsmApp(id) || !WsmBin(exe).empty()) return nullptr;
     for (auto& a : list) if (!a.exe.empty() && a.exe == exe) return &a;
     return nullptr;
 }
@@ -357,17 +406,21 @@ bool apps::Refresh() {
         std::map<std::wstring, std::vector<AppWin>> found;  // id -> janelas (ordem Z)
         std::map<std::wstring, std::wstring> exeOf;
         std::vector<std::wstring> order;
+        IVirtualDesktopManager* desktops=nullptr;
     } ctx;
+    if(!mesa::Standalone())CoCreateInstance(CLSID_VirtualDesktopManager,nullptr,CLSCTX_ALL,IID_PPV_ARGS(&ctx.desktops));
     EnumWindows([](HWND h, LPARAM p) -> BOOL {
-        if (!IsTaskbarWindow(h)) return TRUE;
         auto& c = *(Ctx*)p;
+        if (!IsTaskbarWindow(h,c.desktops)) return TRUE;
         std::wstring id = IdOfWindow(h);
         // janela de um app fixo pelo .exe (inclusive app da Loja fixado pelo caminho dentro de WindowsApps, que
         // agora chega com o AUMID do processo): usa o id do fixo, senão aparecia duas vezes no Dock
         std::wstring exe = Lower(ExeOfWindow(h));
+        const bool wsm = !WsmBin(exe).empty();
+        if (wsm && !IsWsmApp(id)) return TRUE;  // a janela recebe o AUMID do app logo depois de abrir
         bool idFixo = false;  // um ícone do Dock já tem exatamente este id (ex.: o atalho da janela anônima do Firefox)
         for (auto& a : list) if (a.id == id && a.pinned) { idFixo = true; break; }
-        if (!idFixo) for (auto& a : list)
+        if (!idFixo && !wsm) for (auto& a : list)
             if (a.id != id && !a.exe.empty() && Lower(a.exe) == exe &&
                 (id.rfind(L"aumid:", 0) != 0 || a.id.rfind(L"aumid:", 0) != 0 || (a.pinned && ExeDeUmApp(exe)))) { id = a.id; break; }
         // app fixo que se atualizou enquanto o Shell rodava (o .exe novo está numa pasta de versão nova): é o mesmo
@@ -401,6 +454,7 @@ bool apps::Refresh() {
         c.exeOf[id] = exe;
         return TRUE;
     }, (LPARAM)&ctx);
+    if(ctx.desktops)ctx.desktops->Release();
     auto& found = ctx.found;
     auto& exeOf = ctx.exeOf;
     auto& order = ctx.order;
@@ -409,12 +463,13 @@ bool apps::Refresh() {
     for (auto& a : list) before += a.id + L"|" + std::to_wstring(a.wins.size()) + (a.recent ? L"r" : L"") + L";";
     for (auto& a : list) for (auto& w : a.wins) if (w.minimized) before += L"m" + std::to_wstring((ULONG_PTR)w.hwnd);
 
+    std::vector<std::wstring> justClosed;
     for (auto& a : list) {
         auto it = found.find(a.id);
         bool was = !a.wins.empty();
         a.wins = it != found.end() ? it->second : std::vector<AppWin>{};
         if (!a.wins.empty()) { a.launchedAt = 0; a.recent = false; }
-        (void)was;
+        if(was&&a.wins.empty()&&!a.pinned)justClosed.push_back(a.id);
     }
     for (auto& id : order) {  // abertos que não estão no Dock
         if (FindById(id)) continue;
@@ -427,6 +482,12 @@ bool apps::Refresh() {
         bool pacote = id.rfind(L"aumid:", 0) == 0;
         if (pacote) x.launch = L"shell:AppsFolder\\" + AumidOfWindow(x.wins[0].hwnd);
         else x.launch = ExeOfWindow(x.wins[0].hwnd);
+        if (IsWsmApp(id)) {
+            x.name = x.wins.front().title;
+            list.push_back(std::move(x));
+            Log(L"dock: aberto %ls (%ls)", list.back().name.c_str(), id.c_str());
+            continue;
+        }
         {
             std::wstring arq = OurName(pacote ? x.exe : x.launch);
             if (arq.empty()) { arq = (pacote ? x.exe : x.launch); arq = arq.substr(arq.find_last_of(L'\\') + 1); if (arq.size() > 4) arq.resize(arq.size() - 4); }
@@ -446,11 +507,18 @@ bool apps::Refresh() {
         Log(L"dock: aberto %ls (%ls)", x.name.c_str(), x.id.c_str());
     }
     // sem seção de recentes: o app que não está fixo sai do Dock assim que fecha (só fica enquanto abre)
-    recent.clear();
-    list.erase(std::remove_if(list.begin(), list.end(), [](const App& a) {
-        return !a.pinned && a.wins.empty() && (a.launchedAt == 0 || GetTickCount() - a.launchedAt > 20000);
-    }), list.end());
-    // ordem: fixos (na ordem do usuário), depois abertos/recentes
+    const DWORD now=GetTickCount();
+    std::vector<dockrecent::Entry> entries;
+    for(auto& a:list){
+        bool active=!a.wins.empty()||(a.launchedAt&&now-a.launchedAt<=20000);
+        entries.push_back({a.id,a.pinned,active,std::find(justClosed.begin(),justClosed.end(),a.id)!=justClosed.end()});
+    }
+    recent=dockrecent::Reconcile(entries,recent);
+    if(shell::Setting(L"dock_recent_enabled",L"1")==L"0")recent.clear();
+    for(auto& a:list)a.recent=!a.pinned&&a.wins.empty()&&std::find(recent.begin(),recent.end(),a.id)!=recent.end();
+    list.erase(std::remove_if(list.begin(),list.end(),[&](const App& a){
+        return !a.pinned&&a.wins.empty()&&!a.recent&&(!a.launchedAt||now-a.launchedAt>20000);
+    }),list.end());
     std::stable_partition(list.begin(), list.end(), [](const App& a) { return a.pinned; });
 
     std::wstring after;
@@ -488,6 +556,11 @@ std::wstring apps::CustomIconDir() {
 static std::vector<std::wstring> CustomKeys(const std::wstring& name, const std::wstring& exe) {
     std::vector<std::wstring> k;
     std::wstring e = exe;
+    if(Lower(e).starts_with(L"aumid:")){
+        if(auto key=IconKey(Lower(e));!key.empty())k.push_back(key);
+        if(auto n=IconKey(name);!n.empty())k.push_back(n);
+        return k;
+    }
     size_t sl = e.find_last_of(L"\\/");
     if (sl != std::wstring::npos) e = e.substr(sl + 1);
     if (e.size() > 4 && !_wcsicmp(e.c_str() + e.size() - 4, L".exe") && e.find(L':') == std::wstring::npos) {
@@ -550,15 +623,17 @@ void apps::Renomear(const std::wstring& name, const std::wstring& exe) {
     shell::Abrir(L"open", (shell::dir + L"\\" EXE_SETTINGS).c_str(), (L"\"--pagina=" + pedido + L"\"").c_str());
 }
 
-std::wstring apps::CustomIcon(const std::wstring& name, const std::wstring& exe) {
-    std::wstring dir = CustomIconDir();
-    if (dir.empty()) return L"";
-    for (auto& k : CustomKeys(name, exe)) {
-        std::wstring f = dir + k + L".png";
-        if (GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES) return f;
+static std::wstring CustomVariant(const std::wstring& name,const std::wstring& exe,bool dark){
+    auto dir=apps::CustomIconDir();if(dir.empty())return L"";
+    for(auto& k:CustomKeys(name,exe)){
+        auto f=dir+k+(dark?L".dark.png":L".png");
+        DWORD attr=GetFileAttributesW(f.c_str());
+        if(attr!=INVALID_FILE_ATTRIBUTES&&!(attr&FILE_ATTRIBUTE_DIRECTORY))return f;
     }
     return L"";
 }
+std::wstring apps::CustomIcon(const std::wstring& name,const std::wstring& exe){return CustomVariant(name,exe,false);}
+std::wstring apps::CustomDarkIcon(const std::wstring& name,const std::wstring& exe){return CustomVariant(name,exe,true);}
 
 // PNG (BGRA pré-multiplicado na memória; o arquivo vai com alfa normal)
 static bool SavePng(const std::wstring& path, UINT w, UINT h, const std::vector<BYTE>& pbgra) {
@@ -588,14 +663,19 @@ static bool SavePng(const std::wstring& path, UINT w, UINT h, const std::vector<
 
 // Lê a imagem escolhida (foto pelo WIC; .ico/.exe/.dll pelo ícone do Windows, no maior tamanho), deixa quadrada
 // (centrada, fundo transparente), no máximo 512 px, e grava nos nomes do app. Roda fora da thread da interface.
-static bool SaveCustomIcon(const std::wstring& name, const std::wstring& exe, const std::wstring& src) {
+static bool SaveCustomIcon(const std::wstring& name,const std::wstring& exe,const std::wstring& src,bool dark) {
     UINT w = 0, h = 0;
     std::vector<BYTE> px;
     std::wstring ext = src.size() > 4 ? src.substr(src.size() - 4) : L"";
     for (auto& c : ext) c = towlower(c);
     bool icon = ext == L".ico" || ext == L".exe" || ext == L".dll" || ext == L".lnk";
-    bool ok = icon ? ui::ShellImage(src, 256, w, h, px, true) : ui::LoadPhoto(src, 512, w, h, px);
-    if (!ok && !icon) ok = ui::ShellImage(src, 256, w, h, px, true);
+    // Decode the selected image itself, never a generic shell file icon.
+    std::wstring longPath=src;
+    if(!src.starts_with(L"\\\\?\\")&&src.size()>=240){
+        if(src.starts_with(L"\\\\"))longPath=L"\\\\?\\UNC\\"+src.substr(2);
+        else if(src.size()>2&&src[1]==L':')longPath=L"\\\\?\\"+src;
+    }
+    bool ok=icon?ui::ShellImage(src,256,w,h,px,true):ui::LoadPhoto(longPath,512,w,h,px);
     if (!ok || !w || !h || px.size() < (size_t)w * h * 4) { Log(L"ícone próprio: não deu para ler %ls", src.c_str()); return false; }
     if (icon) ui::TrimToSquare(w, h, px);
     if (w != h) {  // quadrada, centrada
@@ -611,7 +691,14 @@ static bool SaveCustomIcon(const std::wstring& name, const std::wstring& exe, co
     SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
     auto keys = CustomKeys(name, exe);
     bool any = false;
-    for (auto& k : keys) any |= SavePng(dir + k + L".png", w, h, px);
+    // Stable identity file is authoritative. Legacy names remain readable
+    // but never write a common executable name for packaged or WSM apps.
+    if(!keys.empty()){
+        auto suffix=dark?L".dark.png":L".png";
+        any=SavePng(dir+keys.front()+suffix,w,h,px);
+        if(any&&!Lower(exe).starts_with(L"aumid:"))
+            for(size_t i=1;i<keys.size();i++)SavePng(dir+keys[i]+suffix,w,h,px);
+    }
     Log(L"ícone próprio: %ls <- %ls (%ux%u, %ls)", name.c_str(), src.c_str(), w, h, any ? L"gravado" : L"ERRO ao gravar");
     return any;
 }
@@ -621,9 +708,17 @@ static void AvisarIconeMudou() {
     if (HWND s = FindWindowW(L"ShellMensagens", nullptr)) PostMessageW(s, msg, 0, 0);
 }
 
-void apps::ChooseIcon(const std::wstring& name, const std::wstring& exe) {
+static void ChooseIconVariant(const std::wstring& name,const std::wstring& exe,bool dark) {
     // numa thread própria (STA): a janela de Abrir é modal e a interface do Shell não pode parar (o vigia o reiniciaria)
-    std::thread([name, exe] {
+    std::thread([name,exe,dark]{
+        // Finder path also decodes with WIC on this worker: initialize COM
+        // before either picker path, and balance it on every return.
+        struct ComScope{HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);~ComScope(){if(SUCCEEDED(hr))CoUninitialize();}} com;
+        if(FAILED(com.hr))return;
+        auto save=[&](const std::wstring& path){
+            if(SaveCustomIcon(name,exe,path,dark))AvisarIconeMudou();
+            else MessageBoxW(nullptr,TrPick(L"Não foi possível ler ou gravar a imagem selecionada.",L"Could not decode or save the selected image. The previous icon was kept."),L"WacOS",MB_OK|MB_ICONWARNING);
+        };
         // Primeiro o Finder em modo escolher (a janela de Abrir do Mac, issue #8): o mesmo exe que atende o
         // Abrir/Salvar dos outros programas; ele passa o pedido para a reserva e devolve 0 = escolheu.
         // Sem o Finder (ou se ele não abrir), cai na janela de Abrir do Windows, como antes.
@@ -661,13 +756,12 @@ void apps::ChooseIcon(const std::wstring& name, const std::wstring& exe) {
                 }
                 DeleteFileW(res);
                 Log(L"ícone próprio: Finder escolher terminou (%lu)%ls", code, path.empty() ? L"" : L", arquivo escolhido");
-                if (!path.empty() && SaveCustomIcon(name, exe, path)) AvisarIconeMudou();
+                if(!path.empty()){if(path.front()==0xFEFF)path.erase(0,1);save(path);}
                 return;
             }
             DeleteFileW(res);
             Log(L"ícone próprio: Finder não abriu (%lu); janela do Windows", GetLastError());
         }
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         IFileOpenDialog* dlg = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
             std::wstring imgs = Tr(L"Imagens"), icos = Tr(L"Ícones e programas");
@@ -689,15 +783,21 @@ void apps::ChooseIcon(const std::wstring& name, const std::wstring& exe) {
                 IShellItem* it = nullptr;
                 PWSTR p = nullptr;
                 if (SUCCEEDED(dlg->GetResult(&it)) && SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
-                    if (SaveCustomIcon(name, exe, p)) AvisarIconeMudou();
+                    save(p);
                     CoTaskMemFree(p);
                 }
                 if (it) it->Release();
             }
             dlg->Release();
         }
-        CoUninitialize();
     }).detach();
+}
+void apps::ChooseIcon(const std::wstring& name,const std::wstring& exe){ChooseIconVariant(name,exe,false);}
+void apps::ChooseDarkIcon(const std::wstring& name,const std::wstring& exe){ChooseIconVariant(name,exe,true);}
+void apps::RestoreDarkIcon(const std::wstring& name,const std::wstring& exe){
+    auto dir=CustomIconDir();if(dir.empty())return;
+    bool changed=false;for(auto& k:CustomKeys(name,exe))changed=DeleteFileW((dir+k+L".dark.png").c_str())||changed;
+    if(changed)AvisarIconeMudou();
 }
 
 bool apps::HasCustomIcon(const std::wstring& name, const std::wstring& exe) { return !CustomIcon(name, exe).empty(); }
@@ -706,7 +806,10 @@ void apps::RestoreIcon(const std::wstring& name, const std::wstring& exe) {
     std::wstring dir = CustomIconDir();
     if (dir.empty()) return;
     int n = 0;
-    for (auto& k : CustomKeys(name, exe)) if (DeleteFileW((dir + k + L".png").c_str())) n++;
+    for(auto& k:CustomKeys(name,exe)){
+        if(DeleteFileW((dir+k+L".png").c_str()))n++;
+        if(DeleteFileW((dir+k+L".dark.png").c_str()))n++;
+    }
     Log(L"ícone próprio: %ls volta ao original (%d arquivo(s))", name.c_str(), n);
     if (n) AvisarIconeMudou();
 }
@@ -722,7 +825,7 @@ void apps::ReloadIcons() {
 
 static std::wstring PackIconFor(const App& a) {
     // ícone escolhido pelo usuário (acima) vem antes de tudo
-    if (std::wstring own = apps::CustomIcon(a.finder ? L"Finder" : a.name, a.finder ? L"" : (a.exe.empty() ? a.id : a.exe)); !own.empty()) return own;
+    if (std::wstring own=apps::CustomIcon(a.finder?L"Finder":a.name,a.finder?L"":(a.id.starts_with(L"aumid:")?a.id:a.exe.empty()?a.id:a.exe));!own.empty())return own;
     static std::map<std::wstring, std::wstring> pack;  // nome normalizado -> arquivo
     static int loaded = -1;  // tema com que a lista foi montada (Tahoe usa icones\tahoe antes do Sequoia)
     int tema = liquid::Leopard() ? 3 : liquid::Golden() ? 2 : liquid::On() ? 1 : 0;  // Golden Gate usa icones\goldengate antes do Tahoe; Leopard, icones\leopard antes do Sequoia
@@ -756,10 +859,18 @@ static std::wstring PackIconFor(const App& a) {
         { L"windowsterminal", L"terminal" }, { L"wt", L"terminal" }, { L"taskmgr", L"activitymonitor" }, { L"monitoratividade", L"activitymonitor" }, { L"monitordeatividade", L"activitymonitor" }, { L"notas", L"notes" }, { L"sequoiacalculator", L"calculator" }, { L"sequoiaterminal", L"terminal" }, { L"sequoiaactivitymonitor", L"activitymonitor" }, { L"sequoianotes", L"notes" }, { L"sequoiasettings", L"settings" }, { L"systemsettings", L"settings" }, { L"ajustes", L"settings" }, { L"ajustesdosistema", L"settings" },
         { L"mbam", L"malwarebytes" }, { L"steamwebhelper", L"steam" }, { L"ms-teams", L"teams" }, { L"olk", L"outlook" },
         { L"photoshop", L"photoshop" }, { L"illustrator", L"illustrator" }, { L"sublime_text", L"sublimetext" },
+        { L"quicktime", L"quicktimeplayer" },
     };
     std::wstring exeBase = a.exe.substr(a.exe.find_last_of(L'\\') + 1);
     if (exeBase.size() > 4) exeBase.resize(exeBase.size() - 4);
-    for (const std::wstring& k : { Norm(a.name), Norm(exeBase) }) {
+    // issue #84: navegadores feitos sobre o Chromium (Helium, Chromium, Ungoogled...) também se chamam chrome.exe e
+    // ganhavam o ícone do Google Chrome. O chrome.exe só vale como Chrome dentro de uma pasta do Google.
+    if (Norm(exeBase) == L"chrome" && Lower(a.exe).find(L"\\google\\") == std::wstring::npos) exeBase.clear();
+    // os nossos apps (WacOS<App>.exe): o nome vem na língua do WacOS ("Danh bạ", "Lembretes"), que não é o nome do
+    // arquivo do ícone; sem o "WacOS" o nome do .exe é o nome em inglês (WacOSContacts -> Contacts.png)
+    std::wstring nossa = Norm(exeBase);
+    nossa = nossa.rfind(L"wacos", 0) == 0 ? nossa.substr(5) : L"";
+    for (const std::wstring& k : { Norm(a.name), Norm(exeBase), nossa }) {
         if (k.empty()) continue;
         auto it = pack.find(k);
         if (it != pack.end()) return it->second;
@@ -776,13 +887,34 @@ std::wstring apps::PackIconByName(const std::wstring& name, const std::wstring& 
 
 void apps::EnsureIcon(App& a, int px) {
     if (!a.icon.empty() && (a.mac || (int)std::max(a.iw, a.ih) >= px)) return;
+    if (IsWsmApp(a.id)) {
+        auto own=CustomIcon(a.name,a.id);
+        if(!own.empty()&&ui::LoadPng(own,a.iw,a.ih,a.icon)){a.mac=true;return;}
+        if(wsm_icon::PhoneArt(a.id,a.iw,a.ih,a.icon)){a.mac=true;return;}
+        const auto bin = WsmBin(a.exe);
+        if (!bin.empty()) {
+            const auto path = bin.substr(0, bin.find_last_of(L'\\')) + L"\\runtime\\apps\\icons\\" +
+                              a.id.substr(std::size(WSM_ID) - 1) + L".ico";
+            if (ui::LoadPng(path, a.iw, a.ih, a.icon)) { if(wsm_icon::Phone(a.id))iconnorm::Normalize(a.iw,a.ih,a.icon,ui::Dark(),true); a.mac = true; return; }
+            a.icon.clear();
+        }
+        if (Lower(a.launch).ends_with(L".lnk") && ui::ShellImage(a.launch, px, a.iw, a.ih, a.icon, true))
+            a.mac = true;
+        return;
+    }
     std::wstring png = PackIconFor(a);
-    if (!png.empty() && ui::LoadPng(png, a.iw, a.ih, a.icon)) { a.mac = true; return; }
+    if (!png.empty() && ui::LoadPng(png, a.iw, a.ih, a.icon)) {
+        if(!liquid::Leopard()&&!a.finder)iconnorm::Normalize(a.iw,a.ih,a.icon,liquid::Golden()||ui::Dark(),true);
+        a.mac = true; return;
+    }
     if (a.finder) return;
     if (!ui::ShellImage(a.launch, px, a.iw, a.ih, a.icon, true))
         if (!ui::ShellImage(a.launch, px, a.iw, a.ih, a.icon, false) && !a.exe.empty())
             ui::ShellImage(a.exe, px, a.iw, a.ih, a.icon, true);
-    if (!a.icon.empty()) ui::TrimToSquare(a.iw, a.ih, a.icon);
+    if (!a.icon.empty()) {
+        if(!liquid::Leopard()&&iconnorm::Normalize(a.iw,a.ih,a.icon,liquid::Golden()||ui::Dark()))a.mac=true;
+        else ui::TrimToSquare(a.iw,a.ih,a.icon);
+    }
 }
 
 // Apps feitos com Chromium/Electron param de desenhar quando estão cobertos por outra janela, e a
@@ -793,11 +925,8 @@ static const wchar_t* NO_OCCLUSION = L"--disable-features=CalculateNativeWinOccl
 static bool IsChromium(const std::wstring& exe) {
     std::wstring base = exe.substr(exe.find_last_of(L'\\') + 1);
     for (auto& ch : base) ch = towlower(ch);
-    for (auto n : { L"chrome.exe", L"msedge.exe", L"brave.exe", L"vivaldi.exe", L"opera.exe", L"arc.exe", L"thorium.exe" })
-        if (base == n) return true;
-    std::wstring dir = exe.substr(0, exe.find_last_of(L'\\'));
-    return GetFileAttributesW((dir + L"\\chrome_100_percent.pak").c_str()) != INVALID_FILE_ATTRIBUTES ||  // Electron
-           GetFileAttributesW((dir + L"\\resources\\app.asar").c_str()) != INVALID_FILE_ATTRIBUTES;
+    // Electron runtime files do not establish that the app accepts browser CLI flags.
+    return compatibility::BrowserFlag(base);
 }
 
 // "{GUID-de-pasta-conhecida}\resto\app.exe" (nome do shell:AppsFolder de apps de desktop) → caminho real
@@ -815,6 +944,18 @@ static std::wstring ExpandKnownFolder(const std::wstring& p) {
 
 // O ativador segura quem chama até o app terminar de abrir (a Segurança do Windows leva vários segundos):
 // numa thread separada, senão a interface do Shell para e o vigia o reinicia achando que travou.
+// Only the verified packaged ChatGPT app; never change other Electron apps
+// or override explicit caller direction arguments. Normal activation does
+// not restart an existing process; these arguments affect the next cold start.
+static std::wstring PackagedFrameArgs(const std::wstring& id,const std::wstring& args){
+    if(_wcsicmp(id.c_str(),L"OpenAI.Codex_2p2nqsd0c76g0!App") ||
+       !liquid::Golden() || shell::Setting(L"barra_mac_propria",L"1")!=L"1" ||
+       shell::Setting(L"chatgpt_reserved_caption",L"1")!=L"1")return args;
+    if(args.find(L"--force-ui-direction")!=std::wstring::npos ||
+       args.find(L"--force-text-direction")!=std::wstring::npos)return args;
+    return args.empty()?L"--force-ui-direction=rtl --force-text-direction=ltr":
+       args+L" --force-ui-direction=rtl --force-text-direction=ltr";
+}
 bool apps::ActivatePackaged(const std::wstring& target, const std::wstring& args) {
     if (target.rfind(L"shell:AppsFolder\\", 0) != 0) return false;
     std::wstring id = target.substr(17);
@@ -827,7 +968,8 @@ bool apps::ActivatePackaged(const std::wstring& target, const std::wstring& args
             Sleep(2500);
             if (!*done && mesa::Standalone()) mesa::NeedExplorer(id);
         }).detach();
-    std::thread([id, args, done] {
+    std::wstring frameArgs=PackagedFrameArgs(id,args);
+    std::thread([id, args=std::move(frameArgs), done] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         DWORD t0 = GetTickCount();
         IApplicationActivationManager* am = nullptr;
@@ -856,14 +998,9 @@ bool apps::LaunchNoOcclusion(const std::wstring& target, const std::wstring& arg
         std::wstring id = t.substr(17);
         if (id.find(L'!') != std::wstring::npos) {  // app empacotado (AUMID): o .exe não abre direto, só pelo ativador
             if (hint.empty() || !IsChromium(hint)) return false;
-            IApplicationActivationManager* am = nullptr;
-            if (FAILED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&am)))) return false;
-            std::wstring all = std::wstring(NO_OCCLUSION) + (args.empty() ? L"" : L" " + args);
-            DWORD pid = 0;
-            HRESULT hr = am->ActivateApplication(id.c_str(), all.c_str(), AO_NONE, &pid);
-            am->Release();
-            if (SUCCEEDED(hr)) Log(L"abrindo sem oclusão (miniatura viva no Mission Control): %ls", id.c_str());
-            return SUCCEEDED(hr);
+            if(args.find(L"--disable-features")!=std::wstring::npos)return false;
+            std::wstring all=std::wstring(NO_OCCLUSION)+(args.empty()?L"":L" "+args);
+            return apps::ActivatePackaged(target,all);
         }
         t = ExpandKnownFolder(id);
         if (t.find(L'\\') == std::wstring::npos) {
@@ -896,34 +1033,9 @@ bool apps::LaunchNoOcclusion(const std::wstring& target, const std::wstring& arg
     } else if (low.size() > 4 && low.compare(low.size() - 4, 4, L".exe") == 0) exe = t;
     else if (exe.empty() && !hint.empty()) exe = hint;  // sem caminho: usa o .exe das janelas do app
     if (exe.empty() || GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
-    std::wstring base = exe.substr(exe.find_last_of(L'\\') + 1);
-    for (auto& ch : base) ch = towlower(ch);
-    if (base != L"update.exe" && !IsChromium(exe)) {
-        // lançador do Squirrel (Discord, Slack...): o app de verdade está em app-x.y.z\ ao lado do Update.exe
-        std::wstring dir2 = exe.substr(0, exe.find_last_of(L'\\'));
-        WIN32_FIND_DATAW fd;
-        HANDLE h = FindFirstFileW((dir2 + L"\\app-*").c_str(), &fd);
-        bool electron = false;
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                if (IsChromium(dir2 + L"\\" + fd.cFileName + L"\\" + exe.substr(exe.find_last_of(L'\\') + 1))) electron = true;
-            } while (!electron && FindNextFileW(h, &fd));
-            FindClose(h);
-        }
-        if (electron && GetFileAttributesW((dir2 + L"\\Update.exe").c_str()) != INVALID_FILE_ATTRIBUTES) {
-            cmdArgs = L"--processStart " + exe.substr(exe.find_last_of(L'\\') + 1);
-            exe = dir2 + L"\\Update.exe";
-            base = L"update.exe";
-        }
-    }
-    std::wstring all;
-    if (base == L"update.exe" && cmdArgs.find(L"--processStart") != std::wstring::npos) {
-        // Discord e outros apps Squirrel: o Update.exe repassa os argumentos ao app
-        all = cmdArgs + L" --process-start-args \"" + NO_OCCLUSION + L"\"";
-    } else {
-        if (!IsChromium(exe)) return false;
-        all = cmdArgs + (cmdArgs.empty() ? L"" : L" ") + NO_OCCLUSION;
-    }
+    if(!IsChromium(exe)||cmdArgs.find(L"--disable-features")!=std::wstring::npos||
+       args.find(L"--disable-features")!=std::wstring::npos)return false;
+    std::wstring all=cmdArgs+(cmdArgs.empty()?L"":L" ")+NO_OCCLUSION;
     if (!args.empty()) all += L" " + args;
     HINSTANCE r = ShellExecuteW(nullptr, L"open", exe.c_str(), all.c_str(), dir.empty() ? nullptr : dir.c_str(), SW_SHOWNORMAL);
     if ((INT_PTR)r <= 32) return false;
@@ -1070,6 +1182,7 @@ static void LaunchNow(App a, const std::wstring& args);
 void apps::Launch(App& a, const std::wstring& args) {
     a.launchedAt = a.abertoEm = GetTickCount();
     AllowSetForegroundWindow(ASFW_ANY);  // o app aberto pela thread vem para a frente
+    EsperaAbrir();
     std::thread([c = a, args] {
         HRESULT ci = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         LaunchNow(c, args);
@@ -1077,6 +1190,19 @@ void apps::Launch(App& a, const std::wstring& args) {
     }).detach();
 }
 static void LaunchNow(App a, const std::wstring& args) {
+    if (apps::IsWsmApp(a.id)) {
+        if (Lower(a.launch).ends_with(L".lnk")) {
+            ShellExecuteW(nullptr, L"open", a.launch.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        } else {
+            const auto bin = WsmBin(a.exe);
+            if (!bin.empty() && a.launch.starts_with(WSM_APPS_FOLDER)) {
+                const auto bundle = a.launch.substr(std::size(WSM_APPS_FOLDER) - 1);
+                if (WSM_ID + Lower(bundle) == a.id)
+                    ShellExecuteW(nullptr, L"open", (bin + L"\\wsmlaunch.exe").c_str(), bundle.c_str(), bin.c_str(), SW_SHOWNORMAL);
+            }
+        }
+        return;
+    }
     if (a.pinned) {
         std::wstring id0 = a.id;
         if (Heal(a)) shell::NaInterface([id0, id = a.id, exe = a.exe, launch = a.launch] {
@@ -1108,10 +1234,50 @@ static void LaunchNow(App a, const std::wstring& args) {
 }
 
 static void ForceForeground(HWND h) {
-    if (SetForegroundWindow(h)) return;
+    if (SetForegroundWindow(h)&&GetForegroundWindow()==h) return;
     // o clique foi para o nosso processo, então costuma funcionar; senão, o truque do Alt
     shell::LiberaFrente();
     SetForegroundWindow(h);
+    if(GetForegroundWindow()!=h){
+        wchar_t cls[64]{};GetClassNameW(h,cls,64);
+        if(wcscmp(cls,L"WsmRootlessWindowClass")==0)shell::TrazPraFrente(h);
+    }
+}
+
+// apps::EsperaAbrir (issues #268 e #254)
+static ULONGLONG g_abrindo;        // quando um app foi aberto (0 = nada esperando)
+static HWND g_abriu;               // a janela que apareceu
+static ULONGLONG g_abriuEm;
+static HWINEVENTHOOK g_abrindoEv;
+static void CALLBACK VigiaAbriu(HWND, UINT, UINT_PTR id, DWORD) {
+    HWND h = g_abriu;
+    bool clicou = GetAsyncKeyState(VK_LBUTTON) < 0 || GetAsyncKeyState(VK_RBUTTON) < 0;
+    if (!h || !IsWindow(h) || !IsWindowVisible(h) || IsIconic(h) || clicou || GetTickCount64() - g_abriuEm > 1500) { KillTimer(nullptr, id); g_abriu = nullptr; return; }
+    HWND fg = GetForegroundWindow();
+    DWORD pa = 0, pf = 0;
+    GetWindowThreadProcessId(h, &pa);
+    if (fg) GetWindowThreadProcessId(fg, &pf);
+    if (fg == h || pf == pa) return;  // na frente (ou outra janela dele, como a principal depois da de abertura)
+    if (fg && shell::Nossa(fg) && GetAncestor(fg, GA_ROOT) == fg && IsWindowVisible(fg)) {
+        wchar_t c[64] = {}; GetClassNameW(fg, c, 64);
+        if (wcsncmp(c, L"ShellSpotlight", 14)) return;  // um painel nosso aberto depois (menu, Launchpad): fica
+    }
+    wchar_t c[64] = {}; if (fg) GetClassNameW(fg, c, 64);
+    Log(L"apps: o app aberto foi para trás (frente: %ls); trazendo de volta", c);
+    KillTimer(nullptr, id); g_abriu = nullptr;
+    shell::TrazPraFrente(h);
+}
+static void CALLBACK AbriuJanela(HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG, DWORD, DWORD) {
+    if (obj != OBJID_WINDOW || !h || !g_abrindo) return;
+    if (GetTickCount64() - g_abrindo > 8000) { g_abrindo = 0; return; }
+    if (GetAncestor(h, GA_ROOT) != h || shell::Nossa(h) || !IsTaskbarWindow(h)) return;
+    g_abrindo = 0;
+    g_abriu = h; g_abriuEm = GetTickCount64();
+    SetTimer(nullptr, 0, 100, VigiaAbriu);
+}
+void apps::EsperaAbrir() {
+    g_abrindo = GetTickCount64();
+    if (!g_abrindoEv) g_abrindoEv = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, AbriuJanela, 0, 0, WINEVENT_OUTOFCONTEXT | shell::SemProprio());
 }
 
 // Ocultar: por baixo é minimizar (o Windows não deixa esconder janela de outro programa com segurança),
@@ -1126,8 +1292,31 @@ bool apps::IsHidden(HWND h) {
     return true;
 }
 
-void apps::Activate(App& a) {
-    if (a.wins.empty()) { Launch(a); return; }
+void apps::ActivateWindow(HWND h){
+    if(!IsWindow(h))return;
+    bool changed=false;
+    if(OnOtherSpace(h)&&!mesas::SwitchForWindow(h,changed)){Log(L"dock: selected window desktop unavailable");return;}
+    g_hiddenWins.erase(h);
+    if(IsIconic(h)){
+        if(!changed){
+            RECT slot=dock::MinimizeTarget(h);
+            if(slot.right<=slot.left)slot=dock::AppIconTarget(h);
+            if(slot.right>slot.left&&slot.bottom>slot.top&&genio::Restore(h,slot))return;
+        }
+        ShowWindowAsync(h,SW_RESTORE);
+    }
+    ForceForeground(h);
+}
+void apps::Activate(App& app) {
+    if(app.wins.empty()){Launch(app);return;}
+    // Prefer the current Space, as before. Only switch if no local window exists.
+    App a;a.name=app.name;
+    HWND other=nullptr;
+    for(const auto& w:app.wins)if(IsWindow(w.hwnd)){
+        if(OnOtherSpace(w.hwnd)){if(!other)other=w.hwnd;}
+        else a.wins.push_back(w);
+    }
+    if(a.wins.empty()){if(other)ActivateWindow(other);return;}
     {   // estava oculto: todas as janelas voltam, na ordem em que estavam
         std::vector<HWND> back;
         for (auto& w : a.wins) if (IsHidden(w.hwnd)) back.push_back(w.hwnd);
@@ -1146,8 +1335,11 @@ void apps::Activate(App& a) {
     bool anyShown = false;
     for (auto& w : a.wins) if (!w.minimized) anyShown = true;
     if (!anyShown) {  // tudo minimizado: volta a mais recente
-        shell::Restaurar(a.wins[0].hwnd);
-        ForceForeground(a.wins[0].hwnd);
+        HWND h=a.wins[0].hwnd;
+        RECT slot=dock::AppIconTarget(h);
+        if(slot.right>slot.left&&slot.bottom>slot.top&&genio::Restore(h,slot))return;
+        shell::Restaurar(h);
+        ForceForeground(h);
         return;
     }
     for (int i = (int)a.wins.size() - 1; i >= 0; i--)  // de trás para frente: a ordem entre elas se mantém
@@ -1160,7 +1352,8 @@ bool apps::OcultaComGenio(HWND h) { return h && h == g_ocultaGenio; }
 void apps::Hide(App& a) {
     DWORD now = GetTickCount();
     std::vector<HWND> hs;
-    for (auto& w : a.wins) if (!w.minimized && !IsIconic(w.hwnd)) { g_hiddenWins[w.hwnd] = now; hs.push_back(w.hwnd); }
+    for (auto& w : a.wins) if (!w.minimized && !IsIconic(w.hwnd) && !OnOtherSpace(w.hwnd)) { g_hiddenWins[w.hwnd] = now; hs.push_back(w.hwnd); }
+    if(hs.empty())return;
     g_ocultaGenio = nullptr;
     {   // a de cima na ordem da tela
         for (HWND z = GetTopWindow(nullptr); z && !g_ocultaGenio; z = GetWindow(z, GW_HWNDNEXT))
@@ -1180,38 +1373,13 @@ void apps::Hide(App& a) {
     if (cx.next) SetForegroundWindow(cx.next);
     Log(L"dock: %ls oculto (%zu janelas)", a.name.c_str(), hs.size());
 }
-// Encerrar = como o "Finalizar tarefa": mata os processos das janelas do app na hora, sem perguntar.
-// Apps da loja vivem dentro do ApplicationFrameHost (que hospeda todos eles): ali vale o processo da
-// janela de dentro, nunca o hospedeiro. O Arquivos (o Finder) e o Explorer só recebem o pedido de fechar.
+// Normal Quit requests graceful close for every top-level application window.
+ // Force Quit is provided separately by the Force Quit application.
 void apps::Quit(App& a) {
-    std::vector<DWORD> pids;
-    for (auto& w : a.wins) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(w.hwnd, &pid);
-        std::wstring exe = ExeOfWindow(w.hwnd);
-        exe = exe.substr(exe.find_last_of(L'\\') + 1);  // só o nome do arquivo, minúsculo e sem ".exe"
-        for (auto& c : exe) c = towlower(c);
-        if (exe.size() > 4 && exe.compare(exe.size() - 4, 4, L".exe") == 0) exe.resize(exe.size() - 4);
-        if (exe == L"applicationframehost") {
-            struct Find { DWORD host, inner; } f{ pid, 0 };
-            EnumChildWindows(w.hwnd, [](HWND c, LPARAM l) -> BOOL {
-                auto* f = (Find*)l;
-                DWORD p = 0; GetWindowThreadProcessId(c, &p);
-                if (p && p != f->host) { f->inner = p; return FALSE; }
-                return TRUE;
-            }, (LPARAM)&f);
-            pid = f.inner;
-        }
-        if (a.finder || !pid || pid == GetCurrentProcessId() || exe == L"explorer" || exe == L"shell" || exe == L"sequoiashell") { PostMessageW(w.hwnd, WM_CLOSE, 0, 0); continue; }
-        if (std::find(pids.begin(), pids.end(), pid) == pids.end()) pids.push_back(pid);
-    }
-    for (DWORD pid : pids) {
-        if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid)) {
-            TerminateProcess(h, 1);
-            CloseHandle(h);
-        }
-    }
-    Log(L"dock: encerrado %ls (%zu processos)", a.name.c_str(), pids.size());
+    std::vector<HWND> hs;
+    for(const auto& w:a.wins)if(IsWindow(w.hwnd)&&std::find(hs.begin(),hs.end(),w.hwnd)==hs.end())hs.push_back(w.hwnd);
+    for(HWND h:hs)PostMessageW(h,WM_CLOSE,0,0);
+    Log(L"dock: graceful quit requested for %ls (%zu windows)",a.name.c_str(),hs.size());
 }
 
 void apps::SetPinned(App& a, bool pin) {
@@ -1248,7 +1416,7 @@ bool apps::PinPath(const std::wstring& path, int at) {
     // já está no Dock (fixo ou aberto): só fixa
     for (auto& a : list) {
         if (a.finder) continue;
-        if (a.id == id || (!t.empty() && Lower(a.exe) == t)) { if (!a.pinned) SetPinned(a, true); return true; }
+        if (a.id == id || (!IsWsmApp(id) && !t.empty() && Lower(a.exe) == t)) { if (!a.pinned) SetPinned(a, true); return true; }
     }
     App x;
     x.id = id;

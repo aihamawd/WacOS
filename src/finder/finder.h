@@ -27,6 +27,8 @@ namespace gfx {
 extern IDWriteFactory* dw;
 bool Init(HWND hwnd);
 void Resize(UINT w, UINT h);
+bool FrameHealthy();
+bool ReserveReady();
 ID2D1DeviceContext* Begin(float dpi);  // já com BeginDraw; desenhe em DIPs
 void End(double* ms = nullptr);         // EndDraw + Present (ms: soma o tempo de cada um em ms[0] e ms[1])
 ID2D1Bitmap* CreateBitmapBGRA(UINT w, UINT h, const void* pixels, UINT stride);  // pré-multiplicado
@@ -119,8 +121,10 @@ void Panel(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F r, floa
 // Borda de rolagem: desenhe a parte que rola num contexto fora da tela (SceneBegin..SceneEnd, mesmo DIP do
 // principal) e componha com SceneDraw: nítida em `area` e, na faixa de cima (`band` DIPs), desfocada e sumindo.
 ID2D1DeviceContext* SceneBegin(ID2D1DeviceContext* main, int slot, D2D1_SIZE_F dip, float dpi);  // nullptr: desenhe direto
-void SceneEnd(int slot);
+bool SceneEnd(int slot);
+bool ToolbarGlass(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F r, bool dark);
 const wchar_t* SceneError();  // por que SceneBegin devolveu nullptr
+void SceneReset();
 void SceneDraw(ID2D1DeviceContext* dc, int slot, D2D1_RECT_F area, float band, D2D1_COLOR_F fade = D2D1::ColorF(0, 0, 0, 0));  // fade: cor do fundo para onde a faixa vai
 }
 
@@ -135,6 +139,8 @@ struct DropSpot {
     int index = -1;     // SIDEBAR_INSERT: posição nos favoritos; TAG: etiqueta
     int item = -1;      // item do conteúdo destacado
     int row = -1;       // linha da barra lateral destacada
+    int seg = -1;       // trecho da barra de caminho destacado
+    bool programa = false;  // FOLDER sobre um programa (.exe, .bat...): ele abre com os arquivos (issue #208)
 };
 DropSpot DropSpotAt(POINT clientPx);
 void SetDropFeedback(const DropSpot& spot);
@@ -189,4 +195,5 @@ ID2D1Bitmap* Frame();
 namespace info {
 // admin: janela aberta como administrador (privilégios editáveis); px/py: posição (INT_MIN = ao lado do Finder)
 void Show(const std::wstring& path, HWND anchor, const std::wstring& family, bool dark, bool admin = false, int px = -2147483647 - 1, int py = 0);
+void ShowStandalone(const std::wstring& path, const std::wstring& family, bool dark, int px, int py);
 }

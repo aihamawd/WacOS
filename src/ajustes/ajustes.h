@@ -75,6 +75,17 @@ ID2D1Bitmap* BitmapFromFile(const std::wstring& path, UINT maxPx);  // miniatura
 int Menu(D2D1_RECT_F anchor, const std::vector<std::wstring>& opts, int cur);  // menu do Mac embaixo de anchor (DIP); índice ou -1
 void PopupBadge(Ctx& c, float cx, float cy);  // ⌃⌄ (no Tahoe, num círculo cinza), como nos menus das linhas
 void ButtonFace(Ctx& c, D2D1_RECT_F b, const std::wstring& label);  // botão comum (no Tahoe, cápsula cinza)
+void RectButtonFace(Ctx& c, D2D1_RECT_F b, const std::wstring& label);  // Tahoe rounded-rectangle button (e.g. Wallpaper header)
+
+struct Popover {
+    bool open = false;
+    D2D1_RECT_F anchor{};
+    float w = 344, h = 168;
+    std::function<void(Ctx&, D2D1_RECT_F)> draw;
+    std::function<bool(D2D1_POINT_2F, D2D1_RECT_F, bool drag)> input;
+};
+void OpenPopover(Popover p);
+void ClosePopover();
 
 // Ajustes do Shell (Dock, barra de menus...): %APPDATA%\Shell\ajustes.txt
 std::wstring Setting(const wchar_t* key, const wchar_t* def);
@@ -109,6 +120,8 @@ void SetInputVolume(float v);
 struct AudioDev { std::wstring id, name; bool isDefault; };
 std::vector<AudioDev> AudioDevices(bool output);
 bool SetDefaultAudio(const std::wstring& id);
+struct AppAudio { std::wstring name; std::function<float()> volume; std::function<void(float)> setVolume; };
+std::vector<AppAudio> AppAudioSessions();
 
 // Wi-Fi (wlanapi)
 struct WifiNet { std::wstring ssid; int signal; bool secure, known, connected; };

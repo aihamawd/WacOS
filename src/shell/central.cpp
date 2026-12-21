@@ -2,6 +2,7 @@
 // com Wi-Fi/Bluetooth/AirDrop, Foco, Mission Control, Espelhamento de Tela, brilho, volume e o que está
 // tocando. Medidas tiradas de capturas do Sequoia (painel de 320 pt, blocos com 10 pt de margem).
 #include "shell.h"
+#include "extensions.h"
 #include "../menu/context_menu.h"
 #include "../comum/simbolos.h"
 #include <dwmapi.h>
@@ -16,9 +17,13 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Devices.Radios.h>
+#include <winrt/Windows.Devices.Bluetooth.h>
+#include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
+#include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <algorithm>
@@ -33,9 +38,13 @@
 #include "../comum/idioma.h"
 #include "../comum/nomes.h"
 #include <array>
+#include <map>
 #include <intrin.h>
 #include "../comum/vidro.h"
 #include <bluetoothapis.h>
+#include <cfgmgr32.h>
+#include <cfg.h>
+#pragma comment(lib, "cfgmgr32.lib")
 #pragma comment(lib, "bthprops.lib")
 
 #pragma comment(lib, "windowsapp.lib")
@@ -56,10 +65,46 @@ const ULONG_PTR KEY_MARK = 0x53484C4C;
 
 HWND g_wnd, g_back;
 ui::GpuSurface g_s;
+// A small environmental luminance field; no full-screen readback on animation frames.
+constexpr int LUMA_C=12,LUMA_R=24;
+std::vector<float> g_ccLuma;
+std::map<std::pair<int,int>,bool> g_ccInk;
+void OpeningLuma(RECT r){
+    g_ccLuma.clear();g_ccInk.clear();
+    HDC src=GetDC(nullptr);if(!src)return;
+    HDC mem=CreateCompatibleDC(src);
+    BITMAPINFO bi{};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=LUMA_C;
+    bi.bmiHeader.biHeight=-LUMA_R;bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;bi.bmiHeader.biCompression=BI_RGB;
+    void* data=nullptr;HBITMAP bmp=mem?CreateDIBSection(src,&bi,DIB_RGB_COLORS,&data,nullptr,0):nullptr;
+    if(bmp&&data){
+        auto old=SelectObject(mem,bmp);SetStretchBltMode(mem,HALFTONE);SetBrushOrgEx(mem,0,0,nullptr);
+        if(StretchBlt(mem,0,0,LUMA_C,LUMA_R,src,r.left,r.top,r.right-r.left,r.bottom-r.top,SRCCOPY)){
+            GdiFlush();g_ccLuma.resize(LUMA_C*LUMA_R);auto* b=(const BYTE*)data;
+            for(int i=0;i<LUMA_C*LUMA_R;++i)g_ccLuma[i]=(.0722f*b[i*4]+.7152f*b[i*4+1]+.2126f*b[i*4+2])/255.f;
+        }
+        SelectObject(mem,old);
+    }
+    if(bmp)DeleteObject(bmp);if(mem)DeleteDC(mem);ReleaseDC(nullptr,src);
+}
+bool LightControl(D2D1_RECT_F r,float w,float h){
+    if(g_ccLuma.size()!=LUMA_C*LUMA_R||w<=0||h<=0)return !ui::Dark();
+    // Ignore the strongly refracted perimeter: choose ink for the readable interior.
+    float sum=0;int n=0;
+    for(int y=0;y<LUMA_R;++y)for(int x=0;x<LUMA_C;++x){
+        float xx=(x+.5f)*w/LUMA_C,yy=(y+.5f)*h/LUMA_R;
+        if(xx>=r.left+4&&xx<r.right-4&&yy>=r.top+4&&yy<r.bottom-4){sum+=g_ccLuma[y*LUMA_C+x];++n;}
+    }
+    float raw=n?sum/n:.5f;
+    // Approximate the regular material's neutral tint before selecting high-contrast ink.
+    float value=raw*.76f+.28f*.24f;
+    auto key=std::make_pair((int)std::round(r.left/8),(int)std::round(r.top/8));
+    auto it=g_ccInk.find(key);bool light=it==g_ccInk.end()?value>.47f:it->second?value>.42f:value>.52f;
+    g_ccInk[key]=light;return light;
+}
 bool g_open, g_glass, g_menu;
 double g_openAt;   // ms de anim::Now
 DWORD g_closedAt;
-IDWriteTextFormat *g_tfBold, *g_tfSmall, *g_tfTile, *g_tfGlyph;
+IDWriteTextFormat *g_tfBold, *g_tfSmall, *g_tfTile, *g_tfDet;  // g_tfDet: linhas do detalhe Wi-Fi/Bluetooth (à esquerda, no meio da altura)
 
 // ---- estado (lido em threads; a janela só desenha)
 std::mutex g_mx;
@@ -81,7 +126,7 @@ std::atomic<bool> g_mediaBusy{ false };
 
 // ---- interação
 enum HitId { H_WIFI_BTN, H_WIFI, H_BT_BTN, H_BT, H_AIRDROP, H_FOCUS, H_MISSION, H_STAGE, H_MIRROR, H_DISPLAY, H_BRIGHT, H_SOUND, H_VOLUME, H_OUTPUT,
-             H_PLAY, H_NEXT, H_EDIT, H_DARK, H_SHOT, H_REMOVE, H_EXTRA,
+             H_PLAY, H_NEXT, H_PREV, H_EDIT, H_DARK, H_SHOT, H_REMOVE, H_EXTRA,
              H_FOCUS_TEXT, H_DET_PANEL, H_DET_SWITCH, H_DET_ROW, H_DET_SET, H_NIGHT };  // Tahoe: módulos expandidos
 struct Hit { HitId id; D2D1_RECT_F r; int arg = -1; };  // arg: H_REMOVE/H_EXTRA = índice no layout
 std::vector<Hit> g_hits;
@@ -136,7 +181,7 @@ bool Tahoe() { return liquid::On(); }
 // cápsula 2×1, Tocando Agora 2×2, Tela/Som 4×1), em ordem, cada um no primeiro lugar livre (como no Mac).
 // "Editar Controles": um "−" em cada um tira, a galeria (janela ao lado) põe. Ajuste: cc_layout (ids com "|").
 struct Ctl { const wchar_t* id; const wchar_t* name; const wchar_t* cat; int w, h; const wchar_t* sym; wchar_t fb; };
-const Ctl CTLS[] = {
+std::vector<Ctl> CTLS = {
     { L"wifi", L"Wi‑Fi", L"Conectividade", 2, 1, L"wifi", 0xE701 },
     { L"tocando", L"Tocando Agora", L"Tocando Agora", 2, 2, L"play.fill", 0xE768 },
     { L"bluetooth", L"Bluetooth", L"Conectividade", 2, 1, L"proprio.bluetooth", 0xE702 },
@@ -163,9 +208,11 @@ const Ctl CTLS[] = {
     { L"cronometro", L"Cronômetro", L"Relógio", 1, 1, L"stopwatch", 0xE916 },
     { L"temporizador", L"Temporizador", L"Relógio", 1, 1, L"timer", 0xE823 },
     { L"luznoturna", L"Night Shift", L"Tela e Brilho", 1, 1, L"sun.max", 0xE706 },
+    { L"hdr", L"HDR", L"Tela e Brilho", 1, 1, L"sparkles", 0xE7F8 },
+    { L"ajustestela", L"Ajustes de Tela", L"Tela e Brilho", 1, 1, L"display", 0xE7F8 },
     { L"bateria", L"Modo de Baixo Consumo", L"Bateria", 1, 1, L"battery.25", 0xE850 },
 };
-const int NCTLS = (int)(sizeof(CTLS) / sizeof(CTLS[0]));
+int NCTLS = (int)CTLS.size();
 const Ctl* FindCtl(const std::wstring& id) { for (auto& c : CTLS) if (id == c.id) return &c; return nullptr; }
 const wchar_t* DEFAULT_LAYOUT = L"wifi|tocando|bluetooth|airdrop|organizador|espelhar|escuro|captura|foco|tela|som";
 // arrastando um controle (editando): a ordem de prévia (os outros abrem espaço) e onde ele está
@@ -314,10 +361,7 @@ void End(float opacity, bool visible) {
 // forte no canto de cima à direita e sumindo aos poucos para a esquerda e para baixo. Uma janela que não
 // recebe cliques, atrás da Central, com o fosco do Shell recortado por um degradê radial (máscara).
 namespace veil {
-namespace wuc = winrt::Windows::UI::Composition;
 HWND w;
-wuc::Desktop::DesktopWindowTarget target{ nullptr };
-wuc::ContainerVisual root{ nullptr };
 bool ok;
 
 const UINT WM_VEIL_CLICK = WM_APP + 72;
@@ -338,44 +382,9 @@ void Create(HINSTANCE hi) {
     owner = g_wnd;
     DWORD corner = 1; DwmSetWindowAttribute(w, 33, &corner, sizeof(corner));
     COLORREF none = 0xFFFFFFFE; DwmSetWindowAttribute(w, 34, &none, sizeof(none));
-    try {
-        auto comp = backdrop::Compositor();
-        if (!comp) return;
-        BOOL on = TRUE;
-        DwmSetWindowAttribute(w, 17 /*DWMWA_USE_HOSTBACKDROPBRUSH*/, &on, sizeof(on));
-        auto interop = comp.as<ABI::Windows::UI::Composition::Desktop::ICompositorDesktopInterop>();
-        winrt::check_hresult(interop->CreateDesktopWindowTarget(w, FALSE,
-            reinterpret_cast<ABI::Windows::UI::Composition::Desktop::IDesktopWindowTarget**>(winrt::put_abi(target))));
-        root = comp.CreateContainerVisual();
-        root.RelativeSizeAdjustment({ 1, 1 });
-        auto mask = [&](float a0, float a1, float a2) {  // degradê radial a partir do canto de cima à direita
-            auto rg = comp.CreateRadialGradientBrush();
-            rg.EllipseCenter({ 1, 0 });
-            rg.EllipseRadius({ 1, 1 });
-            rg.ColorStops().Append(comp.CreateColorGradientStop(0, { (uint8_t)(a0 * 255), 255, 255, 255 }));
-            rg.ColorStops().Append(comp.CreateColorGradientStop(0.5f, { (uint8_t)(a1 * 255), 255, 255, 255 }));
-            rg.ColorStops().Append(comp.CreateColorGradientStop(1, { (uint8_t)(a2 * 255), 255, 255, 255 }));
-            return rg;
-        };
-        auto blur = comp.CreateSpriteVisual();
-        blur.RelativeSizeAdjustment({ 1, 1 });
-        auto mb = comp.CreateMaskBrush();
-        mb.Source(backdrop::Frost());
-        mb.Mask(mask(1, 0.9f, 0));
-        blur.Brush(mb);
-        auto dim = comp.CreateSpriteVisual();
-        dim.RelativeSizeAdjustment({ 1, 1 });
-        auto mb2 = comp.CreateMaskBrush();
-        mb2.Source(comp.CreateColorBrush({ 0, 0, 0, 0 }));  // sem escurecer: no Tahoe é só o desfoque (antes um azul escuro em cima)
-        mb2.Mask(mask(1, 0.7f, 0));
-        dim.Brush(mb2);
-        root.Children().InsertAtTop(blur);
-        root.Children().InsertAtTop(dim);
-        target.Root(root);
-        ok = true;
-    } catch (winrt::hresult_error const& e) {
-        Log(L"central: véu indisponível (0x%08X %ls)", (unsigned)e.code(), e.message().c_str());
-    } catch (...) {}
+    // Attach to real-glass backdrop (DrawVeil): live unblurred screen capture with thin water-sheet
+    // optical distortion + low-radius 2.6px blur, avoiding DWM HostBackdropBrush's 30px smoky acrylic fog.
+    ok = backdrop::Attach(w);
 }
 
 void Show(RECT cc, HWND below) {
@@ -384,10 +393,13 @@ void Show(RECT cc, HWND below) {
     GetMonitorInfoW(MonitorFromPoint({ cc.right - 1, cc.top }, MONITOR_DEFAULTTOPRIMARY), &mi);
     int ww = cc.right - cc.left, hh = cc.bottom - cc.top;
     int top = mi.rcMonitor.top + (int)std::lround(menubar::TopInset() * GetDpiForWindow(w) / 96.0);  // não cobre a barra de menus
-    RECT r{ std::max(mi.rcMonitor.left, cc.left - ww * 3 / 2), top, mi.rcMonitor.right, std::min(mi.rcMonitor.bottom, cc.bottom + hh * 2 / 3) };
-    SetWindowPos(w, below, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // Keep the context field local; a soft gradient, not a rectangular panel.
+    RECT r{ std::max(mi.rcMonitor.left, cc.left - (liquid::Golden()?ww*3/2:ww*9/20)), top, mi.rcMonitor.right, std::min(mi.rcMonitor.bottom, cc.bottom + (liquid::Golden()?hh*2/3:hh*2/9)) };
+    int rw = r.right - r.left, rh = r.bottom - r.top;
+    SetWindowPos(w, below, r.left, r.top, rw, rh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    backdrop::Set(w, (float)rw, (float)rh, 0, D2D1::ColorF(0, 0, 0, 0));
 }
-void Opacity(float o) { if (ok) try { root.Opacity(o); } catch (...) {} }
+void Opacity(float o) { if (ok) backdrop::Fade(w, o, 1, 0, 0); }
 void Hide() { if (w) ShowWindow(w, SW_HIDE); }
 }  // namespace veil
 
@@ -680,12 +692,20 @@ void ReadMedia() {
     }).detach();
 }
 
-void MediaCommand(bool next) {
-    std::thread([next] {
+void Key(WORD vk, bool up);
+// cmd: 0 tocar/pausar, 1 próxima, 2 anterior (issue #184). Se o app recusa o comando da sessão (navegadores: o
+// TrySkip volta false), manda a tecla de mídia do Windows, a mesma do teclado.
+void MediaCommand(int cmd) {
+    std::thread([cmd] {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         try {
             auto s = wmc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get().GetCurrentSession();
-            if (s) { if (next) s.TrySkipNextAsync().get(); else s.TryTogglePlayPauseAsync().get(); }
+            bool ok = false;
+            if (s) ok = cmd == 1 ? s.TrySkipNextAsync().get() : cmd == 2 ? s.TrySkipPreviousAsync().get() : s.TryTogglePlayPauseAsync().get();
+            if (!ok && cmd != 0) {
+                WORD vk = cmd == 1 ? VK_MEDIA_NEXT_TRACK : VK_MEDIA_PREV_TRACK;
+                Key(vk, false); Key(vk, true);
+            }
         } catch (...) {}
         Sleep(250);
         ReadMedia();
@@ -716,11 +736,183 @@ Pal Colors() {
 
 void Text(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const std::wstring& s, D2D1_RECT_F r, IDWriteTextFormat* tf, D2D1_COLOR_F c) {
     br->SetColor(c);
-    dc->DrawTextW(s.c_str(), (UINT32)s.size(), tf, r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    if(!tf||s.empty()||r.right<=r.left||r.bottom<=r.top)return;
+    IDWriteTextLayout* layout=nullptr;
+    if(ui::dw&&SUCCEEDED(ui::dw->CreateTextLayout(s.c_str(),(UINT32)s.size(),tf,r.right-r.left,r.bottom-r.top,&layout))){
+        if(s.find(L'\n')==std::wstring::npos&&tf->GetWordWrapping()==DWRITE_WORD_WRAPPING_NO_WRAP){
+            IDWriteTextLayout* measure=nullptr;
+            if(SUCCEEDED(ui::dw->CreateTextLayout(s.c_str(),(UINT32)s.size(),tf,4096.f,128.f,&measure))){
+                DWRITE_TEXT_METRICS m{};measure->GetMetrics(&m);measure->Release();
+                float size=tf->GetFontSize(),width=r.right-r.left;
+                if(m.widthIncludingTrailingWhitespace>width&&size>9.f)
+                    layout->SetFontSize(std::max(9.f,size*width/m.widthIncludingTrailingWhitespace),{0,(UINT32)s.size()});
+            }
+        }
+        dc->DrawTextLayout({r.left,r.top},layout,br,D2D1_DRAW_TEXT_OPTIONS_CLIP);layout->Release();
+    }else dc->DrawTextW(s.c_str(),(UINT32)s.size(),tf,r,br,D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 void Sym(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const wchar_t* name, wchar_t fallback, D2D1_RECT_F r, D2D1_COLOR_F c) {
     br->SetColor(c);
+    // Tahoe-specific glyphs: do not use unrelated Windows transport/appearance fallbacks.
+    // Keep the shared symbol library and Golden Gate Spotlight entirely untouched.
+    if(name&&Tahoe()&&!liquid::Golden()){
+        const std::wstring n(name);
+        const float cx=(r.left+r.right)/2,cy=(r.top+r.bottom)/2;
+        const float h=std::min(r.right-r.left,r.bottom-r.top);
+        if(n==L"dot.radiowaves.left.and.right"){
+            // AirDrop reference: three concentric rings around a small dot;
+            // the lower sector is open, with no filled triangular wedge.
+            ID2D1Factory* f=nullptr;dc->GetFactory(&f);
+            ID2D1PathGeometry* geo=nullptr;ID2D1GeometrySink* sk=nullptr;
+            if(f&&SUCCEEDED(f->CreatePathGeometry(&geo))&&SUCCEEDED(geo->Open(&sk))){
+                for(float rr:{.205f,.335f,.465f}){
+                    float q=rr*h, a=q*.50f,b=q*.8660254f;
+                    sk->BeginFigure({cx+a,cy+b},D2D1_FIGURE_BEGIN_HOLLOW);
+                    sk->AddArc(D2D1::ArcSegment({cx-a,cy+b},{q,q},0,D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,D2D1_ARC_SIZE_LARGE));
+                    sk->EndFigure(D2D1_FIGURE_END_OPEN);
+                }
+                if(SUCCEEDED(sk->Close()))dc->DrawGeometry(geo,br,h*.065f);
+            }
+            if(sk)sk->Release();if(geo)geo->Release();if(f)f->Release();
+            dc->FillEllipse(D2D1::Ellipse({cx,cy},h*.065f,h*.065f),br);
+            return;
+        }
+        if(n==L"backward.fill"){
+            // The existing forward SVG is the exact symmetric double-triangle shape.
+            D2D1_MATRIX_3X2_F old;dc->GetTransform(&old);
+            dc->SetTransform(D2D1::Matrix3x2F::Scale(-1.f,1.f,{cx,cy})*old);
+            const bool drawn=simbolo::Draw(dc,L"forward.fill",r,br);
+            dc->SetTransform(old);
+            if(drawn)return;
+            // Asset-independent filled triangles, never a skip-to-start bar.
+            ID2D1Factory* f=nullptr;dc->GetFactory(&f);
+            if(f){
+                ID2D1PathGeometry* g=nullptr;ID2D1GeometrySink* sink=nullptr;
+                if(SUCCEEDED(f->CreatePathGeometry(&g))&&SUCCEEDED(g->Open(&sink))){
+                    const float w=std::min(r.right-r.left,h*1.8f)/2;
+                    for(int i=0;i<2;++i){
+                        float x=cx-w+i*w;
+                        sink->BeginFigure({x,cy},D2D1_FIGURE_BEGIN_FILLED);
+                        sink->AddLine({x+w,cy-h*.40f});sink->AddLine({x+w,cy+h*.40f});
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    }
+                    if(SUCCEEDED(sink->Close()))dc->FillGeometry(g,br);
+                    sink->Release();
+                }
+                if(g)g->Release();f->Release();
+            }
+            return;
+        }
+        if(n==L"circle.lefthalf.filled"){
+            // Appearance control: compact ring with the opposite half filled,
+            // preserving a thin split between the inner halves as in the Tahoe reference.
+            const float rr=h*.43f,th=h*.075f;
+            // The Tahoe glyph alternates the outer and inner semicircles.
+            // Build the left annular sector and the right inner disk without
+            // painting a background color (works on transparent glass).
+            dc->DrawEllipse(D2D1::Ellipse({cx,cy},rr-th*.5f,rr-th*.5f),br,th);
+            ID2D1Factory* f=nullptr;dc->GetFactory(&f);
+            if(f){
+                ID2D1PathGeometry* geo=nullptr;ID2D1GeometrySink* sk=nullptr;
+                if(SUCCEEDED(f->CreatePathGeometry(&geo))&&SUCCEEDED(geo->Open(&sk))){
+                    float outer=rr-th*.5f,inner=rr*.36f;
+                    sk->BeginFigure({cx,cy-outer},D2D1_FIGURE_BEGIN_FILLED);
+                    sk->AddArc(D2D1::ArcSegment({cx,cy+outer},{outer,outer},0,D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,D2D1_ARC_SIZE_SMALL));
+                    sk->AddLine({cx,cy+inner});
+                    sk->AddArc(D2D1::ArcSegment({cx,cy-inner},{inner,inner},0,D2D1_SWEEP_DIRECTION_CLOCKWISE,D2D1_ARC_SIZE_SMALL));
+                    sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sk->BeginFigure({cx,cy-inner},D2D1_FIGURE_BEGIN_FILLED);
+                    sk->AddArc(D2D1::ArcSegment({cx,cy+inner},{inner,inner},0,D2D1_SWEEP_DIRECTION_CLOCKWISE,D2D1_ARC_SIZE_SMALL));
+                    sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    if(SUCCEEDED(sk->Close()))dc->FillGeometry(geo,br);sk->Release();
+                }
+                if(geo)geo->Release();f->Release();
+            }
+            return;
+        }
+        if(n==L"camera.viewfinder"){
+            // Reference: rounded corner brackets in secondary ink, a compact
+            // filled camera silhouette with a transparent lens, not line art.
+            const float q=h*.46f,l=h*.20f,sw=h*.09f;
+            auto ink=br->GetColor();
+            br->SetColor(D2D1::ColorF(ink.r,ink.g,ink.b,ink.a*.68f));
+            for(int sx:{-1,1})for(int sy:{-1,1}){
+                float x=cx+sx*q,y=cy+sy*q;
+                dc->DrawLine({x,y+sy*-sw*.5f},{x-sx*l,y+sy*-sw*.5f},br,sw);
+                dc->DrawLine({x-sx*sw*.5f,y},{x-sx*sw*.5f,y-sy*l},br,sw);
+            }
+            br->SetColor(ink);
+            ID2D1Factory* f=nullptr;dc->GetFactory(&f);
+            ID2D1PathGeometry* g=nullptr;ID2D1GeometrySink* sk=nullptr;
+            if(f&&SUCCEEDED(f->CreatePathGeometry(&g))&&SUCCEEDED(g->Open(&sk))){
+                auto p=[&](float x,float y){return D2D1::Point2F(cx+x*h,cy+y*h);};
+                sk->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+                sk->BeginFigure(p(-.24f,-.16f),D2D1_FIGURE_BEGIN_FILLED);
+                for(auto a:{p(-.11f,-.16f),p(-.065f,-.24f),p(.08f,-.24f),p(.13f,-.16f),p(.24f,-.16f),p(.29f,-.10f),p(.29f,.16f),p(.24f,.21f),p(-.24f,.21f),p(-.29f,.16f),p(-.29f,-.10f)})sk->AddLine(a);
+                sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sk->BeginFigure(p(0,-.09f),D2D1_FIGURE_BEGIN_FILLED);
+                sk->AddArc(D2D1::ArcSegment(p(0,.13f),{h*.11f,h*.11f},0,D2D1_SWEEP_DIRECTION_CLOCKWISE,D2D1_ARC_SIZE_SMALL));
+                sk->AddArc(D2D1::ArcSegment(p(0,-.09f),{h*.11f,h*.11f},0,D2D1_SWEEP_DIRECTION_CLOCKWISE,D2D1_ARC_SIZE_SMALL));
+                sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+                if(SUCCEEDED(sk->Close()))dc->FillGeometry(g,br);
+            }
+            if(sk)sk->Release();if(g)g->Release();if(f)f->Release();return;
+        }
+        if(n==L"battery.25"&&simbolo::Draw(dc,L"battery.25percent",r,br))return;
+        if(n==L"square.grid.3x3.fill"||n==L"terminal"||n==L"waveform.path.ecg"||n==L"alarm"||n==L"stopwatch"){
+        // Native semantic fallbacks for the remaining missing built-in assets.
+        // Geometry normalized to the glyph box, also used by the control gallery.
+        auto pt=[&](float x,float y){return D2D1::Point2F(cx+x*h,cy+y*h);};
+        auto rect=[&](float x,float y,float X,float Y){return D2D1::RectF(cx+x*h,cy+y*h,cx+X*h,cy+Y*h);};
+        const float stroke=h*.075f;
+        ID2D1Factory* factory=nullptr;
+        dc->GetFactory(&factory);
+        ID2D1StrokeStyle* round=nullptr;
+        if(factory)factory->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND,D2D1_CAP_STYLE_ROUND,D2D1_CAP_STYLE_ROUND,D2D1_LINE_JOIN_ROUND),nullptr,0,&round);
+        auto line=[&](float x,float y,float X,float Y){dc->DrawLine(pt(x,y),pt(X,Y),br,stroke,round);};
+        auto ring=[&](float x,float y,float radius){dc->DrawEllipse(D2D1::Ellipse(pt(x,y),h*radius,h*radius),br,stroke);};
+        auto frame=[&](float x,float y,float X,float Y){dc->DrawRoundedRectangle(D2D1::RoundedRect(rect(x,y,X,Y),h*.095f,h*.095f),br,stroke);};
+        bool handled=true;
+        if(n==L"square.grid.3x3.fill"){
+            for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){
+                const float X=x*.275f,Y=y*.275f;
+                dc->FillRoundedRectangle(D2D1::RoundedRect(rect(X-.10f,Y-.10f,X+.10f,Y+.10f),h*.045f,h*.045f),br);
+            }
+        }else if(n==L"terminal"){
+            frame(-.43f,-.33f,.43f,.33f);
+            line(-.27f,-.12f,-.12f,0);line(-.12f,0,-.27f,.12f);line(.02f,.15f,.24f,.15f);
+        }else if(n==L"waveform.path.ecg"){
+            frame(-.43f,-.36f,.43f,.36f);
+            line(-.33f,.04f,-.17f,.04f);line(-.17f,.04f,-.08f,-.18f);
+            line(-.08f,-.18f,.05f,.20f);line(.05f,.20f,.15f,-.08f);line(.15f,-.08f,.21f,.04f);line(.21f,.04f,.33f,.04f);
+        }else if(n==L"alarm"){
+            ring(0,.045f,.32f);
+            line(0,-.13f,0,.045f);line(0,.045f,.13f,.045f);
+            line(-.31f,-.33f,-.18f,-.43f);line(.31f,-.33f,.18f,-.43f);
+            line(-.20f,.29f,-.28f,.39f);line(.20f,.29f,.28f,.39f);
+        }else if(n==L"stopwatch"){
+            ring(0,.065f,.33f);line(0,-.27f,0,-.40f);line(-.10f,-.40f,.10f,-.40f);
+            line(.24f,-.19f,.32f,-.27f);line(0,-.13f,0,.065f);
+            dc->FillEllipse(D2D1::Ellipse(pt(0,.065f),h*.04f,h*.04f),br);
+        }else handled=false;
+        if(round)round->Release();if(factory)factory->Release();
+        if(handled)return;
+        }
+    }
+    // Stage Manager: three filled recent-app thumbnails at leading edge, outlined active window.
+    // Draw locally because squares.leading.rectangle.svg is absent; avoid unrelated Fluent fallback.
+    if (name && !wcscmp(name, L"squares.leading.rectangle")) {
+        const float k = std::min((r.right-r.left)/24.f, (r.bottom-r.top)/16.f);
+        const float x = (r.left+r.right-24.f*k)/2, y = (r.top+r.bottom-16.f*k)/2;
+        auto rect = [&](float l,float t,float rr,float b){return D2D1::RectF(x+l*k,y+t*k,x+rr*k,y+b*k);};
+        for (int i=0;i<3;++i) {
+            const float t=5.8f*i;
+            dc->FillRoundedRectangle(D2D1::RoundedRect(rect(0,t,4.4f,t+4.4f),.95f*k,.95f*k),br);
+        }
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(rect(8.0f,1.1f,22.9f,14.9f),2.3f*k,2.3f*k),br,2.2f*k);
+        return;
+    }
     // Bluetooth e Calculadora não têm SVG (o Bluetooth nem é um SF Symbol): antes caíam no glifo da Segoe Fluent, com
     // outro tamanho e outro traço que os vizinhos (issue #8). Desenhados aqui, com a altura e o peso dos símbolos SF.
     if (name && (!wcscmp(name, L"proprio.bluetooth") || !wcscmp(name, L"proprio.calculadora"))) {
@@ -755,10 +947,20 @@ void Sym(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const wchar_t* name, 
         return;
     }
     if (simbolo::Draw(dc, name, r, br)) return;
-    float s = std::max(r.right - r.left, r.bottom - r.top) + 6;
+    // sem o SVG: o glifo da Segoe Fluent no tamanho do quadro. Antes era um formato fixo de 14 pt: os controles sem
+    // SVG (Alarme, Cronômetro, Terminal...) ficavam miúdos perto dos vizinhos com SVG (issue #99). Um formato por
+    // tamanho, em cache (a Central redesenha bastante).
+    float s = std::max(r.right - r.left, r.bottom - r.top);
+    static std::map<int, IDWriteTextFormat*> fmts;
+    IDWriteTextFormat*& tf = fmts[(int)std::lround(s * 2)];  // meio ponto de resolução basta
+    if (!tf && (tf = ui::Format(s, DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_CENTER))) {
+        tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+    if (!tf) return;
     float cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
     wchar_t g = fallback;
-    dc->DrawTextW(&g, 1, g_tfGlyph, D2D1::RectF(cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2), br);
+    dc->DrawTextW(&g, 1, tf, D2D1::RectF(cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2), br);
 }
 
 float PanelR() { return liquid::On() ? 26.f : liquid::Leopard() ? 6.f : RADIUS; }  // Tahoe: painel bem mais redondo; Leopard: o canto do menu
@@ -840,7 +1042,7 @@ void Circle(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Pal& p, D2D1
     else if (liquid::On()) {  // Tahoe ligado: círculo branco com o símbolo na cor do controle
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.97f));
         dc->FillEllipse(D2D1::Ellipse(c, r, r), br);
-        float s = r * 0.62f;
+        float s = r * 0.45f;  // o glifo ocupa ~45% do raio, como no Mac (era 0,62: grande demais, issue #99)
         Sym(dc, br, sym, fb, D2D1::RectF(c.x - s, c.y - s, c.x + s, c.y + s), onColor);
         return;
     } else {
@@ -848,7 +1050,7 @@ void Circle(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Pal& p, D2D1
         dc->FillEllipse(D2D1::Ellipse(c, r, r), br);
         if (liquid::On()) liquid::Rim(dc, D2D1::RectF(c.x - r, c.y - r, c.x + r, c.y + r), r, ui::Dark(), 0.6f);
     }
-    float s = r * 0.62f;
+    float s = r * 0.45f;  // idem (Sequoia e os círculos apagados do Tahoe)
     Sym(dc, br, sym, fb, D2D1::RectF(c.x - s, c.y - s, c.x + s, c.y + s), on ? D2D1::ColorF(1, 1, 1, 1) : p.offGlyph);
 }
 
@@ -985,12 +1187,12 @@ void Paint() {
     D2D1_RECT_F conn = D2D1::RectF(M, M, M + COL, M + CONN_H);
     Tile(dc, br, p, conn);
     struct Row { HitId btn, text; const wchar_t* sym; wchar_t fb; std::wstring title, sub; bool on; };
-    std::wstring wifiSub = st.radio[0] == 0 ? Tr(L"Desligado") : !st.ssid.empty() ? st.ssid : st.radio[0] == -1 ? Tr(L"Ethernet") : Tr(L"Não conectado");
+    std::wstring wifiSub = st.radio[0] == 0 ? Tr(L"Desligado") : !st.ssid.empty() ? st.ssid : st.radio[0] == -1 ? TrPick(L"Indisponível",L"Unavailable") : Tr(L"Não conectado");
     std::wstring btSub = st.radio[1] == 1 ? Tr(L"Ativado") : st.radio[1] == 0 ? Tr(L"Desativado") : st.radio[1] == -1 ? Tr(L"Indisponível") : L"…";
     std::wstring airSub = st.airdrop == 2 ? Tr(L"Todos") : st.airdrop == 1 ? Tr(L"Só Meus Dispositivos") : Tr(L"Desativado");
     Row rows[3] = {
         { H_WIFI_BTN, H_WIFI, L"wifi", 0xE701, L"Wi‑Fi", wifiSub, st.radio[0] == 1 },
-        { H_BT_BTN, H_BT, L"proprio.bluetooth", 0xE702, L"Bluetooth", btSub, st.radio[1] == 1 },
+        { H_BT_BTN, H_BT, L"proprio.bluetooth", 0xE702, Tr(L"Bluetooth"), btSub, st.radio[1] == 1 },
         { H_AIRDROP, H_AIRDROP, L"dot.radiowaves.left.and.right", 0xE72D, L"AirDrop", airSub, st.airdrop > 0 },
     };
     for (int i = 0; i < 3; i++) {
@@ -1012,8 +1214,8 @@ void Paint() {
     // Organizador Visual (Stage Manager) e Espelhamento de Tela, como no Mac
     float sw = (COL - G) / 2;
     D2D1_RECT_F mc = D2D1::RectF(x2, M + 75, x2 + sw, M + CONN_H), mir = D2D1::RectF(x2 + sw + G, M + 75, PW - M, M + CONN_H);
-    for (auto [r, sym, fb, label, id] : { std::tuple{ mc, L"squares.leading.rectangle", (wchar_t)0xE7C4, Tr(L"Organizador\nVisual"), H_STAGE },
-                                         std::tuple{ mir, L"rectangle.on.rectangle", (wchar_t)0xEC15, Tr(L"Espelhar\nTela"), H_MIRROR } }) {
+    for (auto [r, sym, fb, label, id] : { std::tuple{ mc, L"squares.leading.rectangle", (wchar_t)0xE7C4, TrPick(L"Organizador\nVisual",L"Stage\nManager"), H_STAGE },
+                                         std::tuple{ mir, L"rectangle.on.rectangle", (wchar_t)0xEC15, TrPick(L"Espelhar\nTela",L"Screen\nMirroring"), H_MIRROR } }) {
         Tile(dc, br, p, r);
         if (id == H_STAGE && palco::On()) {  // ligado: o módulo fica aceso (azul), como os outros ligados
             if (leo) LeoGel(dc, br, r, 5, true);
@@ -1105,12 +1307,13 @@ void Place() {
     if (liquid::Leopard()) y = mi.rcMonitor.top + menubar::Height();  // Leopard: o menu sai colado na barra
     if (int baixo = menubar::ReservedBottom(MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY)))  // barra embaixo: sobe dela
         y = std::max<int>(mi.rcMonitor.top, mi.rcMonitor.bottom - baixo - hpx - (int)std::lround(6 * sc));
+    if(Tahoe()&&!liquid::Golden()&&!IsWindowVisible(g_back))OpeningLuma({x,y,x+wpx,y+hpx});
     SetWindowPos(g_wnd, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE);
     SetWindowPos(g_back, g_wnd, x, y, wpx, hpx, SWP_NOACTIVATE | (liquid::Leopard() ? 0 : SWP_SHOWWINDOW));
     // o desfoque por baixo da Central (só o desfoque, embaixo da barra de menus). Desligado por padrão desde
     // 16/11/2026: em cima de alguns fundos (Discord) ele embaçava o vidro dos módulos e deixava um brilho em
     // volta deles; o usuário confirmou que sumiu sem ele. central_veu=1 liga de novo.
-    if (Tahoe() && shell::Setting(L"central_veu", L"0") == L"1") { veil::Opacity(0); veil::Show({ x, y, x + wpx, y + hpx }, g_back); }
+    if (Tahoe() && shell::Setting(L"central_veu", liquid::Golden()?L"0":L"1") == L"1") { veil::Opacity(0); veil::Show({ x, y, x + wpx, y + hpx }, g_back); }
     else veil::Hide();
     if (g_glass) {
         if (Tahoe()) backdrop::Set(g_back, 0, 0, 0, Colors().tint);  // sem painel: o vidro é por módulo (tglass)
@@ -1128,9 +1331,17 @@ int g_detail = D_NONE;
 double g_detailAt;
 D2D1_RECT_F g_detailFrom{};
 std::vector<std::wstring> g_nets;                 // Wi-Fi: outras redes, da mais forte para a mais fraca (g_mx)
-std::vector<std::pair<std::wstring, bool>> g_bts;  // Bluetooth: (nome, conectado) (g_mx)
+struct BtDevice {
+    ULONGLONG address;
+    std::wstring name;
+    bool connected;
+    int battery = -1;
+};
+std::vector<BtDevice> g_bts;  // g_mx
+std::atomic<bool> g_btLoading{ false };
+ULONGLONG g_btReadAt;  // thread da interface
 std::vector<Out> g_detOuts;                       // Som: as saídas
-bool g_detLoading;
+std::atomic<bool> g_detLoading{ false };
 const wchar_t* FOCO_MODOS[4] = { L"Não Perturbe", L"Trabalho", L"Sono", L"Reduzir Interrupções" };
 const float DET_TOP = 44, DET_ROW = 32, DET_SEP = 11, DET_LINK = 22, DET_HEAD = 16;
 
@@ -1148,8 +1359,126 @@ float DetailH() {
     return h + DET_SEP + DET_LINK + 10;
 }
 
+// O Windows publica o nível no nó do dispositivo BLE ou no perfil Hands-Free clássico.
+void ReadWindowsBluetoothBatteries(std::vector<BtDevice>& devices) {
+    constexpr DEVPROPKEY batteryKey{ { 0x104ea319, 0x6ee2, 0x4701, { 0xbd, 0x47, 0x8d, 0xdb, 0xf4, 0x25, 0xbb, 0xe5 } }, 2 };
+    constexpr DEVPROPKEY addressKey{ { 0x2bd67d8b, 0x8beb, 0x48d5, { 0x87, 0xe0, 0x6c, 0xda, 0x34, 0x28, 0x04, 0x0a } }, 1 };
+    constexpr DEVPROPKEY nameKey{ { 0xb725f130, 0x47ef, 0x101a, { 0xa5, 0xf1, 0x02, 0x60, 0x8c, 0x9e, 0xeb, 0xac } }, 10 };
+    constexpr ULONG flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    for (const wchar_t* enumerator : { L"BTHENUM", L"BTHLE" }) {
+        const bool le = wcscmp(enumerator, L"BTHLE") == 0;
+        ULONG count = 0;
+        if (CM_Get_Device_ID_List_SizeW(&count, enumerator, flags) != CR_SUCCESS || count <= 1) continue;
+        std::vector<wchar_t> ids(count);
+        if (CM_Get_Device_ID_ListW(enumerator, ids.data(), count, flags) != CR_SUCCESS) continue;
+        for (wchar_t* id = ids.data(); *id; id += wcslen(id) + 1) {
+            DEVINST node;
+            if (CM_Locate_DevNodeW(&node, id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) continue;
+            ULONG status, problem;
+            if (CM_Get_DevNode_Status(&status, &problem, node, 0) != CR_SUCCESS ||
+                !(status & DN_STARTED) || (status & DN_DEVICE_DISCONNECTED)) continue;
+
+            BYTE level;
+            DEVPROPTYPE type;
+            ULONG size = sizeof(level);
+            if (CM_Get_DevNode_PropertyW(node, &batteryKey, &type, &level, &size, 0) != CR_SUCCESS ||
+                type != DEVPROP_TYPE_BYTE || size != sizeof(level) || level > 100) continue;
+
+            wchar_t text[32]{};
+            size = sizeof(text);
+            if (CM_Get_DevNode_PropertyW(node, &addressKey, &type, reinterpret_cast<PBYTE>(text), &size, 0) != CR_SUCCESS ||
+                type != DEVPROP_TYPE_STRING || wcslen(text) != 12) continue;
+            wchar_t* end;
+            auto address = wcstoull(text, &end, 16);
+            if (*end || !address) continue;
+            auto found = std::find_if(devices.begin(), devices.end(), [address](auto const& device) { return device.address == address; });
+            if (found != devices.end()) {
+                if (le || found->connected) {
+                    found->connected = true;
+                    found->battery = level;
+                }
+            } else if (le) {
+                wchar_t name[256]{};
+                size = sizeof(name);
+                if (CM_Get_DevNode_PropertyW(node, &nameKey, &type, reinterpret_cast<PBYTE>(name), &size, 0) == CR_SUCCESS &&
+                    type == DEVPROP_TYPE_STRING && *name) devices.push_back({ address, name, true, level });
+            }
+        }
+    }
+}
+
+int ReadBtBattery(const winrt::Windows::Devices::Bluetooth::BluetoothLEDevice& device) {
+    using namespace winrt::Windows::Devices::Bluetooth;
+    using namespace GenericAttributeProfile;
+    using winrt::Windows::Storage::Streams::DataReader;
+
+    auto services = device.GetGattServicesForUuidAsync(GattServiceUuids::Battery(), BluetoothCacheMode::Cached).get();
+    if (services.Status() != GattCommunicationStatus::Success) return -1;
+    for (auto const& service : services.Services()) {
+        auto chars = service.GetCharacteristicsForUuidAsync(GattCharacteristicUuids::BatteryLevel(), BluetoothCacheMode::Cached).get();
+        if (chars.Status() != GattCommunicationStatus::Success) continue;
+        for (auto const& characteristic : chars.Characteristics()) {
+            auto read = characteristic.ReadValueAsync(BluetoothCacheMode::Uncached);
+            if (read.wait_for(std::chrono::seconds(2)) != winrt::Windows::Foundation::AsyncStatus::Completed) {
+                read.Cancel();
+                continue;
+            }
+            auto value = read.GetResults();
+            if (value.Status() != GattCommunicationStatus::Success || value.Value().Length() != 1) continue;
+            int level = DataReader::FromBuffer(value.Value()).ReadByte();
+            if (level <= 100) return level;
+        }
+    }
+    return -1;
+}
+
+void AddBluetoothDevices(std::vector<BtDevice>& devices) {
+    using namespace winrt::Windows::Devices::Bluetooth;
+    using namespace winrt::Windows::Devices::Enumeration;
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    } catch (winrt::hresult_error const&) {
+        return;
+    }
+    constexpr wchar_t batteryKey[] = L"System.Devices.BatteryLife";
+    try {
+        auto selector = BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected);
+        for (auto const& info : DeviceInformation::FindAllAsync(selector, { winrt::hstring(batteryKey) }, DeviceInformationKind::AssociationEndpoint).get()) {
+            try {
+                auto device = BluetoothLEDevice::FromIdAsync(info.Id()).get();
+                if (!device || device.ConnectionStatus() != BluetoothConnectionStatus::Connected) continue;
+                auto address = device.BluetoothAddress();
+                auto found = std::find_if(devices.begin(), devices.end(), [address](auto const& existing) {
+                    return existing.address == address;
+                });
+                if (found == devices.end()) {
+                    auto name = info.Name();
+                    if (name.empty()) continue;
+                    devices.push_back({ address, std::wstring(name.c_str()), true });
+                    found = devices.end() - 1;
+                }
+                found->connected = true;
+                if (found->battery < 0) {
+                    int level = winrt::unbox_value_or<uint8_t>(info.Properties().TryLookup(batteryKey), 255);
+                    found->battery = level <= 100 ? level : ReadBtBattery(device);
+                }
+            } catch (winrt::hresult_error const&) {
+                // O dispositivo pode desconectar enquanto a lista está sendo lida.
+            }
+        }
+    } catch (winrt::hresult_error const&) {
+        // Mantém a lista do Win32 quando a enumeração BLE não está disponível.
+    }
+    winrt::uninit_apartment();
+}
+
 void LoadDetail(int kind) {
-    g_detLoading = true;
+    if (kind == D_BT) {
+        if (g_btLoading.exchange(true)) return;
+        g_btReadAt = GetTickCount64();
+    } else {
+        g_detLoading = true;
+    }
     std::thread([kind] {
         if (kind == D_WIFI) {
             std::vector<std::pair<std::wstring, ULONG>> v;
@@ -1180,22 +1509,25 @@ void LoadDetail(int kind) {
             g_nets.clear();
             for (auto& e : v) if (e.first != g_st.ssid) g_nets.push_back(e.first);
         } else if (kind == D_BT) {
-            std::vector<std::pair<std::wstring, bool>> r;
+            std::vector<BtDevice> r;
             BLUETOOTH_DEVICE_SEARCH_PARAMS sp{ sizeof(sp) };
             sp.fReturnAuthenticated = TRUE; sp.fReturnRemembered = TRUE; sp.fReturnConnected = TRUE;
             BLUETOOTH_DEVICE_INFO di{ sizeof(di) };
             if (HBLUETOOTH_DEVICE_FIND f = BluetoothFindFirstDevice(&sp, &di)) {
                 do {
-                    if (di.fRemembered || di.fAuthenticated) r.push_back({ di.szName, di.fConnected != FALSE });
+                    if (di.fRemembered || di.fAuthenticated) r.push_back({ di.Address.ullLong, di.szName, di.fConnected != FALSE });
                     di.dwSize = sizeof(di);
                 } while (BluetoothFindNextDevice(f, &di));
                 BluetoothFindDeviceClose(f);
             }
-            std::stable_sort(r.begin(), r.end(), [](auto& a, auto& b) { return a.second > b.second; });
+            ReadWindowsBluetoothBatteries(r);
+            AddBluetoothDevices(r);
+            std::stable_sort(r.begin(), r.end(), [](auto& a, auto& b) { return a.connected > b.connected; });
             std::lock_guard<std::mutex> l(g_mx);
-            g_bts = r;
+            g_bts = std::move(r);
         }
-        g_detLoading = false;
+        if (kind == D_BT) g_btLoading = false;
+        else g_detLoading = false;
         if (g_wnd) PostMessageW(g_wnd, WM_CC_UPDATE, 1, 0);
     }).detach();
 }
@@ -1255,21 +1587,30 @@ void PaintTahoe() {
     g_hits.clear();
     tglass::Begin();
     // texto e símbolos brancos sobre o vidro (como nas capturas); a tinta escurece um pouco o fundo
-    const D2D1_COLOR_F white = D2D1::ColorF(1, 1, 1, 0.96f), white2 = D2D1::ColorF(1, 1, 1, 0.72f);
+    D2D1_COLOR_F white = D2D1::ColorF(1, 1, 1, 0.96f), white2 = D2D1::ColorF(1, 1, 1, 0.72f);
+    bool lightPiece=false;
     // vidro "claro" dos módulos (capturas do macOS 26): no claro, branco leitoso leve sobre o fundo saturado;
     // no escuro, grafite; o texto branco continua legível por causa do fosco forte
     // vidro "clear" da Apple (Central do macOS 26): a cor do fundo passa forte; só um pouco de tinta para o texto
     // medido na tela (guia, seções 52 e 60): saída = 0,69 × fundo + 0,09 (escuro) e 0,67 × fundo + 0,09 (claro):
     // 31 % de um cinza 0,29 por cima do fundo desfocado, igual nos dois modos
-    const D2D1_COLOR_F tint = dark ? D2D1::ColorF(0.29f, 0.29f, 0.30f, 0.31f) : D2D1::ColorF(0.27f, 0.27f, 0.28f, 0.33f);
+    const bool gg=liquid::Golden();
+    const D2D1_COLOR_F tint = dark ? D2D1::ColorF(0.29f, 0.29f, 0.30f, gg?.31f:.25f) : (gg?D2D1::ColorF(.27f,.27f,.28f,.33f):D2D1::ColorF(.30f,.32f,.36f,.30f));
 
     const D2D1_COLOR_F blue = D2D1::ColorF(0.04f, 0.52f, 1, 1);
     Pal p = Colors();
     const bool real = backdrop::Real();  // vidro real (refração): as peças vão para o backdrop, cada uma com a lente dela
+    // Keep the original real/frosted routing until the recovery path passes a visual test.
+    const bool sharedPieces = real;
     std::vector<backdrop::Piece> pieces;
     static D2D1_RECT_F pressedR{};
     const float grow = PressGrow();
-    auto piece = [&](D2D1_RECT_F r, float rad) {  // uma peça de vidro: vidro (Composição) e contorno (D2D)
+    auto piece = [&](D2D1_RECT_F r, float rad) {  //
+        if(!liquid::Golden()){
+            lightPiece=LightControl(r,W,H);
+            white=D2D1::ColorF(1,1,1,.96f);
+            white2=D2D1::ColorF(1,1,1,.72f);
+        } // uma peça de vidro: vidro (Composição) e contorno (D2D)
         bool hov = g_ccHover.x >= r.left && g_ccHover.x < r.right && g_ccHover.y >= r.top && g_ccHover.y < r.bottom;
         bool prs = (g_ccPress.x >= r.left && g_ccPress.x < r.right && g_ccPress.y >= r.top && g_ccPress.y < r.bottom);
         if (prs) pressedR = r;
@@ -1278,38 +1619,72 @@ void PaintTahoe() {
             r.left -= gx; r.right += gx; r.top -= gy; r.bottom += gy; rad += std::min(gx, gy);
         }
         D2D1_RECT_F pr = D2D1::RectF(r.left * sc, r.top * sc, r.right * sc, r.bottom * sc);
-        if (real) pieces.push_back({ pr, rad * sc });
+        if (sharedPieces) pieces.push_back({ pr, rad * sc });
         else tglass::Rect(pr, rad * sc, tint);
         // brilho suave no alto e o contorno especular do Liquid Glass
-        br->SetColor(D2D1::ColorF(1, 1, 1, dark ? 0.03f : 0.06f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br);
+        if (liquid::Golden()) {
+            br->SetColor(D2D1::ColorF(1, 1, 1, dark ? 0.03f : 0.06f));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br);
+        } else {
+            // Whisper-subtle inner glass curvature sheen (no black smoke fill on top of glass)
+            D2D1_GRADIENT_STOP sheenStops[3] = {
+                { 0.00f, D2D1::ColorF(1, 1, 1, 0.040f) },
+                { 0.50f, D2D1::ColorF(1, 1, 1, 0.000f) },
+                { 1.00f, D2D1::ColorF(1, 1, 1, 0.015f) }
+            };
+            ID2D1GradientStopCollection* gsc = nullptr;
+            ID2D1LinearGradientBrush* lgb = nullptr;
+            if (SUCCEEDED(dc->CreateGradientStopCollection(sheenStops, 3, &gsc)) &&
+                SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, r.top }, { 0, r.bottom }), gsc, &lgb))) {
+                dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), lgb);
+            }
+            if (lgb) lgb->Release();
+            if (gsc) gsc->Release();
+            // Hairline outer dark grazing separation so glass lifts cleanly over bright surfaces without darkening dead zones
+            br->SetColor(D2D1::ColorF(0, 0, 0, 0.07f));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.3f, r.top + 0.3f, r.right - 0.3f, r.bottom - 0.3f), std::max(0.f, rad - 0.3f), std::max(0.f, rad - 0.3f)), br, 0.6f);
+        }
         float lpx = g_ccLuz.x >= 0 ? g_ccLuz.x : g_ccHover.x, lpy = g_ccLuz.y >= 0 ? g_ccLuz.y : g_ccHover.y;
         float lx = hov ? std::clamp((lpx - r.left) / std::max(1.f, r.right - r.left), 0.f, 1.f) : -1, ly = hov ? std::clamp((lpy - r.top) / std::max(1.f, r.bottom - r.top), 0.f, 1.f) : -1;
-        float spec = hov ? (prs || grow > 0.5f ? 1.3f : 1.f) : 0.f;  // apertado: +30 %
-        liquid::Rim(dc, r, rad, dark, 1.0f, spec, lx, ly);  // fio branco em volta toda; os cantos só acendem com o ponteiro
+        // Avoid double-rimming on top of SpecFor() when sharedPieces (real glass) is active; only add interactive hover light.
+        if (liquid::Golden()) {
+            liquid::Rim(dc, r, rad, dark, 1.0f, hov ? (prs || grow > 0.5f ? 1.3f : 1.f) : 0.f, lx, ly);
+        } else if (sharedPieces) {
+            if (hov) liquid::Rim(dc, r, rad, dark, 0.55f, prs || grow > 0.5f ? 1.15f : 0.85f, lx, ly);
+        } else {
+            liquid::Rim(dc, r, rad, dark, 0.75f, hov ? (prs || grow > 0.5f ? 1.25f : 1.0f) : 0.60f, lx, ly);
+        }
     };
     auto circleBtn = [&](D2D1_POINT_2F c, float r, bool on, const wchar_t* sym, wchar_t fb, D2D1_COLOR_F onColor) {
         if (on) {  // ligado: círculo branco com o símbolo colorido
             br->SetColor(D2D1::ColorF(1, 1, 1, 0.98f));
             dc->FillEllipse(D2D1::Ellipse(c, r, r), br);
         }
-        float s = r * 0.56f;
+        float s = r * (liquid::Golden()?0.56f:0.40f);
         Sym(dc, br, sym, fb, D2D1::RectF(c.x - s, c.y - s, c.x + s, c.y + s), on ? onColor : white);
     };
     // os controles pela grade (cc_layout); editando, cada um ganha o "−" e aparecem lugares vazios embaixo
-    std::wstring wifiSub = st.radio[0] == 0 ? Tr(L"Desligado") : !st.ssid.empty() ? st.ssid : st.radio[0] == -1 ? Tr(L"Ethernet") : Tr(L"Não conectado");
+    std::wstring wifiSub = st.radio[0] == 0 ? Tr(L"Desligado") : !st.ssid.empty() ? st.ssid : st.radio[0] == -1 ? TrPick(L"Indisponível",L"Unavailable") : Tr(L"Não conectado");
     std::wstring btSub = st.radio[1] == 1 ? Tr(L"Ativado") : st.radio[1] == 0 ? Tr(L"Desativado") : st.radio[1] == -1 ? Tr(L"Indisponível") : L"…";
     std::wstring airSub = st.airdrop == 2 ? Tr(L"Todos") : st.airdrop == 1 ? Tr(L"Só Contatos") : Tr(L"Desativado");
     auto capsule = [&](D2D1_RECT_F r, HitId btn, HitId text, const wchar_t* sym, wchar_t fb, const std::wstring& title, const std::wstring& sub, bool on, D2D1_COLOR_F onColor) {
         piece(r, (r.bottom - r.top) / 2);
         D2D1_POINT_2F c{ r.left + T_CAP / 2, (r.top + r.bottom) / 2 };
-        circleBtn(c, 21, on, sym, fb, onColor);
+        if(gg)circleBtn(c,21,on,sym,fb,onColor);
+        else {
+            // Connectivity glyphs have a distinct small circular well, even when off.
+            br->SetColor(on?D2D1::ColorF(1,1,1,.98f):D2D1::ColorF(white.r,white.g,white.b,.20f));
+            dc->FillEllipse(D2D1::Ellipse(c,18,18),br);
+            const wchar_t* glyph=(!on&&btn==H_WIFI_BTN)?L"wifi.slash":sym;
+            Sym(dc,br,glyph,fb,D2D1::RectF(c.x-10,c.y-10,c.x+10,c.y+10),on?onColor:white);
+            if(!on&&btn==H_BT_BTN){br->SetColor(white);dc->DrawLine({c.x-8,c.y-8},{c.x+8,c.y+8},br,1.5f);}
+        }
         if (sub.empty()) Text(dc, br, title, D2D1::RectF(c.x + 28, r.top, r.right - 10, r.bottom), g_tfBold, white);
         else {
             Text(dc, br, title, D2D1::RectF(c.x + 28, c.y - 16, r.right - 10, c.y + 1), g_tfBold, white);
             // vibrancy (guia, seção 1.2): o texto secundário escuro é "plus-lighter" — clareia o que está atrás em vez de
             // cobrir com um cinza fixo, então pega a cor do fundo
-            if (dark) {
+            if (dark && !lightPiece) {
                 dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
                 Text(dc, br, sub, D2D1::RectF(c.x + 28, c.y + 1, r.right - 10, c.y + 16), g_tfSmall, D2D1::ColorF(1, 1, 1, 0.55f));
                 dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
@@ -1327,30 +1702,31 @@ void PaintTahoe() {
     };
     auto nowPlaying = [&](D2D1_RECT_F med) {
         piece(med, 30);
-        D2D1_RECT_F art = D2D1::RectF(med.left + 16, med.top + 14, med.left + 62, med.top + 60);
+        D2D1_RECT_F art = D2D1::RectF(med.left+(gg?16:14),med.top+14,med.left+(gg?62:54),med.top+(gg?60:54));
         if (g_art && st.hasMedia) {
             ID2D1Factory* f = nullptr; dc->GetFactory(&f);
             ID2D1RoundedRectangleGeometry* rg = nullptr; f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(art, 9, 9), &rg);
             ID2D1Layer* l2 = nullptr; dc->CreateLayer(nullptr, &l2);
             dc->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), rg), l2);
             auto sz = g_art->GetSize();
-            float k = std::max(46 / sz.width, 46 / sz.height), acx = (art.left + art.right) / 2, acy = (art.top + art.bottom) / 2;
+            float k = std::max((art.right-art.left) / sz.width, (art.bottom-art.top) / sz.height), acx = (art.left + art.right) / 2, acy = (art.top + art.bottom) / 2;
             dc->DrawBitmap(g_art, D2D1::RectF(acx - sz.width * k / 2, acy - sz.height * k / 2, acx + sz.width * k / 2, acy + sz.height * k / 2), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             dc->PopLayer(); l2->Release(); rg->Release(); f->Release();
         } else {
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.16f));
+            br->SetColor(!liquid::Golden()&&lightPiece?D2D1::ColorF(.20f,.24f,.28f,.13f):D2D1::ColorF(1,1,1,.16f));
             dc->FillRoundedRectangle(D2D1::RoundedRect(art, 9, 9), br);
         }
         std::wstring title = st.hasMedia && !st.title.empty() ? st.title : Tr(L"Nada Tocando");
-        Text(dc, br, title, D2D1::RectF(med.left + 16, med.top + 66, med.right - 12, med.top + 84), g_tfBold, white);
+        Text(dc, br, title, D2D1::RectF(med.left+(gg?16:14), med.top + 66, med.right - 12, med.top + 84), g_tfBold, white);
         if (st.hasMedia) Text(dc, br, st.artist, D2D1::RectF(med.left + 16, med.top + 84, med.right - 12, med.top + 100), g_tfSmall, white2);
         float my = med.bottom - 22, mcx = (med.left + med.right) / 2;
-        D2D1_COLOR_F ctl = st.hasMedia ? white : white2;
+        D2D1_COLOR_F ctl = st.hasMedia ? white : gg?white2:D2D1::ColorF(white.r,white.g,white.b,.37f);
         Sym(dc, br, L"backward.fill", 0xE892, D2D1::RectF(mcx - 46, my - 7, mcx - 26, my + 7), ctl);
-        Sym(dc, br, st.playing ? L"pause.fill" : L"play.fill", 0xE768, D2D1::RectF(mcx - 8, my - 9, mcx + 8, my + 9), ctl);
+        Sym(dc, br, st.playing ? L"pause.fill" : L"play.fill", st.playing?0xE769:0xE768, D2D1::RectF(mcx - 8, my - 9, mcx + 8, my + 9), liquid::Golden()?ctl:st.hasMedia?white:D2D1::ColorF(white.r,white.g,white.b,.73f));
         Sym(dc, br, L"forward.fill", 0xE893, D2D1::RectF(mcx + 26, my - 7, mcx + 46, my + 7), ctl);
         g_hits.push_back({ H_PLAY, D2D1::RectF(mcx - 18, my - 18, mcx + 18, my + 18) });
         g_hits.push_back({ H_NEXT, D2D1::RectF(mcx + 20, my - 18, mcx + 54, my + 18) });
+        g_hits.push_back({ H_PREV, D2D1::RectF(mcx - 54, my - 18, mcx - 20, my + 18) });  // issue #184: o botão era só desenho
     };
     // Tela e Som: blocos largos com trilho fino e ícone nas duas pontas
     auto bar = [&](D2D1_RECT_F r, const wchar_t* label, HitId head, HitId track, float v, const wchar_t* sl, wchar_t fl, const wchar_t* sr, wchar_t fr, bool output) {
@@ -1364,15 +1740,18 @@ void PaintTahoe() {
         float kx = tr.left + KN_W / 2 + std::clamp(v, 0.f, 1.f) * (tr.right - tr.left - KN_W);
         auto drawTrack = [&] {
             // trilho #E8E8E8 / #232323 e a parte cheia branca (guia, seção 21, lido do ControlCenter.car)
-            br->SetColor(dark ? D2D1::ColorF(0x23 / 255.f, 0x23 / 255.f, 0x23 / 255.f, 1) : D2D1::ColorF(0xE8 / 255.f, 0xE8 / 255.f, 0xE8 / 255.f, 1));
+            br->SetColor(liquid::Golden()?(dark?D2D1::ColorF(.14f,.14f,.14f,1):D2D1::ColorF(.91f,.91f,.91f,1)):D2D1::ColorF(white.r,white.g,white.b,.24f));
             dc->FillRoundedRectangle(D2D1::RoundedRect(tr, 2.5f, 2.5f), br);
-            br->SetColor(D2D1::ColorF(1, 1, 1, 1));  // o que já está cheio, branco
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left, tr.top, std::max(kx, tr.left + 5), tr.bottom), 2.5f, 2.5f), br);
+            br->SetColor(liquid::Golden()?D2D1::ColorF(1,1,1,1):white); // contrast-aware slider fill
+            const float level=std::clamp(v,0.f,1.f);
+            const float end=liquid::Golden()?std::max(kx,tr.left+5):tr.left+level*(tr.right-tr.left);
+            if(end>tr.left)dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left,tr.top,end,tr.bottom),2.5f,2.5f),br);
         };
         drawTrack();
         // macOS 27 (captura Finder-Control-Center): Tela e Som sem o botão em repouso; ele aparece com o ponteiro em cima
         // (fade) e arrastando vira lente
-        const float kVis = liquid::Golden() ? std::max(g_kHover[track == H_BRIGHT ? 0 : 1], g_kPress[track == H_BRIGHT ? 0 : 1]) : 1.f;
+        const int knobIndex=track==H_BRIGHT?0:1;
+        const float kVis=std::clamp(std::max(g_kHover[knobIndex],g_kPress[knobIndex]),0.f,1.f);
         if (kVis > 0.001f) {   // o botão: pílula branca; arrastando vira lente (o mesmo do menu de som)
             if (kVis < 0.999f) dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), kVis), nullptr);
             int ki = track == H_BRIGHT ? 0 : 1;
@@ -1451,7 +1830,7 @@ void PaintTahoe() {
             br->SetColor(on ? onColor : D2D1::ColorF(1, 1, 1, 0.18f));
             dc->FillEllipse(D2D1::Ellipse(c, 13, 13), br);
             Sym(dc, br, sym, fb, D2D1::RectF(c.x - 7, cy - 7, c.x + 7, cy + 7), white);
-            Text(dc, br, name, D2D1::RectF(L + 34, y, R - (lock ? 22 : 0), y + DET_ROW), g_tfTile, white);
+            Text(dc, br, name, D2D1::RectF(L + 34, y, R - (lock ? 22 : 0), y + DET_ROW), g_tfDet, white);
             if (lock) Sym(dc, br, L"lock.fill", 0xE72E, D2D1::RectF(R - 14, cy - 6, R - 2, cy + 6), white2);
             g_hits.push_back({ H_DET_ROW, D2D1::RectF(full.left + 4, y, full.right - 4, y + DET_ROW), arg });
             y += DET_ROW;
@@ -1460,10 +1839,10 @@ void PaintTahoe() {
             br->SetColor(D2D1::ColorF(1, 1, 1, 0.14f));
             dc->FillRectangle(D2D1::RectF(L, y + 5, R, y + 5 + 1 / sc), br);
             y += DET_SEP;
-            Text(dc, br, link, D2D1::RectF(L, y, R, y + DET_LINK), g_tfTile, white);
+            Text(dc, br, link, D2D1::RectF(L, y, R, y + DET_LINK), g_tfDet, white);
             g_hits.push_back({ H_DET_SET, D2D1::RectF(full.left + 4, y, full.right - 4, y + DET_LINK) });
         };
-        std::vector<std::wstring> nets; std::vector<std::pair<std::wstring, bool>> bts;
+        std::vector<std::wstring> nets; std::vector<BtDevice> bts;
         { std::lock_guard<std::mutex> l(g_mx); nets = g_nets; bts = g_bts; }
         // a faixa de volume / brilho (o mesmo trilho dos blocos: #E8E8E8 / #232323 e a parte cheia branca)
         auto slider = [&](HitId track, float v, const wchar_t* sl, wchar_t fl, const wchar_t* sr, wchar_t fr) {
@@ -1485,15 +1864,21 @@ void PaintTahoe() {
             sw(st.radio[0] == 1);
             if (!st.ssid.empty()) { head(Tr(L"Rede Conhecida")); row(st.ssid, L"wifi", 0xE701, true, blue, -1, true); }
             Text(dc, br, Tr(L"Outras Redes"), D2D1::RectF(L, y, R, y + 22), g_tfBold, white2); y += 22;
-            if (nets.empty()) { Text(dc, br, g_detLoading ? Tr(L"Procurando…") : Tr(L"Nenhuma rede encontrada"), D2D1::RectF(L, y, R, y + DET_ROW), g_tfTile, white2); y += DET_ROW; }
+            if (nets.empty()) { Text(dc, br, g_detLoading ? Tr(L"Procurando…") : Tr(L"Nenhuma rede encontrada"), D2D1::RectF(L, y, R, y + DET_ROW), g_tfDet, white2); y += DET_ROW; }
             for (size_t i = 0; i < nets.size() && i < 6; i++) row(nets[i], L"wifi", 0xE701, false, blue, (int)i, true);
             tail(Tr(L"Ajustes de Wi‑Fi…"));
             break;
         case D_BT:
             sw(st.radio[1] == 1);
             head(Tr(L"Dispositivos"));
-            if (bts.empty()) { Text(dc, br, g_detLoading ? Tr(L"Procurando…") : Tr(L"Nenhum dispositivo"), D2D1::RectF(L, y, R, y + DET_ROW), g_tfTile, white2); y += DET_ROW; }
-            for (size_t i = 0; i < bts.size() && i < 6; i++) row(bts[i].first, L"headphones", 0xE702, bts[i].second, blue, (int)i);
+            if (bts.empty()) { Text(dc, br, g_btLoading ? Tr(L"Procurando…") : Tr(L"Nenhum dispositivo"), D2D1::RectF(L, y, R, y + DET_ROW), g_tfDet, white2); y += DET_ROW; }
+            for (size_t i = 0; i < bts.size() && i < 6; i++) {
+                const auto& device = bts[i];
+                std::wstring label = device.name;
+                if (st.radio[1] == 1 && device.connected && device.battery >= 0)
+                    label = std::to_wstring(device.battery) + L"%  " + label;
+                row(label, L"headphones", 0xE702, device.connected && st.radio[1] == 1, blue, (int)i);
+            }
             tail(Tr(L"Ajustes de Bluetooth…"));
             break;
         case D_FOCO: {
@@ -1517,7 +1902,7 @@ void PaintTahoe() {
                 g_hits.push_back({ id, c });
             };
             card(c1, L"circle.lefthalf.filled", 0xE793, Tr(L"Modo Escuro"), dark, H_DARK);
-            card(c2, L"sun.max", 0xE706, L"Night Shift", false, H_NIGHT);
+            card(c2, L"sun.max", 0xE706, Tr(L"Night Shift"), false, H_NIGHT);
             y += 69;
             tail(Tr(L"Ajustes de Tela…"));
             break;
@@ -1543,7 +1928,7 @@ void PaintTahoe() {
             r = D2D1::RectF(g_dragPt.x - hw, g_dragPt.y - hh, g_dragPt.x + hw, g_dragPt.y + hh);
         }
         if (id == L"wifi") capsule(r, H_WIFI_BTN, H_WIFI, sl.c->sym, sl.c->fb, L"Wi‑Fi", wifiSub, st.radio[0] == 1, blue);
-        else if (id == L"bluetooth") capsule(r, H_BT_BTN, H_BT, sl.c->sym, sl.c->fb, L"Bluetooth", btSub, st.radio[1] == 1, blue);
+        else if (id == L"bluetooth") capsule(r, H_BT_BTN, H_BT, sl.c->sym, sl.c->fb, Tr(L"Bluetooth"), btSub, st.radio[1] == 1, blue);
         else if (id == L"airdrop") capsule(r, H_AIRDROP, H_AIRDROP, sl.c->sym, sl.c->fb, L"AirDrop", airSub, st.airdrop > 0, blue);
         else if (id == L"foco") capsule(r, H_FOCUS, H_FOCUS_TEXT, sl.c->sym, sl.c->fb, Tr(L"Foco"), L"", st.focus, D2D1::ColorF(0.37f, 0.36f, 0.90f, 1));
         else if (id == L"tocando") nowPlaying(r);
@@ -1554,6 +1939,13 @@ void PaintTahoe() {
         else if (id == L"espelhar") circle(r, H_MIRROR, sl.c->sym, sl.c->fb, false, blue);
         else if (id == L"escuro") circle(r, H_DARK, sl.c->sym, sl.c->fb, dark, D2D1::ColorF(0.1f, 0.1f, 0.12f, 1));
         else if (id == L"captura") circle(r, H_SHOT, sl.c->sym, sl.c->fb, false, blue);
+        else if(auto* ext=wex::Find(id)){
+            auto state=wex::Current(*ext);
+            auto start=g_hits.size();
+            capsule(r,H_EXTRA,H_EXTRA,sl.c->sym,sl.c->fb,ext->name,state.value,state.active,blue);
+            g_hits.resize(start);
+            g_hits.push_back({H_EXTRA,r,sl.idx});
+        }
         else circle(r, H_EXTRA, sl.c->sym, sl.c->fb, false, blue, sl.idx);  // da galeria
     }
     float yEnd = bodyH;
@@ -1562,10 +1954,13 @@ void PaintTahoe() {
         for (int rr = 0; rr < EDIT_ROWS; rr++)
             for (int k = 0; k < 4; k++) {
                 float cx = T_M + k * (T_CELL + T_G) + T_CELL / 2, cyy = yEnd + T_G + rr * (T_CAP + T_G) + T_CAP / 2, cr = T_CAP / 2 - 2;
-                br->SetColor(D2D1::ColorF(1, 1, 1, dark ? 0.06f : 0.14f));
+                // The empty grid must remain visible against a white application as well as wallpaper.
+                br->SetColor(liquid::Golden()?D2D1::ColorF(1,1,1,dark?.06f:.14f):D2D1::ColorF(.77f,.85f,.88f,.30f));
                 dc->FillEllipse(D2D1::Ellipse({ cx, cyy }, cr, cr), br);
-                br->SetColor(D2D1::ColorF(1, 1, 1, dark ? 0.14f : 0.30f));
-                dc->DrawEllipse(D2D1::Ellipse({ cx, cyy }, cr - 0.5f, cr - 0.5f), br, 1);
+                if(liquid::Golden()){
+                    br->SetColor(D2D1::ColorF(1,1,1,dark?.14f:.30f));
+                    dc->DrawEllipse(D2D1::Ellipse({ cx, cyy }, cr-.5f, cr-.5f), br, 1);
+                }
             }
         yEnd += EDIT_ROWS * (T_CAP + T_G);
         // o "−" de cada controle (por cima de tudo, no canto de cima à esquerda)
@@ -1573,18 +1968,22 @@ void PaintTahoe() {
             if (g_dragActive && g_dragId == sl.c->id) continue;
             float rr = sl.c->w == 1 && sl.c->h == 1 ? (sl.r.right - sl.r.left) / 2 : std::min(26.f, (sl.r.bottom - sl.r.top) / 2);
             D2D1_POINT_2F mc{ sl.r.left + rr * 0.29f + 2, sl.r.top + rr * 0.29f + 2 };
-            br->SetColor(D2D1::ColorF(0.42f, 0.42f, 0.45f, 0.96f));
-            dc->FillEllipse(D2D1::Ellipse(mc, 10, 10), br);
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.9f));
-            dc->DrawEllipse(D2D1::Ellipse(mc, 10, 10), br, 1);
-            dc->FillRectangle(D2D1::RectF(mc.x - 5, mc.y - 1, mc.x + 5, mc.y + 1), br);
+            if(liquid::Golden()){
+                br->SetColor(D2D1::ColorF(.42f,.42f,.45f,.96f));dc->FillEllipse(D2D1::Ellipse(mc,10,10),br);
+                br->SetColor(D2D1::ColorF(1,1,1,.9f));dc->DrawEllipse(D2D1::Ellipse(mc,10,10),br,1);
+            }else{
+                br->SetColor(D2D1::ColorF(0,0,0,.13f));dc->FillEllipse(D2D1::Ellipse({mc.x,mc.y+1},9.5f,9.5f),br);
+                br->SetColor(D2D1::ColorF(.93f,.95f,.97f,.96f));dc->FillEllipse(D2D1::Ellipse(mc,9,9),br);
+                br->SetColor(D2D1::ColorF(.26f,.31f,.36f,.92f));
+            }
+            dc->FillRectangle(D2D1::RectF(mc.x - 4, mc.y - .8f, mc.x + 4, mc.y + .8f), br);
             g_hits.push_back({ H_REMOVE, D2D1::RectF(mc.x - 13, mc.y - 13, mc.x + 13, mc.y + 13), sl.idx });
         }
     }
     // Editar Controles (pílula); editando: Concluído
     float y7 = yEnd + T_G;
     std::wstring edLabel = g_editing ? Tr(L"Concluído") : Tr(L"Editar Controles");
-    float ew = 112;  // pílula de 112 × 24 (guia, seção 40)
+    float ew = liquid::Golden()?112.f:std::clamp(ui::TextWidth(g_tfTile,edLabel)+20.f,88.f,176.f);  // pílula de 112 × 24 (guia, seção 40)
     D2D1_RECT_F ed = D2D1::RectF(W / 2 - ew / 2, y7, W / 2 + ew / 2, y7 + T_EDIT);
     piece(ed, T_EDIT / 2);
     g_tfTile->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -1598,12 +1997,13 @@ void PaintTahoe() {
     layer->Release();
     br->Release();
     ui::GpuEnd(g_s);
-    tglass::End(t, !real);
+    tglass::End(t, !sharedPieces);
+    // Optional context veil must never dominate the optical modules.
     veil::Opacity(t);
     float cx, cy; Pivot(wpx, cx, cy);
     ui::GpuScale(g_s, mo.scale, cx, cy);
     if (g_glass) {
-        if (real) backdrop::SetPieces(g_back, (float)wpx, (float)hpx, pieces, tint, 4.5f);  // vidro "clear": o fundo quase nítido (a lente fica na borda)
+        if (sharedPieces) backdrop::SetPieces(g_back, (float)wpx, (float)hpx, pieces, tint, liquid::Golden()?4.f:5.5f);  // vidro "clear": o fundo quase nítido (a lente fica na borda)
         else backdrop::Set(g_back, 0, 0, 0, Colors().tint);
         backdrop::Fade(g_back, t, mo.scale, cx, cy);
     }
@@ -1638,10 +2038,11 @@ float Sc() { return ui::Scale(w); }
 bool Match(const Ctl& c) {
     if (!cat.empty() && cat != c.cat) return false;
     if (query.empty()) return true;
-    std::wstring n = Tr(c.name), q = query;
-    for (auto& ch : n) ch = towlower(ch);
-    for (auto& ch : q) ch = towlower(ch);
-    return n.find(q) != std::wstring::npos;
+    auto normalize=[](const std::wstring& src){
+        std::wstring out;for(wchar_t ch:src)if(iswalnum(ch))out+=towlower(ch);return out;
+    };
+    auto q=normalize(query);
+    return q.empty()||normalize(Tr(c.name)).find(q)!=std::wstring::npos||normalize(c.id).find(q)!=std::wstring::npos;
 }
 
 void Paint() {
@@ -1659,10 +2060,14 @@ void Paint() {
     // Com o Liquid Glass a tinta do vidro passa pela transparência dos Ajustes (vidro_tinta, Liquid Glass "nítido") e a
     // galeria ficava quase só vidro claro, ilegível sobre a mesa (issue #8). Como as folhas do macOS 26, ela leva um
     // fundo bem mais opaco por cima do desfoque: o vidro aparece só um pouco nas bordas e o texto fica legível.
-    else { br->SetColor(dark ? D2D1::ColorF(0.14f, 0.14f, 0.16f, 0.78f) : D2D1::ColorF(0.97f, 0.97f, 0.98f, 0.80f)); dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, GW, GH), 24, 24), br); }
+    else { br->SetColor(dark ? D2D1::ColorF(0.14f, 0.14f, 0.16f, liquid::Golden()?.78f:.36f) : D2D1::ColorF(0.93f, 0.94f, 0.95f, liquid::Golden()?.80f:.38f)); dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, GW, GH), 24, 24), br); }
     // barra lateral: um tom mais escuro, com a mesma curva
-    br->SetColor(dark ? D2D1::ColorF(0, 0, 0, 0.14f) : D2D1::ColorF(1, 1, 1, 0.30f));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(8, 8, SW, GH - 8), 16, 16), br);
+    br->SetColor(dark ? D2D1::ColorF(0,0,0,.14f) : D2D1::ColorF(1,1,1,liquid::Golden()?.30f:.13f));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(8,8,SW,GH-8),16,16),br);
+    if(!liquid::Golden()){
+        br->SetColor(D2D1::ColorF(text.r,text.g,text.b,.12f));
+        dc->DrawLine({SW+1,8},{SW+1,GH-8},br,.8f);
+    }
     hits.clear();
     // busca
     D2D1_RECT_F sr = D2D1::RectF(18, 18, SW - 10, 46);
@@ -1676,10 +2081,96 @@ void Paint() {
         D2D1_RECT_F r = D2D1::RectF(16, y, SW - 8, y + 28);
         bool sel = i < 0 ? cat.empty() : cat == cats[i];
         if (sel) { br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.14f) : D2D1::ColorF(0, 0, 0, 0.08f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, 9, 9), br); }
-        Text(dc, br, i < 0 ? Tr(L"Todos os Controles") : Tr(cats[i].c_str()), D2D1::RectF(r.left + 12, r.top, r.right - 6, r.bottom), tfSide, text);
+        if(!liquid::Golden()){
+            const Ctl* sample=nullptr;
+            if(i>=0)for(auto& c:CTLS)if(cats[i]==c.cat){sample=&c;break;}
+            auto ir=D2D1::RectF(r.left+7,r.top+6,r.left+23,r.top+22);
+            br->SetColor(D2D1::ColorF(.18f,.48f,.82f,.92f));dc->FillRoundedRectangle(D2D1::RoundedRect(ir,4,4),br);
+            Sym(dc,br,sample?sample->sym:L"square.grid.2x2",sample?sample->fb:0xE80A,D2D1::RectF(ir.left+3,ir.top+3,ir.right-3,ir.bottom-3),D2D1::ColorF(1,1,1,1));
+        }
+        Text(dc, br, i < 0 ? Tr(L"Todos os Controles") : Tr(cats[i].c_str()), D2D1::RectF(r.left + (liquid::Golden()?12:30), r.top, r.right - 6, r.bottom), tfSide, text);
         hits.push_back({ 0, i, r });
         y += 29;
     }
+    // Tahoe gallery: use the control's real column/row footprint, not a fixed icon grid.
+    if (!liquid::Golden()) {
+        auto ids = LayoutIds();
+        const D2D1_RECT_F area = D2D1::RectF(SW + 8, 8, GW - 12, GH - FOOT);
+        dc->PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        const float x0=SW+22, cw=(GW-SW-48)/4.f, step=82.f;
+        y=20-scroll;
+        const float start=y;
+        const auto tileInk=D2D1::ColorF(1,1,1,.96f);
+        auto section=[&](const std::wstring& title,const std::vector<int>& list){
+            if(list.empty())return;
+            if(y>20-scroll+1){
+                br->SetColor(D2D1::ColorF(text.r,text.g,text.b,.12f));
+                dc->DrawLine({x0,y-8},{GW-24,y-8},br,1.f);
+            }
+            Text(dc,br,title,D2D1::RectF(x0,y,GW-20,y+20),tfHead,text);
+            y+=27;
+            int col=0;float rowH=0;
+            for(int idx:list){
+                const Ctl& c=CTLS[idx];
+                int span=std::clamp(c.w,1,4);
+                if(col+span>4){y+=rowH;col=0;rowH=0;}
+                float left=x0+col*cw, cellW=span*cw;
+                float ww=span==1?50.f:cellW-12.f,hh=c.h>=2?112.f:span==1?50.f:46.f;
+                float cx=left+cellW/2,cy=y+hh/2;
+                auto shape=D2D1::RectF(cx-ww/2,y,cx+ww/2,y+hh);
+                float rad=c.h>=2?22.f:hh/2;
+                br->SetColor(dark?D2D1::ColorF(.38f,.39f,.41f,.66f):D2D1::ColorF(.30f,.34f,.36f,.48f));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(shape,rad,rad),br);
+                const bool in=std::find(ids.begin(),ids.end(),std::wstring(c.id))!=ids.end();
+                if(span==4){
+                    Text(dc,br,Tr(c.name),D2D1::RectF(shape.left+14,shape.top+3,shape.right-12,shape.top+20),tfSide,tileInk);
+                    Sym(dc,br,c.sym,c.fb,D2D1::RectF(shape.left+14,shape.top+25,shape.left+27,shape.top+38),tileInk);
+                    br->SetColor(D2D1::ColorF(1,1,1,.48f));dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(shape.left+34,shape.top+29,shape.right-14,shape.top+33),2,2),br);
+                    br->SetColor(tileInk);dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(shape.left+34,shape.top+29,cx,shape.top+33),2,2),br);
+                }else if(c.h>=2){
+                    Sym(dc,br,c.sym,c.fb,D2D1::RectF(shape.left+14,shape.top+14,shape.left+36,shape.top+36),tileInk);
+                    Text(dc,br,Tr(c.name),D2D1::RectF(shape.left+12,shape.bottom-35,shape.right-8,shape.bottom-8),tfSide,tileInk);
+                }else if(span==2){
+                    Sym(dc,br,c.sym,c.fb,D2D1::RectF(shape.left+12,cy-10,shape.left+32,cy+10),tileInk);
+                    Text(dc,br,Tr(c.name),D2D1::RectF(shape.left+38,shape.top,shape.right-8,shape.bottom),tfSide,tileInk);
+                }else Sym(dc,br,c.sym,c.fb,D2D1::RectF(cx-12,cy-12,cx+12,cy+12),tileInk);
+                Text(dc,br,Tr(c.name),D2D1::RectF(left+2,shape.bottom+5,left+cellW-2,shape.bottom+28),tfLabel,text2);
+                if(in){
+                    D2D1_POINT_2F m{shape.right-3,shape.top+3};
+                    br->SetColor(D2D1::ColorF(.04f,.52f,1,1));dc->FillEllipse(D2D1::Ellipse(m,7,7),br);
+                    br->SetColor(tileInk);dc->DrawLine({m.x-3,m.y},{m.x-1,m.y+2},br,1.4f);dc->DrawLine({m.x-1,m.y+2},{m.x+3,m.y-2},br,1.4f);
+                }
+                auto hit=D2D1::RectF(left,std::max(y,area.top),left+cellW,std::min(shape.bottom+28,area.bottom));
+                if(hit.bottom>hit.top)hits.push_back({1,idx,hit});
+                rowH=std::max(rowH,std::max(step,hh+33));col+=span;
+            }
+            y+=rowH+10;
+        };
+        if(cat.empty()&&query.empty()){
+            std::vector<int> suggested;
+            for(const wchar_t* id:{L"alarme",L"cronometro",L"mesa",L"bloquear",L"calculadora",L"bateria"}){
+                for(int i=0;i<NCTLS;++i)if(std::wstring(CTLS[i].id)==id&&std::find(ids.begin(),ids.end(),std::wstring(id))==ids.end()){suggested.push_back(i);break;}
+                if(suggested.size()==4)break;
+            }
+            section(Tr(L"Sugestões"),suggested);
+        }
+        bool matched=false;
+        for(auto& cname:cats){
+            std::vector<int> list;
+            for(int i=0;i<NCTLS;++i)if(CTLS[i].cat==cname&&Match(CTLS[i]))list.push_back(i);
+            if(!list.empty()){matched=true;section(Tr(cname.c_str()),list);}
+        }
+        if(!matched)Text(dc,br,TrPick(L"Nenhum controle encontrado",L"No controls found"),D2D1::RectF(x0,y,GW-24,y+36),tfSide,text2);
+        contentH=y-start;
+        dc->PopAxisAlignedClip();
+        float view=area.bottom-area.top;
+        if(contentH>view){
+            float track=view-8,thumb=std::max(24.f,track*view/contentH);
+            float top=area.top+4+(track-thumb)*std::clamp(scroll/std::max(1.f,contentH-view),0.f,1.f);
+            br->SetColor(D2D1::ColorF(text.r,text.g,text.b,.23f));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(GW-8,top,GW-4,top+thumb),2,2),br);
+        }
+    } else {
     // controles, por categoria
     auto ids = LayoutIds();
     D2D1_RECT_F area = D2D1::RectF(SW + 8, 8, GW - 8, GH - FOOT);
@@ -1718,6 +2209,7 @@ void Paint() {
     }
     contentH = y + scroll - top0;
     dc->PopAxisAlignedClip();
+    }
     // rodapé
     br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.10f) : D2D1::ColorF(0, 0, 0, 0.08f));
     dc->FillRectangle(D2D1::RectF(SW + 8, GH - FOOT, GW - 8, GH - FOOT + 1), br);
@@ -1725,12 +2217,15 @@ void Paint() {
     D2D1_RECT_F ok = D2D1::RectF(GW - 78, GH - FOOT + 10, GW - 18, GH - 12);
     br->SetColor(D2D1::ColorF(0.04f, 0.52f, 1, 1));
     dc->FillRoundedRectangle(D2D1::RoundedRect(ok, 13, 13), br);
-    Text(dc, br, Tr(L"OK"), ok, tfBtn, D2D1::ColorF(1, 1, 1, 1));
+    Text(dc, br, Tr(liquid::Golden()?L"OK":L"Concluído"), ok, tfBtn, D2D1::ColorF(1, 1, 1, 1));
     hits.push_back({ 2, 0, ok });
-    liquid::Rim(dc, D2D1::RectF(0, 0, GW, GH), 24, dark);
+    liquid::Rim(dc, D2D1::RectF(0, 0, GW, GH), 24, dark, liquid::Golden()?1.f:.45f);
     br->Release();
     ui::GpuEnd(s);
-    if (glass) backdrop::Set(back, (float)wpx, (float)hpx, 24 * sc, dark ? D2D1::ColorF(0.13f, 0.13f, 0.15f, 0.86f) : D2D1::ColorF(0.96f, 0.96f, 0.98f, 0.86f));
+    if(glass){
+        if(liquid::Golden())backdrop::Set(back,(float)wpx,(float)hpx,24*sc,dark?D2D1::ColorF(.13f,.13f,.15f,.86f):D2D1::ColorF(.96f,.96f,.98f,.86f));
+        else backdrop::SetPiecesStable(back,(float)wpx,(float)hpx,{{D2D1::RectF(0,0,(float)wpx,(float)hpx),24*sc}},dark?D2D1::ColorF(.13f,.14f,.16f,.68f):D2D1::ColorF(.91f,.94f,.96f,.68f),22.f,true);
+    }
 }
 
 void Show() {
@@ -1768,7 +2263,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         D2D1_POINT_2F pt{ (short)LOWORD(lp) / sc, (short)HIWORD(lp) / sc };
         for (auto& hh : hits) {
             if (pt.x < hh.r.left || pt.x >= hh.r.right || pt.y < hh.r.top || pt.y >= hh.r.bottom) continue;
-            if (hh.kind == 1 && pt.y >= GH - FOOT) continue;  // por baixo do rodapé
+            if (hh.kind == 1 && (pt.y < 8 || pt.y >= GH - FOOT)) continue;  // por baixo do rodapé
             if (hh.kind == 0) { cat = hh.v < 0 ? L"" : cats[hh.v]; scroll = 0; Paint(); }
             else if (hh.kind == 1) { pressItem = hh.v; pressPt = pt; dragging = false; SetCapture(h); }  // clique ou arrastar
             else EndEdit();
@@ -1814,6 +2309,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         Paint();
         return 0;
     case WM_KEYDOWN: if (wp == VK_ESCAPE) EndEdit(); return 0;
+    case WM_CAPTURECHANGED: if(pressItem>=0){pressItem=-1;dragging=false;GalleryDrop({-32768,-32768});}return 0;
     case WM_ACTIVATE:
         if (LOWORD(wp) == WA_INACTIVE && open) {
             HWND to = (HWND)lp;
@@ -1937,7 +2433,43 @@ void ToggleCtl(const std::wstring& id) {
     Paint();
     gal::Paint();
 }
+// issue #154: liga ou desliga o HDR (cor avançada do Windows) nas telas que aceitam, como o atalho do Seelen e do
+// MyDockFinder. Se alguma está com HDR, desliga em todas; senão, liga. Sem tela HDR: false (abre os Ajustes de Tela).
+bool AlternaHdr() {
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS || !np) return false;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) != ERROR_SUCCESS) return false;
+    paths.resize(np);
+    std::vector<DISPLAYCONFIG_PATH_TARGET_INFO> aceitam;
+    bool algumLigado = false;
+    for (auto& p : paths) {
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO gi{};
+        gi.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        gi.header.size = sizeof(gi);
+        gi.header.adapterId = p.targetInfo.adapterId;
+        gi.header.id = p.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&gi.header) != ERROR_SUCCESS || !gi.advancedColorSupported) continue;
+        aceitam.push_back(p.targetInfo);
+        if (gi.advancedColorEnabled) algumLigado = true;
+    }
+    if (aceitam.empty()) return false;
+    for (auto& t : aceitam) {
+        DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE ss{};
+        ss.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
+        ss.header.size = sizeof(ss);
+        ss.header.adapterId = t.adapterId;
+        ss.header.id = t.id;
+        ss.enableAdvancedColor = algumLigado ? 0 : 1;
+        LONG r = DisplayConfigSetDeviceInfo(&ss.header);
+        Log(L"central: HDR %ls na tela %u (%ld)", algumLigado ? L"desligado" : L"ligado", t.id, r);
+    }
+    return true;
+}
+
 void RunExtra(const std::wstring& id) {  // controle da galeria clicado (fora da edição)
+    if(auto* ext=wex::Find(id)){wex::Invoke(*ext);Paint();return;}  // controle da galeria clicado (fora da edição)
     Close();
     auto open = [](const std::wstring& t, const wchar_t* args = nullptr) { shell::Abrir(L"open", t.c_str(), args, nullptr, SW_SHOWNORMAL); };
     if (id == L"calculadora") open(shell::dir + L"\\" EXE_CALCULATOR);
@@ -1949,8 +2481,14 @@ void RunExtra(const std::wstring& id) {  // controle da galeria clicado (fora da
     else if (id == L"spotlight") spotlight::Toggle();
     else if (id == L"lupa") open(L"magnify.exe");
     else if (id == L"teclado") open(L"osk.exe");
-    else if (id == L"alarme" || id == L"cronometro" || id == L"temporizador") open(L"ms-clock:");
+    else if (id == L"alarme" || id == L"cronometro" || id == L"temporizador") {  // o Relógio do WacOS, na aba do controle (issue #99)
+        std::wstring exe = shell::dir + L"\\" EXE_CLOCK;
+        if (GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) open(exe, id.c_str());
+        else open(L"ms-clock:");  // instalação antiga, sem o Relógio
+    }
     else if (id == L"luznoturna") open(L"ms-settings:nightlight");
+    else if (id == L"hdr") { if (!AlternaHdr()) open(L"ms-settings:display"); }
+    else if (id == L"ajustestela") open(L"ms-settings:display");
     else if (id == L"bateria") open(L"ms-settings:batterysaver");
 }
 
@@ -1977,12 +2515,30 @@ void Close() {
     ui::FrameClock(g_wnd, WM_CC_FRAME, true);
 }
 
-void SetVolume(float v) {
-    if (IAudioEndpointVolume* e = Endpoint()) {
-        e->SetMasterVolumeLevelScalar(std::clamp(v, 0.f, 1.f), nullptr);
-        e->SetMute(v <= 0.001f, nullptr);
-        e->Release();
+// Issue #269: arrastar o volume travava e às vezes parava o WacOS por segundos. Cada movimento do mouse abria a saída
+// de som de novo na thread da interface (o serviço de áudio pode demorar) e, sem a marca do Shell, o aviso de "volume
+// mudado fora" (som.cpp) relia tudo de novo a cada passo. Agora vai numa thread, só o último valor, com a marca do Shell.
+const GUID CTX_SHELL_VOL = { 0x5f3c7a21, 0x9b4e, 0x4d6a, { 0x8e, 0x12, 0x6c, 0x0b, 0x77, 0x3a, 0x51, 0xd4 } };  // o mesmo de som.cpp
+std::atomic<float> g_volWant{ -1 };
+std::atomic<bool> g_volBusy{ false };
+void VolWorker() {
+    HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IAudioEndpointVolume* e = Endpoint();
+    float v;
+    while ((v = g_volWant.exchange(-1)) >= 0) {
+        if (!e) break;
+        e->SetMasterVolumeLevelScalar(v, &CTX_SHELL_VOL);
+        e->SetMute(v <= 0.001f, &CTX_SHELL_VOL);
     }
+    if (e) e->Release();
+    if (SUCCEEDED(ci)) CoUninitialize();
+    g_volBusy = false;
+    if (g_volWant.load() >= 0 && !g_volBusy.exchange(true)) std::thread(VolWorker).detach();  // chegou um valor no fim
+}
+void SetVolume(float v) {
+    v = std::clamp(v, 0.f, 1.f);
+    g_volWant = v;
+    if (!g_volBusy.exchange(true)) std::thread(VolWorker).detach();
     std::lock_guard<std::mutex> l(g_mx);
     g_st.volume = v; g_st.mute = v <= 0.001f;
 }
@@ -2126,8 +2682,9 @@ void Click(D2D1_POINT_2F p) {
         SetForegroundWindow(g_wnd);
         break;
     }
-    case H_PLAY: MediaCommand(false); break;
-    case H_NEXT: MediaCommand(true); break;
+    case H_PLAY: MediaCommand(0); break;
+    case H_NEXT: MediaCommand(1); break;
+    case H_PREV: MediaCommand(2); break;
     case H_EDIT: OpenSettings(L"central"); return;
     case H_DARK: {  // Modo Escuro: o tema do Windows (como o botão de Aparência), e o Shell segue o Windows
         DWORD light = ui::Dark() ? 1 : 0;
@@ -2162,6 +2719,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); Paint(); return 0; }
     case WM_CC_FRAME: {
+        ui::FrameAck(h, WM_CC_FRAME);
         bool knobs = StepKnobs();
         {   // a luz do brilho anda atrás do ponteiro
             double now = anim::Now();
@@ -2178,7 +2736,10 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CC_UPDATE: if (w == 1 && g_detail >= 0) Place(); Paint(); return 0;  // w 1: a lista do módulo expandido chegou
     case veil::WM_VEIL_CLICK: Close(); return 0;
     case WM_TIMER:
-        if (w == T_POLL && g_open && g_drag < 0) { ReadFast(); ReadMedia(); Paint(); }
+        if (w == T_POLL && g_open && g_drag < 0) {
+            if (g_detail == D_BT && GetTickCount64() - g_btReadAt >= 30000) LoadDetail(D_BT);
+            ReadFast(); ReadMedia(); Paint();
+        }
         return 0;
     case WM_MOUSELEAVE: g_ccHover = { -1, -1 }; if (Tahoe()) { Paint(); ui::FrameClock(h, WM_CC_FRAME, true); } return 0;  // o botão de Tela/Som some com fade
     case WM_LBUTTONDOWN:
@@ -2234,6 +2795,9 @@ LRESULT CALLBACK BackProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }  // namespace
 
 bool central::Create(HINSTANCE hi) {
+    for(auto& d:wex::Catalog())if(d.kind==L"control"||d.kind==L"both")
+        CTLS.push_back({d.id.c_str(),d.name.c_str(),L"Extensions",2,1,L"star",0xE734});
+    NCTLS=(int)CTLS.size();
     WNDCLASSW wc{}; wc.lpfnWndProc = Proc; wc.hInstance = hi; wc.lpszClassName = L"ShellCentral";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
@@ -2266,11 +2830,13 @@ bool central::Create(HINSTANCE hi) {
     g_tfBold = ui::Format(13, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     g_tfSmall = ui::Format(11, DWRITE_FONT_WEIGHT_NORMAL);
     g_tfTile = ui::Format(11, DWRITE_FONT_WEIGHT_MEDIUM, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-    g_tfGlyph = ui::Format(14, DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_CENTER);
-    for (auto* tf : { g_tfBold, g_tfSmall, g_tfGlyph }) if (tf) { tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
+    // linhas do detalhe Wi-Fi/Bluetooth: usavam o g_tfTile (centrado e no alto), o nome não ficava ao lado do ícone
+    // nem no meio da linha (achado no teste do Rust, 27/11/2026)
+    g_tfDet = ui::Format(11, DWRITE_FONT_WEIGHT_MEDIUM);
+    for (auto* tf : { g_tfBold, g_tfSmall, g_tfDet }) if (tf) { tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
     if (g_tfTile) g_tfTile->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-    for (auto* tf : { g_tfBold, g_tfSmall }) if (tf) {  // texto que não cabe termina em "…" (como no Mac), não cortado no meio
+    for (auto* tf : { g_tfBold, g_tfSmall, g_tfDet }) if (tf) {  // texto que não cabe termina em "…" (como no Mac), não cortado no meio
         IDWriteInlineObject* dots = nullptr;
         if (ui::dw) ui::dw->CreateEllipsisTrimmingSign(tf, &dots);
         tf->SetTrimming(&tr, dots);
@@ -2344,4 +2910,16 @@ void central::Toggle() {
     SetFocus(g_wnd);
     SetTimer(g_wnd, T_POLL, 1000, nullptr);
     ui::FrameClock(g_wnd, WM_CC_FRAME, true);
+}
+
+void central::RefreshBluetoothBatteries() {
+    if (GetTickCount64() - g_btReadAt >= 10000 || !g_btReadAt) LoadDetail(D_BT);
+}
+
+std::vector<central::BluetoothBattery> central::BluetoothBatteries() {
+    std::vector<BluetoothBattery> result;
+    std::lock_guard<std::mutex> l(g_mx);
+    for (const auto& device : g_bts)
+        if (device.connected && device.battery >= 0) result.push_back({ device.address, device.name, device.battery });
+    return result;
 }

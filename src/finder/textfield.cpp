@@ -1,6 +1,7 @@
 // Campo de texto de uma linha desenhado com DirectWrite (sem controles EDIT do Win32,
 // que não aparecem numa janela sem bitmap de redirecionamento).
 #include "finder.h"
+#include "../comum/bidi-local.h"
 #include <algorithm>
 #include <cwctype>
 
@@ -101,12 +102,14 @@ void TextField::Draw(ID2D1DeviceContext* dc, IDWriteTextFormat* tf, D2D1_RECT_F 
     float w = rc.right - rc.left, h = rc.bottom - rc.top;
     IDWriteTextLayout* tl = nullptr;
     if (FAILED(gfx::dw->CreateTextLayout(text.c_str(), (UINT32)text.size(), tf, 100000, h, &tl))) return;
+    bool rtl=bidi::Rtl(text);if(rtl)bidi::Apply(tl,text,false,true);
     DWRITE_TEXT_METRICS tm{}; tl->GetMetrics(&tm);
     float cx, cy; DWRITE_HIT_TEST_METRICS hm;
     tl->HitTestTextPosition((UINT32)caret, FALSE, &cx, &cy, &hm);
 
     float textW = tm.widthIncludingTrailingWhitespace;
     if (center && textW <= w - 4) { scrollX = 0; lastOffset = (w - textW) / 2; }
+    else if(rtl&&textW<=w-4){scrollX=0;lastOffset=w-textW-2;}
     else {
         if (cx - scrollX > w - 4) scrollX = cx - (w - 4);   // mantém o cursor visível
         if (cx - scrollX < 0) scrollX = cx;
@@ -137,9 +140,10 @@ void TextField::Click(IDWriteTextFormat* tf, D2D1_POINT_2F pt, bool shift) {
     IDWriteTextLayout* tl = nullptr;
     float h = lastRect.bottom - lastRect.top;
     if (FAILED(gfx::dw->CreateTextLayout(text.c_str(), (UINT32)text.size(), tf, 100000, h, &tl))) return;
+    if(bidi::Rtl(text))bidi::Apply(tl,text,false,true);
     BOOL trailing, inside; DWRITE_HIT_TEST_METRICS hm;
     tl->HitTestPoint(pt.x - lastRect.left - lastOffset, pt.y - lastRect.top, &trailing, &inside, &hm);
-    caret = (int)hm.textPosition + (trailing ? 1 : 0);
+    caret = (int)hm.textPosition + (trailing ? (int)hm.length : 0);
     caret = std::min(caret, (int)text.size());
     if (!shift) anchor = caret;
     tl->Release();

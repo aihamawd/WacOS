@@ -40,6 +40,10 @@ wchar_t AutoIcon(const std::wstring& label);
 void PlainNext();
 // O próximo menu abre para cima, centrado: o ponto passado é o meio da borda de baixo (o menu do Dock, como no Mac)
 void AboveNext();
+// Next root popup is horizontally centered on its anchor (screen-clamped).
+void CenterNext();
+// Next root popup aligns its right edge to anchor.x (screen-clamped), for right-edge buttons like Notification Options.
+void RightAlignNext();
 
 bool IsOpen();
 // Fecha o menu aberto (ex.: a janela dona recebeu WM_ACTIVATEAPP com wParam = FALSE).
@@ -57,11 +61,14 @@ struct Result {
 // full = todas as opções na ordem do Windows (Shift+clique direito).
 Result Show(HWND owner, POINT screenPt, const std::wstring& folder,
             const std::vector<std::wstring>& paths, bool full);
+Result Show(HWND owner, POINT screenPt, const std::wstring& folder,
+            const std::vector<std::wstring>& paths, bool full, bool interceptUninstall);
 
 // Menu com itens do próprio app (Agrupar por, Ações...), no mesmo visual. Devolve o id
 // escolhido ou 0. Submenus de um nível.
 // Fileira de bolinhas coloridas (as etiquetas do Finder): cada uma devolve o seu id quando clicada.
 struct Dot { int id = 0; UINT32 rgb = 0; bool on = false; };  // rgb = 0xRRGGBB; on = marcada (✓)
+struct Tab { int id = 0; std::wstring label; bool active = false; };
 struct Item {
     std::wstring label;
     int id = 0;
@@ -76,6 +83,7 @@ struct Item {
     // imagem na coluna do ícone (lista da bandeja): img x img pixels BGRA pré-multiplicados, desenhada em 16 pt
     std::vector<BYTE> imgPx;
     UINT img = 0;
+    std::vector<Tab> tabs;  // optional segmented selector row; returns the selected id
 };
 const UINT32 SWATCH_AUTO = 0xFE000000;
 int ShowItems(HWND owner, POINT screenPt, const std::vector<Item>& items);

@@ -1,0 +1,383 @@
+#pragma once
+#include <dwrite_3.h>
+#include <d2d1effects_2.h>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <initializer_list>
+#include <cstdio>
+#include <share.h>
+
+// Customizable macOS 26 Tahoe Lock Screen Clock (6 ADTNumeric.ttc variable faces + continuous weight + Liquid Glass optics).
+struct V14ClockCfg {
+    int font = 0;         // 0=SF Soft, 1=Rounded, 2=Stencil, 3=New York, 4=Slab, 5=Rail
+    float weight = 0.62f; // 0.0 .. 1.0 slider
+    int show = 0;         // 0=On Lock Screen, 1=Screen Saver & Lock Screen, 2=Never
+};
+
+static void V14ParseClockFile(const wchar_t* path, V14ClockCfg& cfg, bool& found) {
+    FILE* f = _wfsopen(path, L"rb", _SH_DENYNO);
+    if (!f) return;
+    char buf[4096];
+    while (fgets(buf, sizeof(buf), f)) {
+        std::string line(buf);
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+        if (line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        if (k == "lock_clock_font") {
+            cfg.font = std::clamp(atoi(v.c_str()), 0, 5);
+            found = true;
+        } else if (k == "lock_clock_weight") {
+            cfg.weight = std::clamp((float)atof(v.c_str()), 0.f, 1.f);
+            found = true;
+        } else if (k == "lock_clock_show") {
+            if (v == "never" || v == "2") cfg.show = 2;
+            else if (v == "both" || v == "1") cfg.show = 1;
+            else cfg.show = 0;
+            found = true;
+        }
+    }
+    fclose(f);
+}
+
+static V14ClockCfg V14ReadClockCfg() {
+    V14ClockCfg cfg;
+    bool found = false;
+    V14ParseClockFile(L"C:\\ProgramData\\AuthUX\\clock.ini", cfg, found);
+    if (found) return cfg;
+    HKEY pl = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList", 0, KEY_READ, &pl) == ERROR_SUCCESS) {
+        wchar_t sub[256];
+        for (DWORD i = 0; ; ++i) {
+            DWORD cch = _countof(sub);
+            if (RegEnumKeyExW(pl, i, sub, &cch, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            if (wcsncmp(sub, L"S-1-5-21-", 9) != 0) continue;
+            HKEY sk = nullptr;
+            if (RegOpenKeyExW(pl, sub, 0, KEY_READ, &sk) == ERROR_SUCCESS) {
+                wchar_t prof[MAX_PATH] = {};
+                DWORD cb = sizeof(prof);
+                if (RegQueryValueExW(sk, L"ProfileImagePath", nullptr, nullptr, (BYTE*)prof, &cb) == ERROR_SUCCESS && prof[0]) {
+                    wchar_t exp[MAX_PATH] = {};
+                    ExpandEnvironmentStringsW(prof, exp, MAX_PATH);
+                    std::wstring p = std::wstring(exp) + L"\\AppData\\Roaming\\Shell\\ajustes.txt";
+                    V14ParseClockFile(p.c_str(), cfg, found);
+                }
+                RegCloseKey(sk);
+                if (found) break;
+            }
+        }
+        RegCloseKey(pl);
+    }
+    return cfg;
+}
+
+static const wchar_t* V14NumericFontPath() {
+    static const wchar_t* const kPaths[] = {
+        L"C:\\ProgramData\\AuthUX\\fonts\\ADTNumeric.ttc",
+        L"F:\\AIHAM\\Downloads\\Fonts\\ADTNumeric.ttc"
+    };
+    for (auto* p : kPaths)
+        if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES)
+            return p;
+    return kPaths[1];
+}
+
+static IDWriteTextLayout* V14ClockLay(IDWriteFactory* dw, const std::wstring& s, float size, float boxW) {
+    const V14ClockCfg cfg = V14ReadClockCfg();
+    // Face indices inside ADTNumeric.ttc:
+    // 0: [2] .SF Soft Numeric      1: [10] .SF Rounded Numeric   2: [11] .SF Stencil Numeric
+    // 3: [6] .New York Numeric     4: [4]  .ADT Slab Numeric     5: [8]  .SF Rail Numeric
+    static constexpr UINT32 kFaceIdx[6] = { 2u, 10u, 11u, 6u, 4u, 8u };
+    const UINT32 faceIndex = kFaceIdx[std::clamp(cfg.font, 0, 5)];
+
+    std::vector<DWRITE_FONT_AXIS_VALUE> axes;
+    const float t = std::clamp(cfg.weight, 0.f, 1.f);
+    switch (cfg.font) {
+    case 1: // .SF Rounded Numeric
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 100.f + t * 800.f });
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_WIDTH, 100.f });
+        break;
+    case 2: // .SF Stencil Numeric
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 100.f + t * 800.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'), 450.f });
+        break;
+    case 3: // .New York Numeric
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 300.f + t * 600.f });
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_WIDTH, 100.f });
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, 256.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('H','G','H','T'), 100.f });
+        break;
+    case 4: // .ADT Slab Numeric
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 300.f + t * 600.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'), 0.f });
+        break;
+    case 5: // .SF Rail Numeric (inline outline)
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 100.f + t * 300.f });
+        break;
+    default: // 0: .SF Soft Numeric
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_WIDTH, 97.5f });
+        axes.push_back({ DWRITE_FONT_AXIS_TAG_WEIGHT, 100.f + t * 800.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('S','O','F','T'), 45.f });
+        axes.push_back({ (DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'), 450.f });
+        break;
+    }
+
+    IDWriteFontCollection2* fonts = nullptr;
+    IDWriteFactory6* f = nullptr;
+    std::wstring family;
+    {
+        IDWriteFontFile* file = nullptr;
+        IDWriteFontFaceReference1* face = nullptr;
+        IDWriteFontSetBuilder2* builder = nullptr;
+        IDWriteFontSet* set = nullptr;
+        const wchar_t* path = V14NumericFontPath();
+        if (SUCCEEDED(dw->QueryInterface(__uuidof(IDWriteFactory6), (void**)&f)) &&
+            SUCCEEDED(f->CreateFontFileReference(path, nullptr, &file)) &&
+            SUCCEEDED(f->CreateFontFaceReference(file, faceIndex, DWRITE_FONT_SIMULATIONS_NONE, axes.data(), (UINT32)axes.size(), &face)) &&
+            SUCCEEDED(f->CreateFontSetBuilder(&builder)) &&
+            SUCCEEDED(builder->AddFontFaceReference(face)) &&
+            SUCCEEDED(builder->CreateFontSet(&set)) &&
+            SUCCEEDED(f->CreateFontCollectionFromFontSet(set, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, &fonts))) {
+            IDWriteFontFamily* ff = nullptr;
+            IDWriteLocalizedStrings* names = nullptr;
+            if (SUCCEEDED(static_cast<IDWriteFontCollection*>(fonts)->GetFontFamily(0, &ff)) &&
+                SUCCEEDED(ff->GetFamilyNames(&names))) {
+                UINT32 n = 0;
+                if (SUCCEEDED(names->GetStringLength(0, &n))) {
+                    std::vector<wchar_t> v(n + 1);
+                    if (SUCCEEDED(names->GetString(0, v.data(), n + 1))) family = v.data();
+                }
+            }
+            if (names) names->Release();
+            if (ff) ff->Release();
+        }
+        if (set) set->Release();
+        if (builder) builder->Release();
+        if (face) face->Release();
+        if (file) file->Release();
+    }
+
+    auto release = [&] { if (fonts) fonts->Release(); if (f) f->Release(); };
+    if (!fonts || !f || family.empty()) {
+        release();
+        return MacLayout(dw, s.c_str(), L"SF Pro Display", size, DWRITE_FONT_WEIGHT_BOLD, boxW);
+    }
+
+    IDWriteTextFormat3* tf = nullptr;
+    if (FAILED(f->CreateTextFormat(family.c_str(), fonts, axes.data(), (UINT32)axes.size(), size, L"en-us", &tf))) {
+        release();
+        return MacLayout(dw, s.c_str(), L"SF Pro Display", size, DWRITE_FONT_WEIGHT_BOLD, boxW);
+    }
+    tf->SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_NONE);
+    tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    IDWriteTextLayout* l = nullptr;
+    dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), tf, boxW, 2000, &l);
+    tf->Release();
+    release();
+    return l;
+}
+
+static bool V14RefractGlyphs(ID2D1DeviceContext* dc, ID2D1Image* mask, ID2D1BitmapBrush1* wallpaper, float opacity, bool capsule = false) {
+    if (!mask || !wallpaper) return false;
+    ID2D1Bitmap* bg = nullptr;
+    wallpaper->GetBitmap(&bg);
+    if (!bg) return false;
+
+    ID2D1Effect *height = nullptr, *smooth = nullptr, *dx = nullptr, *dy = nullptr,
+        *red = nullptr, *green = nullptr, *map = nullptr, *warp = nullptr, *clip = nullptr, *sat = nullptr, *body = nullptr;
+    bool ok = SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur, &smooth)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1ColorMatrix, &height)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1ConvolveMatrix, &dx)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1ConvolveMatrix, &dy)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1ColorMatrix, &red)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1ColorMatrix, &green)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &map)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1Saturation, &sat)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1DisplacementMap, &warp)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &clip)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1ColorMatrix, &body));
+
+    if (ok) {
+        smooth->SetInput(0, mask);
+        smooth->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, capsule ? 3.2f : 7.5f);
+
+        D2D1_MATRIX_5X4_F h{};
+        h._41 = h._42 = h._43 = h._54 = 1.f;
+        height->SetInputEffect(0, smooth);
+        height->SetValue(D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT);
+        height->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, h);
+
+        const float kx[9] = { -.25f,0,.25f, -.50f,0,.50f, -.25f,0,.25f };
+        const float ky[9] = { -.25f,-.50f,-.25f, 0,0,0, .25f,.50f,.25f };
+        ID2D1Effect* conv[2] = { dx, dy };
+        const float* kernels[2] = { kx, ky };
+        for (int i = 0; i < 2; ++i) {
+            auto* c = conv[i];
+            c->SetInputEffect(0, height);
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_X, 3u));
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_Y, 3u));
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_MATRIX, D2D1_PROPERTY_TYPE_BLOB, reinterpret_cast<const BYTE*>(kernels[i]), sizeof(kx)));
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_DIVISOR, capsule ? 0.35f : 0.22f));
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_BIAS, .5f));
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_PRESERVE_ALPHA, TRUE));
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD));
+        }
+
+        D2D1_MATRIX_5X4_F r{}, g{};
+        r._11 = g._22 = 1.f;
+        r._44 = g._44 = 1.f;
+        red->SetInputEffect(0, dx);
+        green->SetInputEffect(0, dy);
+        red->SetValue(D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT);
+        green->SetValue(D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT);
+        red->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, r);
+        green->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, g);
+        map->SetInputEffect(0, red);
+        map->SetInputEffect(1, green);
+        map->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_PLUS);
+
+        // macOS Liquid Glass clock: luminous frosted crystal that preserves vivid refracted
+        // wallpaper color through the edges while staying bright and airy over dark or bright scenes.
+        sat->SetInput(0, bg);
+        sat->SetValue(D2D1_SATURATION_PROP_SATURATION, capsule ? 0.95f : 1.28f);
+        warp->SetInputEffect(0, sat);
+        warp->SetInputEffect(1, map);
+        warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_SCALE, capsule ? 10.f : 34.f);
+        warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT, D2D1_CHANNEL_SELECTOR_R);
+        warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT, D2D1_CHANNEL_SELECTOR_G);
+
+        D2D1_MATRIX_5X4_F tone{};
+        if (capsule) {
+            tone._11 = tone._22 = tone._33 = 0.48f;
+            tone._44 = 1.f;
+            tone._51 = 0.32f; tone._52 = 0.34f; tone._53 = 0.32f;
+        } else {
+            // High-opacity luminous frosted-crystal body: crisp legibility over dark scenes + vivid edge refraction.
+            tone._11 = tone._22 = tone._33 = 0.28f;
+            tone._44 = 1.f;
+            tone._51 = 0.72f; tone._52 = 0.74f; tone._53 = 0.77f;
+        }
+        body->SetInputEffect(0, warp);
+        ok = ok && SUCCEEDED(body->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, tone));
+        body->SetValue(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, TRUE);
+        clip->SetInput(0, mask);
+        clip->SetInputEffect(1, body);
+        clip->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_IN);
+        if (ok) {
+            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), opacity), nullptr);
+            dc->DrawImage(clip);
+            dc->PopLayer();
+        }
+    }
+    for (auto* e : { height, smooth, dx, dy, red, green, map, warp, clip, sat, body }) if (e) e->Release();
+    bg->Release();
+    return ok;
+}
+
+static void V14GlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx, float base, ID2D1BitmapBrush1* vib, float a) {
+    if (!l) return;
+    ID2D1SolidColorBrush* white = nullptr;
+    dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &white);
+    if (!white) return;
+
+    const V14ClockCfg cfg = V14ReadClockCfg();
+    const bool thinStroke = (cfg.font == 5 || cfg.weight < 0.25f);
+
+    D2D1_MATRIX_3X2_F tr;
+    dc->GetTransform(&tr);
+    ID2D1CommandList* rawMask = nullptr;
+    ID2D1Image* old = nullptr;
+    dc->CreateCommandList(&rawMask);
+    if (rawMask) {
+        dc->GetTarget(&old);
+        dc->SetTarget(rawMask);
+        MacDrawAt(dc, l, cx, base, white);
+        dc->SetTarget(old);
+        rawMask->Close();
+    }
+    ID2D1Image* mask = rawMask;
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+
+    ID2D1Effect *shadow = nullptr, *erode = nullptr, *ring = nullptr, *soft = nullptr, *bevel = nullptr;
+    if (mask) {
+        dc->CreateEffect(CLSID_D2D1Shadow, &shadow);
+        dc->CreateEffect(CLSID_D2D1Morphology, &erode);
+        dc->CreateEffect(CLSID_D2D1Composite, &ring);
+        dc->CreateEffect(CLSID_D2D1GaussianBlur, &soft);
+        dc->CreateEffect(CLSID_D2D1Composite, &bevel);
+    }
+
+    if (shadow) {
+        shadow->SetInput(0, mask);
+        shadow->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, 4.f);
+        shadow->SetValue(D2D1_SHADOW_PROP_COLOR, D2D1::Vector4F(0, 0, 0, 0.065f * a));
+        dc->DrawImage(shadow, D2D1::Point2F(0, 1.0f));
+    }
+
+    const bool refracted = V14RefractGlyphs(dc, mask, vib, 0.98f * a);
+    dc->SetTransform(tr);
+    if (vib && !refracted) { vib->SetOpacity(0.94f * a); MacDrawAt(dc, l, cx, base, vib); }
+    white->SetColor(D2D1::ColorF(0.95f, 0.97f, 1.f));
+    if (!refracted) {
+        white->SetOpacity((vib ? 0.36f : 0.56f) * a);
+        MacDrawAt(dc, l, cx, base, white);
+    }
+
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    if (erode && ring) {
+        const UINT32 wBevel = thinStroke ? 3u : 5u;
+        const UINT32 wRim = thinStroke ? 2u : 3u;
+        erode->SetInput(0, mask);
+        erode->SetValue(D2D1_MORPHOLOGY_PROP_MODE, D2D1_MORPHOLOGY_MODE_ERODE);
+        erode->SetValue(D2D1_MORPHOLOGY_PROP_WIDTH, wBevel);
+        erode->SetValue(D2D1_MORPHOLOGY_PROP_HEIGHT, wBevel);
+        ring->SetInput(0, mask);
+        ring->SetInputEffect(1, erode);
+        ring->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_DESTINATION_OUT);
+
+        if (soft && bevel) {
+            soft->SetInputEffect(0, ring);
+            soft->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 2.2f);
+            bevel->SetInput(0, mask);
+            bevel->SetInputEffect(1, soft);
+            bevel->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_IN);
+            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.22f * a), nullptr);
+            dc->DrawImage(bevel);
+            dc->PopLayer();
+        }
+    }
+
+    // Crisp 45-deg top-left glass specular catchlight + subtle bottom-right bounce (no neon border).
+    if (mask) {
+        ID2D1Effect *shift = nullptr, *edge = nullptr, *edgeBlur = nullptr;
+        if (SUCCEEDED(dc->CreateEffect(CLSID_D2D12DAffineTransform, &shift)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &edge)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur, &edgeBlur))) {
+            shift->SetInput(0, mask);
+            edge->SetInput(0, mask);
+            edge->SetInputEffect(1, shift);
+            edge->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_DESTINATION_OUT);
+            edgeBlur->SetInputEffect(0, edge);
+            edgeBlur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 0.55f);
+            for (int side = 0; side < 2; ++side) {
+                shift->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
+                    D2D1::Matrix3x2F::Translation(side ? -0.95f : 1.35f, side ? -1.05f : 1.55f));
+                dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), (side ? 0.30f : 0.72f) * a), nullptr);
+                dc->DrawImage(edgeBlur);
+                dc->PopLayer();
+            }
+        }
+        if (edgeBlur) edgeBlur->Release();
+        if (edge) edge->Release();
+        if (shift) shift->Release();
+    }
+
+    dc->SetTransform(tr);
+    for (ID2D1Effect* e : { shadow, erode, ring, soft, bevel }) if (e) e->Release();
+    if (rawMask) rawMask->Release();
+    if (old) old->Release();
+    white->Release();
+}

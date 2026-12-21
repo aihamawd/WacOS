@@ -10,6 +10,8 @@
 // conteúdo por cima (Direct2D na GPU). O Windows não avisa quando chega notificação para app sem pacote
 // (NotificationChanged dá "Elemento não encontrado"), então uma thread relê a lista a cada 2 s com o painel aberto.
 #include "shell.h"
+#include "wsm-icon-style-local.h"
+#include "tahoe-banner-material-local.h"
 #include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include "../comum/ajustes_arquivo.h"
 #include "vidro_wuc.h"
@@ -19,6 +21,9 @@
 #include <wincodec.h>
 #include <shcore.h>
 #include <shlobj.h>
+#include <shobjidl.h>
+#include <propkey.h>
+#include <cwctype>
 #include <ctime>
 #include <DispatcherQueue.h>
 #include <winrt/Windows.Foundation.h>
@@ -71,7 +76,7 @@ const int MAX_GROUPS = 6;  // grupos mostrados antes de "N notificações a mais
 const UINT WM_NC_FRAME = WM_APP + 90, WM_NC_DATA = WM_APP + 91, WM_NC_NEW = WM_APP + 92, WM_NC_BFRAME = WM_APP + 93;
 const UINT_PTR T_TICK = 1, T_FOCO = 2, T_ANIM = 3;  // T_FOCO: confere quem ficou na frente depois de perder o foco "para ninguém"
 
-HWND g_wnd, g_back;
+HWND g_wnd, g_back, g_bback;
 bool IsOurBanner(HWND h) { wchar_t c[64] = {}; GetClassNameW(h, c, 64); return wcsstr(c, L"Notifica") != nullptr || wcsstr(c, L"Banner") != nullptr; }
 ui::GpuSurface g_s;
 bool g_open, g_closing, g_menu;
@@ -101,6 +106,46 @@ std::map<std::wstring, LogoPx> g_logos;  // logo do AppInfo por AUMID (fallback 
 std::vector<UINT> g_toRemove;
 int g_access = -1;                  // -1 lendo, 1 permitido, 0 negado
 bool Dark() { return ui::Dark(); }
+// Per-sender WacOS banner snooze. UI-thread only; retain Windows history.
+// This does not modify OS-wide sound, notification permissions or WSM.
+std::map<std::wstring, ULONGLONG> g_mutedUntil;
+bool BannerMuted(const std::wstring& app){
+    auto it=g_mutedUntil.find(app);
+    if(it==g_mutedUntil.end())return false;
+    if(GetTickCount64()>=it->second){g_mutedUntil.erase(it);return false;}
+    return true;
+}
+bool CanMute(const Note& n){return !n.aumid.empty()&&n.aumid!=L"?"&&n.aumid!=L"WacOS.Atualizacao";}
+std::wstring NotifLabel(const wchar_t* pt,const wchar_t* en,const wchar_t* ar){
+    return idioma::Current()==idioma::AR?ar:TrPick(pt,en);
+}
+void AddMuteItems(std::vector<ctxmenu::Item>& items,const Note& n){
+    if(!CanMute(n))return;
+    auto add=[&](int id,const wchar_t* pt,const wchar_t* en,const wchar_t* ar){
+        ctxmenu::Item it;it.id=id;it.label=NotifLabel(pt,en,ar);items.push_back(it);
+    };
+    ctxmenu::Item sep;sep.separator=true;items.push_back(sep);
+    if(BannerMuted(n.aumid))add(12,L"Reativar banners do app",L"Unmute app banners",L"إلغاء كتم إشعارات التطبيق");
+    else{
+        add(10,L"Silenciar banners por 1 hora",L"Mute app banners for 1 hour",L"كتم إشعارات التطبيق لمدة ساعة");
+        add(11,L"Silenciar banners por 24 horas",L"Mute app banners for 24 hours",L"كتم إشعارات التطبيق لمدة 24 ساعة");
+    }
+}
+void ApplyMute(int id,const Note& n){
+    if(!CanMute(n))return;
+    if(id==12)g_mutedUntil.erase(n.aumid);
+    else if(id==10||id==11)g_mutedUntil[n.aumid]=GetTickCount64()+(id==10?3600000ULL:86400000ULL);
+}
+void AddSettingsItems(std::vector<ctxmenu::Item>& items){
+    ctxmenu::Item sep;sep.separator=true;items.push_back(sep);
+    ctxmenu::Item it;it.id=20;it.label=NotifLabel(L"Configurações de notificação do Windows…",L"Windows Notification Settings…",L"إعدادات إشعارات Windows…");items.push_back(it);
+    it.id=21;it.label=Tr(L"Ajustes de Notificações…");items.push_back(it);
+}
+void OpenNotificationSettings(int id){
+    if(id==20)shell::Abrir(L"open",L"ms-settings:notifications",nullptr,nullptr,SW_SHOWNORMAL);
+    else if(id==21)shell::OpenSettings(L"notificacoes");
+}
+
 
 bool DecodeStream(const winrt::Windows::Storage::Streams::IRandomAccessStream& stream, LogoPx& out) {
     IStream* is = nullptr;
@@ -303,10 +348,18 @@ struct GlassHost {  // uma janela de fundo: o painel e o banner têm cada um a s
 };
 GlassHost g_hostPanel, g_hostBanner, *g_host = &g_hostPanel;
 bool g_hasGlass;
+bool g_hasBannerGlass;  // o banner tem o vidro dele: antes dependia do vidro do painel e, com o vidro real, ficava sem (issue #138)
 // issue #51: com o Liquid Glass de verdade (vidro real, com refração) o painel usa o mesmo vidro da Central de Controle
 // (backdrop::SetPieces): cada cartão é uma peça com a lente dela. Sem ele, o fosco de antes (GlassHost).
-bool g_real;
+bool g_real; // shared backdrop attached, including its automatic frosted fallback
+bool g_bannerReal;
+bool TahoeNotifications() { return liquid::On() && !liquid::Golden(); }
+bool HostReal() { return g_host == &g_hostBanner ? g_bannerReal : g_real; }
+
 std::vector<backdrop::Piece> g_pecas;
+// vidro do host atual (fosco do Composition); e se o cartão já tem vidro de algum tipo (inclui o vidro real do painel)
+bool HostGlass() { return g_host == &g_hostBanner ? g_hasBannerGlass : g_hasGlass; }
+bool CardGlass() { return HostGlass() || HostReal(); }
 D2D1_COLOR_F g_pecaTinta = D2D1::ColorF(0.13f, 0.13f, 0.14f, 0.5f);  // a tinta dos cartões (vem do GlassRect)
 
 bool GlassInit(HWND h, GlassHost& host) {
@@ -336,12 +389,17 @@ bool GlassInit(HWND h, GlassHost& host) {
 
 // um retângulo de vidro (px); cutTop: só aparece abaixo dessa linha (camadas da pilha)
 void GlassRect(D2D1_RECT_F r, float radius, D2D1_COLOR_F tint, float alpha, float cutTop = -1e9f) {
-    if (g_real && g_host == &g_hostPanel) {  // vidro real: só junta a peça (o recorte das camadas da pilha vira o topo dela)
-        if (cutTop > r.top) r.top = cutTop;
-        if (r.bottom - r.top > 2 && alpha > 0.05f) { if (g_pecas.empty()) g_pecaTinta = tint; g_pecas.push_back({ r, radius }); }
+    if (HostReal()) {  // vidro real: só junta a peça (o recorte das camadas da pilha vira o topo dela)
+        if (cutTop > r.top && !TahoeNotifications()) r.top = cutTop;
+        if (r.bottom - r.top > 2 && alpha > 0.05f) {
+            // Under-cards are painted back-to-front. Preserve their full optical
+            // geometry; the upper card covers the hidden portion naturally.
+            if(g_pecas.empty()||TahoeNotifications()&&tint.a>g_pecaTinta.a)g_pecaTinta=tint;
+            g_pecas.push_back({r,radius});
+        }
         return;
     }
-    if (!g_hasGlass) return;
+    if (!HostGlass()) return;
     if (!g_host->root) return;
     if (g_host->used == g_host->pool.size()) {
         Glass g;
@@ -368,7 +426,8 @@ void GlassRect(D2D1_RECT_F r, float radius, D2D1_COLOR_F tint, float alpha, floa
     }
     Glass& g = g_host->pool[g_host->used++];
     g.outer.IsVisible(true);
-    if (liquid::On() && !g_frost) g_frost = backdrop::FrostFor(g_comp);  // Tahoe: o mesmo fosco + vibrância do Dock
+    static bool previousTahoe=false,previousTinted=false; bool curTinted=backdrop::Current().tinted;
+    if(liquid::On()&&(!g_frost||previousTahoe!=TahoeNotifications()||previousTinted!=curTinted)){g_frost=backdrop::FrostFor(g_comp);previousTahoe=TahoeNotifications();previousTinted=curTinted;}  // Tahoe: o mesmo fosco + vibrância do Dock
     if (g.blur) g.blur.Brush(liquid::On() && g_frost ? g_frost : g_blur);
     g.outer.Opacity(std::clamp(alpha, 0.f, 1.f));
     g.cut.TopInset(std::max(0.f, cutTop));
@@ -381,13 +440,17 @@ void GlassRect(D2D1_RECT_F r, float radius, D2D1_COLOR_F tint, float alpha, floa
 }
 
 void GlassEnd() {
-    if (g_real && g_host == &g_hostPanel) {
-        RECT wr; GetClientRect(g_back, &wr);
-        backdrop::SetPieces(g_back, (float)(wr.right - wr.left), (float)(wr.bottom - wr.top), g_pecas, g_pecaTinta);
+    if (HostReal()) {
+        const bool banner = g_host == &g_hostBanner;
+        HWND back = banner ? g_bback : g_back;
+        RECT wr; GetClientRect(back, &wr);
+        if (g_pecas.empty()) { backdrop::Set(back,0,0,0,D2D1::ColorF(0,0,0,0)); return; }
+        backdrop::SetPiecesStable(back, (float)(wr.right - wr.left), (float)(wr.bottom - wr.top),
+            g_pecas, g_pecaTinta, TahoeNotifications()&& (banner||!g_customWidgets)?tahoeBannerMaterial::Frost:(banner?8.f:liquid::Golden()?3.5f:5.f), banner||(TahoeNotifications()&&!g_customWidgets));
         g_pecas.clear();
         return;
     }
-    if (!g_hasGlass) return;
+    if (!HostGlass()) return;
     for (size_t i = g_host->used; i < g_host->pool.size(); i++) g_host->pool[i].outer.IsVisible(false);
 }
 
@@ -407,6 +470,12 @@ Pal Colors() {
             : Pal{ D2D1::ColorF(1, 1, 1, 0.50f), D2D1::ColorF(1, 1, 1, 0.42f), D2D1::ColorF(0, 0, 0, 0.88f),
                    D2D1::ColorF(0, 0, 0, 0.55f), D2D1::ColorF(1, 1, 1, 0.45f), D2D1::ColorF(0.98f, 0.98f, 0.98f, 0.98f),
                    D2D1::ColorF(0, 0, 0, 0.62f), D2D1::ColorF(0, 0, 0, 0.07f), D2D1::ColorF(1, 1, 1, 0.97f) };
+        if (TahoeNotifications()) {
+            // Stored notifications use diffuse regular material, not the Control Center lens.
+            p.tint = Dark()?D2D1::ColorF(.10f,.12f,.13f,.58f):D2D1::ColorF(.92f,.94f,.96f,.63f);
+            p.tintPill = Dark()?D2D1::ColorF(.17f,.18f,.20f,.68f):D2D1::ColorF(.95f,.96f,.97f,.69f);
+            p.line = Dark()?D2D1::ColorF(1,1,1,.12f):D2D1::ColorF(1,1,1,.28f);
+        }
         return p;
     }
     if (Dark())
@@ -756,20 +825,68 @@ std::wstring g_hoverPart;   // "x" (✕ do cartão), "opt" (Opções) ou ""
 float Sc() { return ui::Scale(g_wnd); }
 
 ID2D1Bitmap* IconFor(ID2D1DeviceContext* dc, const Group& g) {
+    static std::wstring lastStyle;
+    auto style=ui::IconStyleKey()+L"/"+std::to_wstring(liquid::On())+L"/"+std::to_wstring(liquid::Golden());
+    if(lastStyle!=style){for(auto& [k,b]:g_icons)if(b)b->Release();g_icons.clear();lastStyle=style;}
     auto it = g_icons.find(g.aumid);
     if (it != g_icons.end()) return it->second;
     UINT w = 0, h = 0; std::vector<BYTE> px;
     std::wstring exe = g.aumid.find(L'!') == std::wstring::npos ? L"\\" + g.aumid + L".exe" : L"";
+    // Exact identity first. Reuse the Dock's renderer with independent
+    // bitmap ownership; never change the live Dock inventory or its cache.
+    std::wstring id=L"aumid:"+g.aumid;
+    for(auto& c:id)c=towlower(c);
+    const bool isGuest=apps::IsWsmApp(id);
+    const App* matched=nullptr;
+    for(const auto& a:apps::list)if(!_wcsicmp(a.id.c_str(),id.c_str())){matched=&a;break;}
+    if(!matched&&!isGuest){
+        const App* candidate=nullptr;int matches=0;
+        for(const auto& a:apps::list){
+            if(apps::IsWsmApp(a.id))continue;
+            bool same=!_wcsicmp(a.name.c_str(),g.app.c_str())||
+               (!exe.empty()&&a.exe.size()>=exe.size()&&!_wcsicmp(a.exe.c_str()+a.exe.size()-exe.size(),exe.c_str()));
+            if(same){candidate=&a;++matches;}
+        }
+        if(matches==1)matched=candidate;
+    }
+    if(matched){
+        if(auto bitmap=dock::AppearanceBitmap(dc,*matched)){g_icons[g.aumid]=bitmap;return bitmap;}
+    }
+    // Non-running apps can have authored variants even without Dock inventory.
+    if(wsm_icon::AppVariant(g.app,id,ui::IconStyle(),w,h,px)){
+        ui::Downscale(w,h,px,128);
+        if(auto bitmap=ui::Bitmap(dc,w,h,px)){g_icons[g.aumid]=bitmap;return bitmap;}
+    }
     // issue #8: o ícone próprio escolhido no Dock (Alterar Ícone…) vale também aqui, para o app ser reconhecido igual
     // nos dois lugares. Procura pelo app da lista (as mesmas chaves do Dock) e, sem ele, pelo nome/exe da notificação.
     std::wstring own;
     for (auto& a : apps::list) {
-        bool same = !_wcsicmp(a.name.c_str(), g.app.c_str()) || !_wcsicmp(a.id.c_str(), (L"aumid:" + g.aumid).c_str()) ||
+        bool same = !_wcsicmp(a.id.c_str(), (L"aumid:" + g.aumid).c_str()) || (_wcsnicmp(g.aumid.c_str(),L"WSM.App.",8)!=0&&!_wcsicmp(a.name.c_str(),g.app.c_str())) ||
                     (!exe.empty() && a.exe.size() >= exe.size() && !_wcsicmp(a.exe.c_str() + a.exe.size() - exe.size(), exe.c_str()));
         if (same) { own = apps::CustomIcon(a.finder ? L"Finder" : a.name, a.finder ? L"" : (a.exe.empty() ? a.id : a.exe)); break; }
     }
     if (own.empty()) own = apps::CustomIcon(g.app, exe);
     bool ok = !own.empty() && ui::LoadPng(own, w, h, px);
+    std::wstring identity = L"aumid:" + g.aumid;
+    std::transform(identity.begin(), identity.end(), identity.begin(), [](wchar_t ch) { return std::towlower(ch); });
+    const bool guest=apps::IsWsmApp(identity);
+    const bool custom=ok;
+    const auto st=ui::IconStyle();
+    bool styled=false;
+    if(!ok&&guest){
+        styled=wsm_icon::Variant(identity,st,w,h,px);
+        ok=styled||wsm_icon::PhoneArt(identity,w,h,px);
+    }
+    if (!ok && guest) {
+        PWSTR local = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
+            constexpr wchar_t prefix[] = L"WSM.App.";
+            const auto bundle = g.aumid.substr((sizeof(prefix) / sizeof(prefix[0])) - 1);
+            const auto imported = std::wstring(local) + L"\\Programs\\WSM\\runtime\\apps\\icons\\" + bundle + L".png";
+            ok = ui::LoadPng(imported, w, h, px);
+        }
+        CoTaskMemFree(local);
+    }
     std::wstring png = ok ? L"" : apps::PackIconByName(g.app, exe);
     ok = ok || (!png.empty() && ui::LoadPng(png, w, h, px));
     if (!ok) {  // app sem ícone do Sequoia: o do Windows (pela lista de apps), senão o logo da notificação
@@ -790,6 +907,17 @@ ID2D1Bitmap* IconFor(ID2D1DeviceContext* dc, const Group& g) {
         if (lg != g_logos.end() && !lg->second.px.empty()) { w = lg->second.w; h = lg->second.h; px = lg->second.px; ok = true; }
         else if (lg == g_logos.end()) return nullptr;  // logo ainda não lido: tenta de novo depois
     }
+    if(ok&&!styled){
+        if(!guest&&!custom){
+            auto pack=apps::PackIconByName(g.app,exe);
+            std::wstring name=pack.empty()?g.app:pack.substr(pack.find_last_of(L'\\')+1);
+            if(name.ends_with(L".png"))name.resize(name.size()-4);
+            UINT vw=0,vh=0;std::vector<BYTE> v;
+            if(wsm_icon::NamedVariant(name,st,vw,vh,v)){w=vw;h=vh;px.swap(v);styled=true;}
+        }
+        if(!styled)wsm_icon::Style(w,h,px,st);
+    }
+    if(ok)ui::Downscale(w,h,px,128);
     ID2D1Bitmap* bmp = ok ? ui::Bitmap(dc, w, h, px) : nullptr;
     g_icons[g.aumid] = bmp;
     return bmp;
@@ -819,7 +947,10 @@ void DrawX(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_POINT_2F c, fl
 }
 
 void Border(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Pal& p, D2D1_RECT_F r, float rad) {
-    if (liquid::On()) { liquid::Rim(dc, r, rad, ui::Dark(), 0.9f); return; }
+    if (liquid::On() && !TahoeNotifications()) { liquid::Rim(dc, r, rad, ui::Dark(), 0.9f); return; }
+    if(TahoeNotifications()){
+        tahoeBannerMaterial::Border(dc,br,r,rad,p.line.a);return;
+    }
     br->SetColor(p.line);
     dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), rad - 0.5f, rad - 0.5f), br, 1);
 }
@@ -841,7 +972,17 @@ void LeoCard(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F r, fl
     dc->DrawLine({ r.left + rad, r.top + 1.5f }, { r.right - rad, r.top + 1.5f }, br, 1);
 }
 
-void DrawCard(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Pal& p, const Group& g, const Note& n, D2D1_RECT_F r, const std::wstring& key) {
+std::wstring CardActionLabel(const Note& n, bool banner) {
+    if (banner && n.aumid == L"WacOS.Atualizacao") return idioma::Current() == idioma::AR ? L"التفاصيل" : TrPick(L"Detalhes",L"Details");
+    return Tr(L"Opções");
+}
+D2D1_RECT_F CardActionRect(D2D1_RECT_F r, const Note& n, bool banner) {
+    const bool details = banner && n.aumid == L"WacOS.Atualizacao";
+    float w = TextW(g_tfPill, CardActionLabel(n, banner)) + (details ? 20.f : 30.f);
+    float right = r.right - 10.f;
+    return D2D1::RectF(std::max(r.left + TEXT_X, right - w), r.bottom - 25.f, right, r.bottom - 5.f);
+}
+void DrawCard(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Pal& p, const Group& g, const Note& n, D2D1_RECT_F r, const std::wstring& key, bool bannerHover = false) {
     if (liquid::Leopard()) {
         // Leopard: cartão claro do Aqua de cantos 8, o ícone à esquerda, o título
         // em negrito preto e o texto embaixo; sem a hora
@@ -861,11 +1002,13 @@ void DrawCard(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Pal& p, co
     float cy = (r.top + r.bottom) / 2;
     DrawIcon(dc, br, g, D2D1::RectF(r.left + ICON_X, cy - ICON / 2, r.left + ICON_X + ICON, cy + ICON / 2));
     bool hover = g_hover == key;
+    const bool banner = g_host == &g_hostBanner;
+    const bool lowerAction = TahoeNotifications() && (banner ? bannerHover : hover);
     float right = r.right - PAD_R;
     float tx = r.left + TEXT_X;
     float rowTop = r.top + PAD_V;
     float timeLeft;
-    if (hover) {  // "Opções ⌄" no lugar da hora
+    if (hover && !lowerAction) {  // preserve legacy theme layout
         std::wstring o = Tr(L"Opções");
         float w = TextW(g_tfPill, o) + 30;
         D2D1_RECT_F b = D2D1::RectF(right - w + 4, rowTop - 1, right + 4, rowTop + 19);
@@ -886,7 +1029,41 @@ void DrawCard(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Pal& p, co
     auto& b = Body(n);
     if (b.first) {
         br->SetColor(p.text);
-        dc->DrawTextLayout({ tx, rowTop + TITLE_H }, b.first, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (!lowerAction) {
+            dc->DrawTextLayout({ tx, rowTop + TITLE_H }, b.first, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        } else {
+            const auto a = CardActionRect(r, n, banner);
+            dc->PushAxisAlignedClip(D2D1::RectF(r.left,r.top,r.right,a.top), D2D1_ANTIALIAS_MODE_ALIASED);
+            dc->DrawTextLayout({ tx, rowTop + TITLE_H }, b.first, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->PopAxisAlignedClip();
+            dc->PushAxisAlignedClip(D2D1::RectF(r.left,a.top,r.right,r.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
+            D2D1_GRADIENT_STOP stops[] = {{0.f,p.text},{1.f,D2D1::ColorF(p.text.r,p.text.g,p.text.b,0.f)}};
+            ID2D1GradientStopCollection* gs = nullptr;
+            ID2D1LinearGradientBrush* fade = nullptr;
+            if (SUCCEEDED(dc->CreateGradientStopCollection(stops,2,&gs)) &&
+                SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({a.left-20.f,a.top},{a.left,a.top}),gs,&fade)))
+                dc->DrawTextLayout({tx,rowTop+TITLE_H},b.first,fade,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            else {
+                dc->PushAxisAlignedClip(D2D1::RectF(r.left,a.top,a.left,r.bottom),D2D1_ANTIALIAS_MODE_ALIASED);
+                dc->DrawTextLayout({tx,rowTop+TITLE_H},b.first,br,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                dc->PopAxisAlignedClip();
+            }
+            if (fade) fade->Release();
+            if (gs) gs->Release();
+            dc->PopAxisAlignedClip();
+        }
+    }
+    if (lowerAction) {
+        const auto a = CardActionRect(r,n,banner);
+        const bool details = banner && n.aumid == L"WacOS.Atualizacao";
+        br->SetColor(p.chip);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(a,9,9),br);
+        Text(dc,br,CardActionLabel(n,banner),g_tfPill,D2D1::RectF(a.left+9,a.top,a.right-(details?9:18),a.bottom),p.text2);
+        if (!details) {
+            br->SetColor(p.text2);
+            simbolo::Draw(dc,L"chevron.down",D2D1::RectF(a.right-15,a.top+7,a.right-8,a.bottom-7),br);
+        }
+        if (!banner) g_hits.push_back({a,A_NONE,-2,0,-1,L"opt"});
     }
 }
 
@@ -1039,7 +1216,9 @@ void DefaultWidgets() {
     g_widgetKind.clear();
     if (CentralOn(0)) {
         g_widgets.push_back({ WIDGET_S, WIDGET_S, [](ID2D1DeviceContext* dc, float w, float h, bool d) { (liquid::Leopard() ? PaintCalendarLeo : PaintCalendar)(dc, w, h, d); },
-                              [] { shell::Abrir(L"open", L"outlookcal:", nullptr, nullptr, SW_SHOWNORMAL); } });
+                              [] { std::wstring app = shell::dir + L"\\" EXE_CALENDAR;  // o Calendário do WacOS, não o Outlook
+                                    if (GetFileAttributesW(app.c_str()) != INVALID_FILE_ATTRIBUTES) shell::Abrir(L"open", app.c_str(), nullptr, shell::dir.c_str(), SW_SHOWNORMAL);
+                                    else shell::Abrir(L"open", L"outlookcal:", nullptr, nullptr, SW_SHOWNORMAL); } });
         g_widgetKind.push_back(0);
     }
     if (CentralOn(1)) {
@@ -1069,6 +1248,15 @@ void Paint() {
     ID2D1SolidColorBrush* br = nullptr;
     dc->CreateSolidColorBrush(p.text, &br);
     float ox = PAD_L + g_slide * COL_W, oy = -g_scroll;  // deslocamento (pt) do conteúdo na janela
+    if (backdrop::Liquid() && !g_real) {
+        if(g_hostPanel.target) { try { g_hostPanel.target.Root(nullptr); } catch(...) {} }
+        g_hostPanel=GlassHost{}; g_hasGlass=false;
+        g_real=backdrop::Attach(g_back);
+        if(!g_real)g_hasGlass=GlassInit(g_back,g_hostPanel);
+    } else if(!backdrop::Liquid() && g_real) {
+        backdrop::Detach(g_back);g_real=false;
+        g_hasGlass=GlassInit(g_back,g_hostPanel);
+    }
     g_host = &g_hostPanel;
     g_host->used = 0;
     g_hits.clear();
@@ -1103,15 +1291,16 @@ void Paint() {
         case K_CARD:
             if (!g || e.note < 0 || e.note >= (int)g->notes.size()) break;
             if (!leo) GlassRect(px, CardR() * sc, p.tint, alpha);
-            if (!g_hasGlass && !leo) { br->SetColor(dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f, 0.96f) : D2D1::ColorF(0.95f, 0.95f, 0.96f, 0.96f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, CardR(), CardR()), br); }
-            DrawCard(dc, br, p, *g, g->notes[e.note], r, e.key);
-            g_hits.push_back({ r, e.act, e.group, e.note, -1, e.key });
+            if (!CardGlass() && !leo) { br->SetColor(dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f, 0.96f) : D2D1::ColorF(0.95f, 0.95f, 0.96f, 0.96f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, CardR(), CardR()), br); }
+            // Register the card before its child controls; HitAt is last-wins.
+            g_hits.push_back({r,e.act,e.group,e.note,-1,e.key});
+            DrawCard(dc,br,p,*g,g->notes[e.note],r,e.key);
             break;
         case K_UNDER: {
-            D2D1_COLOR_F t = p.tint; t.a *= e.layer == 1 ? 0.85f : 0.7f;
+            D2D1_COLOR_F t = p.tint; t.a *= TahoeNotifications()?(e.layer==1?.93f:.83f):(e.layer == 1 ? 0.85f : 0.7f);
             if (leo) { smoke(r, 8, e.layer == 1 ? 0.62f : 0.48f); g_hits.push_back({ D2D1::RectF(r.left, cut, r.right, r.bottom), e.act, e.group, 0, -1, L"n:" + std::to_wstring(g ? g->notes[0].id : 0) }); break; }
-            GlassRect(px, CardR() * sc, t, alpha * (e.layer == 1 ? 0.9f : 0.75f), std::max(0.f, cut * sc));
-            if (!g_hasGlass) { br->SetColor(dark ? D2D1::ColorF(0.2f, 0.2f, 0.21f, 0.9f) : D2D1::ColorF(0.9f, 0.9f, 0.91f, 0.9f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, CardR(), CardR()), br); }
+            GlassRect(px, CardR() * sc, t, alpha * (TahoeNotifications()?(e.layer==1?.96f:.88f):(e.layer == 1 ? 0.9f : 0.75f)), std::max(0.f, cut * sc));
+            if (!CardGlass()) { br->SetColor(dark ? D2D1::ColorF(0.2f, 0.2f, 0.21f, 0.9f) : D2D1::ColorF(0.9f, 0.9f, 0.91f, 0.9f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, CardR(), CardR()), br); }
             Border(dc, br, p, r, CardR());
             g_hits.push_back({ D2D1::RectF(r.left, cut, r.right, r.bottom), e.act, e.group, 0, -1, L"n:" + std::to_wstring(g ? g->notes[0].id : 0) });
             break;
@@ -1133,7 +1322,7 @@ void Paint() {
             }
             GlassRect(px, rad * sc, p.tintPill, alpha);
             if (hv) { br->SetColor(p.chip); dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br); }
-            if (!g_hasGlass) { br->SetColor(dark ? D2D1::ColorF(0.2f, 0.2f, 0.21f, 0.9f) : D2D1::ColorF(0.92f, 0.92f, 0.93f, 0.9f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br); }
+            if (!CardGlass()) { br->SetColor(dark ? D2D1::ColorF(0.2f, 0.2f, 0.21f, 0.9f) : D2D1::ColorF(0.92f, 0.92f, 0.93f, 0.9f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br); }
             Border(dc, br, p, r, rad);
             Text(dc, br, e.text, g_tfPill, r, p.text, DWRITE_TEXT_ALIGNMENT_CENTER);
             g_hits.push_back({ r, e.act, e.group, -1, -1, e.key });
@@ -1143,17 +1332,29 @@ void Paint() {
             float rad = (r.right - r.left) / 2;
             if (leo) smoke(r, rad, 0.70f);
             else GlassRect(px, rad * sc, p.tintPill, alpha);
-            if (!g_hasGlass && !leo) { br->SetColor(dark ? D2D1::ColorF(0.2f, 0.2f, 0.21f, 0.9f) : D2D1::ColorF(0.92f, 0.92f, 0.93f, 0.9f)); dc->FillEllipse(D2D1::Ellipse({ (r.left + r.right) / 2, (r.top + r.bottom) / 2 }, rad, rad), br); }
+            if (!CardGlass() && !leo) { br->SetColor(dark ? D2D1::ColorF(0.2f, 0.2f, 0.21f, 0.9f) : D2D1::ColorF(0.92f, 0.92f, 0.93f, 0.9f)); dc->FillEllipse(D2D1::Ellipse({ (r.left + r.right) / 2, (r.top + r.bottom) / 2 }, rad, rad), br); }
             DrawCircleButton(dc, br, p, r, e.act == A_SETTINGS, g_hover == e.key);
             g_hits.push_back({ r, e.act, e.group, -1, -1, e.key });
             break;
         }
         case K_WIDGET: {
             if (e.widget < 0 || e.widget >= (int)g_widgets.size()) break;
-            if (!leo) {  // Leopard: o widget do Dashboard desenha a própria forma, sem placa
-            GlassRect(px, WidgetR() * sc, p.tint, alpha);
-            if (!g_hasGlass) { br->SetColor(dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f, 0.96f) : D2D1::ColorF(0.95f, 0.95f, 0.96f, 0.96f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, WidgetR(), WidgetR()), br); }
-            Border(dc, br, p, r, WidgetR());
+            auto wSt = shell::Setting(L"widget_appearance", L"padrao"); bool ncWidgetGlass = (wSt == L"transparente" || wSt == L"tingido"); if(!leo&&g_customWidgets&&liquid::On()&&ncWidgetGlass&&!backdrop::Current().reduce){
+                GlassRect(px,WidgetR()*sc,p.tint,alpha);
+                if(!CardGlass()){
+                    br->SetColor(D2D1::ColorF(.12f,.14f,.16f,.68f));
+                    dc->FillRoundedRectangle(D2D1::RoundedRect(r,WidgetR(),WidgetR()),br);
+                }
+            }
+            if (!leo&&!g_customWidgets) {  // shared renderers supply their own face and material.
+                if(TahoeNotifications()&&!g_customWidgets){
+                    br->SetColor(dark?D2D1::ColorF(.16f,.16f,.18f,1):D2D1::ColorF(.98f,.98f,.985f,1));
+                    dc->FillRoundedRectangle(D2D1::RoundedRect(r,WidgetR(),WidgetR()),br);
+                }else{
+                    GlassRect(px,WidgetR()*sc,p.tint,alpha);
+                    if(!CardGlass()){br->SetColor(dark?D2D1::ColorF(.17f,.17f,.18f,.96f):D2D1::ColorF(.95f,.95f,.96f,.96f));dc->FillRoundedRectangle(D2D1::RoundedRect(r,WidgetR(),WidgetR()),br);}
+                    Border(dc,br,p,r,WidgetR());
+                }
             }
             D2D1_MATRIX_3X2_F old; dc->GetTransform(&old);
             dc->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -1170,7 +1371,7 @@ void Paint() {
         case K_EMPTY: {
             if (leo) smoke(r, 8, 0.75f);
             else GlassRect(px, CardR() * sc, p.tint, alpha);
-            if (!g_hasGlass && !leo) { br->SetColor(dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f, 0.96f) : D2D1::ColorF(0.95f, 0.95f, 0.96f, 0.96f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, CardR(), CardR()), br); }
+            if (!CardGlass() && !leo) { br->SetColor(dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f, 0.96f) : D2D1::ColorF(0.95f, 0.95f, 0.96f, 0.96f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, CardR(), CardR()), br); }
             if (!leo) Border(dc, br, p, r, CardR());
             br->SetColor(p.text2);
             float cx = (r.left + r.right) / 2;
@@ -1291,14 +1492,97 @@ void Frame() {
     if (!busy && !slideBusy) { ui::FrameClock(g_wnd, WM_NC_FRAME, false); KillTimer(g_wnd, T_ANIM); g_running = false; }
 }
 
+// apps de desktop que mandam notificação com um AUMID só para os avisos (Thunderbird/Firefox:
+// "ThunderbirdToast-D78BF5DD33499EC2", registrado em HKCU\Software\Classes\AppUserModelId com um ativador COM). Esse
+// AUMID não existe no shell:AppsFolder (lá o app é "D78BF5DD33499EC2", nome "Thunderbird"; o aviso diz "Mozilla
+// Thunderbird"): abrir "shell:AppsFolder\<AUMID do aviso>" dava a janela de erro "O Windows não pode encontrar...".
+// Aqui o aviso é ligado ao app de verdade da pasta Aplicativos: pelo fim do AUMID ou pelo nome. "" = nenhum.
+static bool NoAppsFolder(const std::wstring& parsing) {
+    IShellItem* si = nullptr;
+    if (parsing.empty() || FAILED(SHCreateItemFromParsingName((L"shell:AppsFolder\\" + parsing).c_str(), nullptr, IID_PPV_ARGS(&si)))) return false;
+    si->Release();
+    return true;
+}
+static std::wstring NomeRegistrado(const std::wstring& aumid) {  // DisplayName do AUMID (HKCU, senão HKLM)
+    std::wstring k = L"Software\\Classes\\AppUserModelId\\" + aumid;
+    for (HKEY raiz : { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE }) {
+        wchar_t b[512] = {}; DWORD cb = sizeof(b);
+        if (RegGetValueW(raiz, k.c_str(), L"DisplayName", RRF_RT_REG_SZ, nullptr, b, &cb) == ERROR_SUCCESS && b[0]) return b;
+    }
+    return L"";
+}
+static std::wstring AppDoAviso(const Note& n) {
+    if (NoAppsFolder(n.aumid)) return n.aumid;
+    std::vector<std::wstring> nomes = { n.app, NomeRegistrado(n.aumid) };
+    auto lower = [](std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; };
+    std::wstring aumidL = lower(n.aumid);
+    auto contemPalavra = [&](const std::wstring& todo, const std::wstring& parte) {  // "mozilla thunderbird" ⊃ "thunderbird"
+        if (parte.size() < 4) return false;
+        for (size_t p = todo.find(parte); p != std::wstring::npos; p = todo.find(parte, p + 1)) {
+            bool ini = p == 0 || !iswalnum(todo[p - 1]), fim = p + parte.size() == todo.size() || !iswalnum(todo[p + parte.size()]);
+            if (ini && fim) return true;
+        }
+        return false;
+    };
+    std::wstring melhor; int nota = 0;
+    IShellItem* pasta = nullptr; IEnumShellItems* en = nullptr;
+    if (SUCCEEDED(SHCreateItemFromParsingName(L"shell:AppsFolder", nullptr, IID_PPV_ARGS(&pasta)))) {
+        if (SUCCEEDED(pasta->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&en)))) {
+            IShellItem* it = nullptr;
+            while (nota < 3 && en->Next(1, &it, nullptr) == S_OK) {
+                PWSTR pp = nullptr, pn = nullptr;
+                it->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &pp);
+                it->GetDisplayName(SIGDN_NORMALDISPLAY, &pn);
+                std::wstring parsing = pp ? pp : L"", nome = lower(pn ? pn : L"");
+                CoTaskMemFree(pp); CoTaskMemFree(pn);
+                it->Release();
+                if (parsing.empty()) continue;
+                std::wstring pl = lower(parsing);
+                int v = 0;
+                if (pl.size() >= 4 && aumidL.size() > pl.size() && aumidL.compare(aumidL.size() - pl.size(), pl.size(), pl) == 0 &&
+                    wcschr(L"-_.!", aumidL[aumidL.size() - pl.size() - 1]))
+                    v = 3;  // "ThunderbirdToast-D78BF5DD33499EC2" termina com o AUMID do app
+                for (auto& nm : nomes) {
+                    std::wstring l = lower(nm);
+                    if (l.empty()) continue;
+                    if (l == nome) v = std::max(v, 2);
+                    else if (contemPalavra(l, nome) || contemPalavra(nome, l)) v = std::max(v, 1);
+                }
+                if (v > nota) { nota = v; melhor = parsing; }
+            }
+            en->Release();
+        }
+        pasta->Release();
+    }
+    return melhor;
+}
+static std::wstring ExeDoItem(const std::wstring& parsing) {  // o .exe por trás do item (minúsculas), "" se não souber
+    IShellItem2* si = nullptr; std::wstring r;
+    if (SUCCEEDED(SHCreateItemFromParsingName((L"shell:AppsFolder\\" + parsing).c_str(), nullptr, IID_PPV_ARGS(&si)))) {
+        PWSTR p = nullptr;
+        if (SUCCEEDED(si->GetString(PKEY_Link_TargetParsingPath, &p)) && p) { r = p; CoTaskMemFree(p); }
+        si->Release();
+    }
+    for (auto& c : r) c = (wchar_t)towlower(c);
+    return r;
+}
+
 void OpenApp(const Note& n) {
     if (n.aumid == L"WacOS.Atualizacao") { shell::OpenSettings(L"atualizacao"); return; }  // atualizacao.cpp
     for (auto& a : apps::list)
         if (!a.wins.empty() && (!_wcsicmp(a.id.c_str(), (L"aumid:" + n.aumid).c_str()) || !_wcsicmp(a.name.c_str(), n.app.c_str()))) { apps::Activate(a); return; }
     for (auto& a : apps::list)
         if (!_wcsicmp(a.name.c_str(), n.app.c_str())) { apps::Launch(a); return; }
-    if (!apps::ActivatePackaged(L"shell:AppsFolder\\" + n.aumid))
-        shell::Abrir(L"open", (L"shell:AppsFolder\\" + n.aumid).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    std::wstring alvo = AppDoAviso(n);
+    if (alvo.empty()) { Log(L"notificação: app de %ls (%ls) não achado na pasta Aplicativos; nada aberto", n.app.c_str(), n.aumid.c_str()); return; }
+    if (alvo != n.aumid) {
+        Log(L"notificação: %ls -> app %ls", n.aumid.c_str(), alvo.c_str());
+        std::wstring exe = ExeDoItem(alvo);
+        for (auto& a : apps::list)  // o app já está aberto: traz as janelas
+            if (!a.wins.empty() && (!_wcsicmp(a.id.c_str(), (L"aumid:" + alvo).c_str()) || (!exe.empty() && !_wcsicmp(a.exe.c_str(), exe.c_str())))) { apps::Activate(a); return; }
+    }
+    if (!apps::ActivatePackaged(L"shell:AppsFolder\\" + alvo))
+        shell::Abrir(L"open", (L"shell:AppsFolder\\" + alvo).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 void ClearGroup(int gi) {
@@ -1318,18 +1602,22 @@ void Options(int gi, int ni, D2D1_RECT_F r) {
     it.label = Tr(L"Abrir ") + n.app; it.id = 1; items.push_back(it);
     it.label = stack ? Tr(L"Limpar Tudo") : Tr(L"Limpar"); it.id = 2; items.push_back(it);
     if (!stack && g_groups[gi].notes.size() > 1) { it.label = Tr(L"Limpar Tudo de ") + n.app; it.id = 3; items.push_back(it); }
-    ctxmenu::Item sep; sep.separator = true; items.push_back(sep);
-    it.label = Tr(L"Ajustes de Notificações…"); it.id = 4; items.push_back(it);
+    AddMuteItems(items,n);
+    AddSettingsItems(items);
+    std::vector<UINT> groupIds;
+    for(auto& x:g_groups[gi].notes)groupIds.push_back(x.id);
     RECT wr; GetWindowRect(g_wnd, &wr);
     float sc = Sc();
-    POINT pt{ wr.left + (LONG)(r.left * sc), wr.top + (LONG)((r.bottom + 4) * sc) };
+    POINT pt{ wr.left + (LONG)(r.right * sc), wr.top + (LONG)((r.bottom + 4) * sc) };
     g_menu = true;
+    ctxmenu::RightAlignNext();
     int id = ctxmenu::ShowItems(g_wnd, pt, items);
     g_menu = false;
     if (id == 1) { RemoveIds({ n.id }); Close(); OpenApp(n); return; }
-    if (id == 2) { if (stack) ClearGroup(gi); else RemoveIds({ n.id }); }
-    if (id == 3) ClearGroup(gi);
-    if (id == 4) { Close(); shell::OpenSettings(L"notificacoes"); return; }
+    if(id==2){if(stack){g_expanded.erase(n.aumid);RemoveIds(groupIds);}else RemoveIds({n.id});}
+    if(id==3){g_expanded.erase(n.aumid);RemoveIds(groupIds);}
+    if(id>=10&&id<=12)ApplyMute(id,n);
+    if(id==20||id==21){Close();OpenNotificationSettings(id);return;}
     SetForegroundWindow(g_wnd);
     Animate();
 }
@@ -1346,8 +1634,9 @@ void WidgetsMenu(D2D1_RECT_F r, int widget) {
     ctxmenu::Item desk; desk.label = Tr(L"Widgets da Mesa…"); desk.id = 2; items.push_back(desk);
     RECT wr; GetWindowRect(g_wnd, &wr);
     float sc = Sc();
-    POINT pt{ wr.left + (LONG)(r.left * sc), wr.top + (LONG)((r.bottom + 4) * sc) };
+    POINT pt{ wr.left + (LONG)(r.right * sc), wr.top + (LONG)((r.bottom + 4) * sc) };
     g_menu = true;
+    ctxmenu::RightAlignNext();
     int id = ctxmenu::ShowItems(g_wnd, pt, items);
     g_menu = false;
     int off = -1;
@@ -1369,6 +1658,7 @@ const Hit* HitAt(D2D1_POINT_2F p) {
     return hit;
 }
 
+bool g_optionsPressed=false;
 DWORD g_expandedAt = 0;  // quando uma pilha foi aberta
 
 void Click(D2D1_POINT_2F p) {
@@ -1445,11 +1735,14 @@ void Hover(D2D1_POINT_2F p) {
 D2D1_POINT_2F Pt(LPARAM l) { float sc = Sc(); return { (short)LOWORD(l) / sc, (short)HIWORD(l) / sc }; }
 
 void BannerShow(UINT id);
+void SweepToasts();
 
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    static UINT wsmWake=RegisterWindowMessageW(L"WacOS.WSM.NotificationReady.v1");
+    if(wsmWake&&m==wsmWake){g_rapidoAte=GetTickCount()+3000;Wake();return 0;}
     switch (m) {
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); Paint(); return 0; }
-    case WM_NC_FRAME: g_frameMsgAt = anim::Now(); Frame(); return 0;
+    case WM_NC_FRAME: ui::FrameAck(h, WM_NC_FRAME); g_frameMsgAt = anim::Now(); Frame(); return 0;
     case WM_NC_NEW: BannerShow((UINT)l); return 0;
     case WM_NC_DATA:
         dock::BadgesChanged();
@@ -1457,6 +1750,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_open) Animate();
         return 0;
     case WM_TIMER:
+        if (w == 77) { SweepToasts(); return 0; }
         if (w == T_TICK && g_open) Paint();  // horas relativas e o relógio
         if (w == T_ANIM) {
             if (anim::Now() - g_frameMsgAt > 50) {
@@ -1478,16 +1772,36 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else SetForegroundWindow(g_wnd);  // ninguém (ou o próprio Shell) na frente: continua aberta
         }
         return 0;
+    case WM_LBUTTONUP: {
+        bool pressed=g_optionsPressed;g_optionsPressed=false;
+        if(pressed&&g_open&&!g_menu){
+            auto p=Pt(l);const Hit* hit=HitAt(p);
+            if(hit&&hit->key==L"opt")Click(p);
+        }
+        return 0;
+    }
     case WM_LBUTTONDOWN: {
         D2D1_POINT_2F p = Pt(l);
         const Hit* hh = HitAt(p);
         Log(L"notificações: clique em %.0f,%.0f (%ls, ação %d, aberta %d, frente %p)", p.x, p.y, hh ? hh->key.c_str() : L"nada", hh ? (int)hh->act : -1, (int)g_open, GetForegroundWindow());
-        if (g_open) Click(p);
+        // Open Options only after release, otherwise its initiating mouse-up
+        // can be delivered to a newly opened menu row and select it.
+        g_optionsPressed=g_open&&hh&&hh->key==L"opt";
+        if(g_open&&!g_optionsPressed)Click(p);
         return 0;
     }
     case WM_RBUTTONUP: {  // botão direito num widget da Central: ligar/desligar e "Remover Widget"
-        if (!g_open || g_customWidgets) return 0;
+        if (!g_open) return 0;
         const Hit* hh = HitAt(Pt(l));
+        if(g_customWidgets){
+            if(hh&&hh->act==A_WIDGET&&hh->widget>=0&&hh->widget<(int)g_widgets.size()){
+                auto rm=g_widgets[hh->widget].remove;if(rm){POINT p{};GetCursorPos(&p);
+                    g_menu=true;int id=ctxmenu::ShowItems(h,p,{{L"Remove Widget",1}});g_menu=false;
+                    if(id==1)rm();
+                }
+            }
+            return 0;
+        }
         if (hh && hh->act == A_WIDGET) { Hit copy = *hh; WidgetsMenu(copy.r, copy.widget); }
         return 0;
     }
@@ -1533,7 +1847,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 // ================= banner: a notificação que chega com o painel fechado (o do Mac no lugar do toast do Windows)
-HWND g_bwnd, g_bback;
+HWND g_bwnd;
 ui::GpuSurface g_bs;
 // Até 3 banners ao mesmo tempo (issue #8), um embaixo do outro sem se cobrir, o mais novo em cima (antes era um só:
 // o novo caía por cima e o anterior só espiava embaixo). Quem chega entra da direita no topo e empurra os outros para
@@ -1551,6 +1865,8 @@ const float BAN_GAP = 8;
 const double BAN_OUT_MS = 300;
 int g_bhover = -1;        // banner com o ponteiro em cima (índice em g_bans)
 bool g_bhoverX;
+bool g_bmenu;
+bool g_bannerOptionsPressed=false;
 double g_blast;           // último quadro (passo da mola das posições)
 int g_bhPx;               // altura atual da janela (px)
 const UINT_PTR T_BANNER = 2;
@@ -1591,7 +1907,7 @@ void BannerPlace() {
     int x = mi.rcMonitor.right - w;
     g_bhPx = h;
     SetWindowPos(g_bwnd, HWND_TOPMOST, x, top, w, h, SWP_NOACTIVATE);
-    SetWindowPos(g_bback, g_bwnd, x, top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_bback, g_bwnd, x, top, w, h, SWP_NOACTIVATE);
 }
 
 void BannerPaint() {
@@ -1604,6 +1920,22 @@ void BannerPaint() {
     bool dark = Dark();
     ID2D1SolidColorBrush* br = nullptr;
     dc->CreateSolidColorBrush(p.text, &br);
+    const bool wantOptics = backdrop::Liquid() && TahoeNotifications();
+    if (wantOptics && !g_bannerReal) {
+        if (g_hostBanner.target) { try { g_hostBanner.target.Root(nullptr); } catch (...) {} }
+        g_hostBanner = GlassHost{}; g_hasBannerGlass = false;
+        g_bannerReal = backdrop::Attach(g_bback);
+        if (!g_bannerReal) g_hasBannerGlass = GlassInit(g_bback,g_hostBanner);
+    } else if (!wantOptics && g_bannerReal) {
+        backdrop::Detach(g_bback); g_bannerReal = false;
+        g_hasBannerGlass = GlassInit(g_bback,g_hostBanner);
+    }
+    if (TahoeNotifications()) {
+        // Regular notification glass: readable continuous body, visibly
+        // transmitting environmental color. No hard-coded teal wallpaper.
+        p.tint=tahoeBannerMaterial::Tint(dark);
+        p.line.a=tahoeBannerMaterial::LineAlpha(dark);
+    }
     g_host = &g_hostBanner;
     g_host->used = 0;
     std::wstring saved = g_hover;
@@ -1614,10 +1946,10 @@ void BannerPaint() {
         if (r.left >= COL_W) continue;  // fora da tela (entrando ou terminando de sair)
         if (!liquid::Leopard()) {  // Leopard: o balão do Growl é desenhado pelo DrawCard (sem o vidro)
             GlassRect(D2D1::RectF(r.left * sc, r.top * sc, r.right * sc, r.bottom * sc), CardR() * sc, p.tint, 1);
-            if (!g_hasGlass) { br->SetColor(dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f, 0.97f) : D2D1::ColorF(0.95f, 0.95f, 0.96f, 0.97f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, CardR(), CardR()), br); }
+            if (!CardGlass()) { br->SetColor(dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f, 0.97f) : D2D1::ColorF(0.95f, 0.95f, 0.96f, 0.97f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, CardR(), CardR()), br); }
         }
         Group g{ b.n.aumid, b.n.app, {} };
-        DrawCard(dc, br, p, g, b.n, r, L"banner:" + std::to_wstring(b.n.id));
+        DrawCard(dc, br, p, g, b.n, r, L"banner:" + std::to_wstring(b.n.id), g_bhover == i && b.outAt < 0);
         if (g_bhover == i && b.outAt < 0) {  // ✕ no canto, como no painel
             D2D1_POINT_2F c{ r.left + 4, r.top + 4 };
             br->SetColor(D2D1::ColorF(0, 0, 0, dark ? 0.35f : 0.12f));
@@ -1643,6 +1975,7 @@ void BannerHide() {
     ui::FrameClock(g_bwnd, WM_NC_BFRAME, false);
     ShowWindow(g_bwnd, SW_HIDE);
     ShowWindow(g_bback, SW_HIDE);
+    if (g_bannerReal) backdrop::Set(g_bback,0,0,0,D2D1::ColorF(0,0,0,0));
     for (auto& gl : g_hostBanner.pool) gl.outer.IsVisible(false);
 }
 
@@ -1757,6 +2090,7 @@ void ChecarAvisos() {
 }
 
 void BannerShowNote(const Note& n) {
+    if(BannerMuted(n.aumid))return; // leave the notification in history
     // jogo ou vídeo em tela cheia no monitor do banner: sem banner (ela fica na Central), senão o jogo sai da tela cheia
     if (shell::NaoIncomodar(MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY))) { Log(L"notificação: banner calado (app em tela cheia)"); return; }
     // Ilha Dinâmica ligada: a notificação aparece nela, no lugar do banner do canto
@@ -1783,6 +2117,7 @@ void BannerShowNote(const Note& n) {
     BannerPlace();
     BannerPaint();
     ShowWindow(g_bwnd, SW_SHOWNOACTIVATE);
+    SetWindowPos(g_bback,g_bwnd,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
     SetTimer(g_bwnd, T_BANNER, 250, nullptr);  // o prazo de cada um (só enquanto há banner na tela)
     menubar::SoundChanged(false);  // Tahoe: o relógio ganha a pílula de destaque enquanto o banner aparece
     ui::FrameClock(g_bwnd, WM_NC_BFRAME, true);
@@ -1816,26 +2151,69 @@ void BannerFrame() {
     BannerPaint();
 }
 
+void BannerAction(int index, D2D1_RECT_F r) {
+    if (index < 0 || index >= (int)g_bans.size() || g_bmenu) return;
+    const Note n = g_bans[index].n;
+    auto dismiss = [&] {
+        for (int i=0;i<(int)g_bans.size();++i)
+            if (g_bans[i].n.id == n.id && g_bans[i].n.aumid == n.aumid) { BannerOut(i); break; }
+    };
+    auto open = [&] {
+        dismiss();
+        if (n.aumid == L"WacOS.Atualizacao") { OpenApp(n); return; }
+        if (n.id >= AVISO_ID) shell::Abrir(L"open",n.aumid.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+        else { RemoveIds({n.id}); OpenApp(n); }
+    };
+    if (n.aumid == L"WacOS.Atualizacao") { open(); return; }
+    std::vector<ctxmenu::Item> items;
+    ctxmenu::Item it;
+    it.label = Tr(L"Abrir ") + n.app; it.id=1; items.push_back(it);
+    it.label = Tr(L"Limpar"); it.id=2; items.push_back(it);
+    AddMuteItems(items,n);
+    AddSettingsItems(items);
+    RECT wr; GetWindowRect(g_bwnd,&wr);
+    const float sc=ui::Scale(g_bwnd);
+    POINT pt{wr.left+(LONG)(r.right*sc),wr.top+(LONG)((r.bottom+4)*sc)};
+    // The banner itself is nonactivating. An explicit Options click may temporarily
+    // own focus; otherwise RunMenu immediately exits because its owner is not foreground.
+    HWND prior=GetForegroundWindow();
+    if(prior!=g_bwnd)SetForegroundWindow(g_bwnd);
+    if(GetForegroundWindow()!=g_bwnd)return;
+    g_bmenu=true;
+    ctxmenu::RightAlignNext();
+    const int cmd=ctxmenu::ShowItems(g_bwnd,pt,items);
+    g_bmenu=false;
+    if(GetForegroundWindow()==g_bwnd&&prior&&prior!=g_bwnd&&IsWindow(prior))SetForegroundWindow(prior);
+    g_bhover=-1; g_bhoverX=false;
+    BannerPaint();
+    if (cmd==1) open();
+    else if (cmd==2) { dismiss(); if(n.id<AVISO_ID) RemoveIds({n.id}); }
+    else if(cmd>=10&&cmd<=12){
+        ApplyMute(cmd,n);
+        if(cmd!=12)for(int i=0;i<(int)g_bans.size();++i)if(g_bans[i].n.aumid==n.aumid)BannerOut(i);
+    }
+    else if(cmd==20||cmd==21)OpenNotificationSettings(cmd);
+}
 LRESULT CALLBACK BannerProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); BannerPaint(); return 0; }
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
-    case WM_NC_BFRAME: BannerFrame(); return 0;
+    case WM_NC_BFRAME: ui::FrameAck(h, WM_NC_BFRAME); BannerFrame(); return 0;
     case WM_TIMER:
         if (w == T_BANNER) {
             ULONGLONG now = GetTickCount64();
             for (int i = 0; i < (int)g_bans.size(); i++) {
                 Ban& b = g_bans[i];
                 if (b.outAt >= 0) continue;
-                if (i == g_bhover) b.until = std::max(b.until, now + 1500);  // com o ponteiro em cima não some
+                if (i == g_bhover || g_bmenu) b.until = std::max(b.until, now + 1500);  // com o ponteiro em cima não some
                 else if (now >= b.until) BannerOut(i);
             }
             if (g_bans.empty()) KillTimer(h, T_BANNER);
         }
         if (w == 7) ChecarAvisos();  // Lembretes e Calendário
         return 0;
-    case WM_MOUSEMOVE: case WM_LBUTTONDOWN: {
-        if (g_bans.empty()) return 0;
+    case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: {
+        if (g_bans.empty()||g_bmenu) return 0;
         float sc = ui::Scale(h);
         D2D1_POINT_2F p{ (short)LOWORD(l) / sc, (short)HIWORD(l) / sc };
         int hv = -1; bool onX = false;
@@ -1846,9 +2224,22 @@ LRESULT CALLBACK BannerProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             bool x = i == g_bhover && dx * dx + dy * dy <= 12 * 12;  // o ✕ só existe no que tem o ponteiro
             if (x || (p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom)) { hv = i; onX = x; break; }
         }
-        if (m == WM_LBUTTONDOWN) {
-            if (hv < 0) return 0;
+        if(m==WM_LBUTTONUP){
+            bool pressed=g_bannerOptionsPressed;g_bannerOptionsPressed=false;
+            if(pressed&&hv>=0&&TahoeNotifications()&&hv==g_bhover&&!onX){
+                const auto a=CardActionRect(BanRect(hv),g_bans[hv].n,true);
+                if(p.x>=a.left&&p.x<a.right&&p.y>=a.top&&p.y<a.bottom)BannerAction(hv,a);
+            }
+            return 0;
+        }
+        if(m==WM_LBUTTONDOWN){
+            g_bannerOptionsPressed=false;
+            if(hv<0)return 0;
             if (onX) { BannerOut(hv); return 0; }  // fica na Central, como no Mac
+            if (TahoeNotifications() && hv == g_bhover) {
+                const auto a = CardActionRect(BanRect(hv),g_bans[hv].n,true);
+                if(p.x>=a.left&&p.x<a.right&&p.y>=a.top&&p.y<a.bottom){g_bannerOptionsPressed=true;return 0;}
+            }
             Note n = g_bans[hv].n;
             BannerOut(hv);
             if (n.id >= AVISO_ID) { shell::Abrir(L"open", n.aumid.c_str(), nullptr, nullptr, SW_SHOWNORMAL); return 0; }  // aviso do Lembretes/Calendário: abre o app
@@ -1859,7 +2250,7 @@ LRESULT CALLBACK BannerProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (hv != g_bhover || onX != g_bhoverX) { g_bhover = hv; g_bhoverX = onX; BannerPaint(); }
         return 0;
     }
-    case WM_MOUSELEAVE: if (g_bhover >= 0) { g_bhover = -1; g_bhoverX = false; BannerPaint(); } return 0;
+    case WM_MOUSELEAVE: if (g_bhover >= 0 && !g_bmenu) { g_bhover = -1; g_bhoverX = false; BannerPaint(); } return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -1871,6 +2262,7 @@ RECT g_toastRect;
 bool g_toastMoved;
 
 bool IsToast(HWND h) {
+    if (!h || !IsWindow(h)) return false;
     if (h == g_toast) return true;
     wchar_t c[64] = {};
     if (!GetClassNameW(h, c, 64) || wcscmp(c, L"Windows.UI.Core.CoreWindow")) return false;
@@ -1890,15 +2282,27 @@ bool IsToast(HWND h) {
     return true;
 }
 
-void CALLBACK OnToast(HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG, DWORD, DWORD) {
-    if (obj != OBJID_WINDOW || !h || !IsToast(h) || !BannersOn()) return;
-    RECT r; GetWindowRect(h, &r);
-    if (r.left <= -30000) return;
-    g_toastRect = r;
+void MoveToastOffscreen(HWND h) {
+    if (!h || !IsToast(h)) return;
+    RECT r;
+    if (!GetWindowRect(h, &r) || r.left <= -30000) return;
+    const bool overTopBar = r.right > r.left && r.bottom > r.top && r.top < 48 && r.bottom <= 48;
+    if (!BannersOn() && !overTopBar) return;
+    if (!g_toastMoved) g_toastRect = r;
     g_toastMoved = true;
     SetWindowPos(h, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     g_rapidoAte = GetTickCount() + 3000;  // notificação nova: a leitura (Worker) vem já, e depressa por 3 s
     Wake();
+}
+
+void SweepToasts() {
+    for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, L"Windows.UI.Core.CoreWindow", nullptr)) != nullptr;)
+        MoveToastOffscreen(h);
+}
+
+void CALLBACK OnToast(HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG, DWORD, DWORD) {
+    if (obj != OBJID_WINDOW || !h) return;
+    MoveToastOffscreen(h);
 }
 
 LRESULT CALLBACK BackProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -1919,7 +2323,7 @@ bool notificacoes::Create(HINSTANCE hi) {
     g_back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, bc.lpszClassName, L"", WS_POPUP,
                              0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
     if (!g_wnd || !g_back) return false;
-    g_real = backdrop::Liquid() && backdrop::Real() && backdrop::Attach(g_back);  // issue #51
+    g_real = backdrop::Liquid() && backdrop::Attach(g_back);  // issue #51
     if (!g_real) g_hasGlass = GlassInit(g_back, g_hostPanel);
     Log(L"notificações: vidro %ls", g_real ? L"real (Liquid Glass, como a Central)" : L"fosco");
     DWORD corner = 1; DwmSetWindowAttribute(g_back, 33, &corner, sizeof(corner));
@@ -1944,7 +2348,8 @@ bool notificacoes::Create(HINSTANCE hi) {
     g_bback = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, bc.lpszClassName, L"", WS_POPUP,
                               0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
     if (g_bwnd && g_bback) {
-        if (g_hasGlass) GlassInit(g_bback, g_hostBanner);
+        g_bannerReal = backdrop::Liquid() && TahoeNotifications() && backdrop::Attach(g_bback);
+        if (!g_bannerReal) g_hasBannerGlass = GlassInit(g_bback, g_hostBanner);
         DwmSetWindowAttribute(g_bback, 33, &corner, sizeof(corner));
         DwmSetWindowAttribute(g_bback, 34, &none, sizeof(none));
         apps::ours.push_back(g_bwnd);
@@ -1953,6 +2358,8 @@ bool notificacoes::Create(HINSTANCE hi) {
         SetTimer(g_bwnd, 7, 30000, nullptr);  // avisos do Lembretes e do Calendário
     }
     // o toast do Windows sai da tela assim que aparece (o banner do Mac fica no lugar)
+    SweepToasts();
+    SetTimer(g_wnd, 77, 1500, nullptr);
     SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, OnToast, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     jogo::GanchoPosicao(OnToast, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);  // sai no modo jogo (jogo.cpp)
     std::thread(Worker).detach();

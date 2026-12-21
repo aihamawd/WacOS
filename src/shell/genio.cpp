@@ -9,6 +9,7 @@
 // animação dele, a janela sumindo ou voltando e redesenhando) fica escondido. A configuração de animação
 // do Windows não é mexida.
 #include "shell.h"
+#include "genie-policy-local.h"
 #include <dwmapi.h>
 #include <dcomp.h>
 #include <d3d11.h>
@@ -56,7 +57,13 @@ void RealBack() {
     if (g_a.realBack || !IsWindow(g_a.target)) return;
     g_a.realBack = true;
     shell::Restaurar(g_a.target);
-    shell::LiberaFrente(); SetForegroundWindow(g_a.target);
+    shell::TrazPraFrente(g_a.target);
+    // Issues #142 e #143: o app só refazia o quadro (cantos arredondados, botões do semáforo, barra de rolagem do Chromium) depois
+    // que a camada saía, e isso aparecia como um estalo. Força o quadro e o conteúdo a se refazerem já, ainda escondidos.
+    // (de outro processo: sem esperar a resposta, senão um app travado travava o Shell junto; ele refaz no tempo dele,
+    // ainda dentro dos 320 ms em que a camada fica por cima)
+    SetWindowPos(g_a.target, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+    RedrawWindow(g_a.target, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
     SetWindowPos(g_ov, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);  // a camada continua por cima
     dock::Raise();
 }
@@ -73,6 +80,7 @@ void Finish() {
     bool realBack = g_a.realBack;
     g_a.target = nullptr;
     if (restore && IsWindow(h) && !realBack) { shell::Restaurar(h); SetForegroundWindow(h); }
+    Log(L"genie: fallback finished restore=%d iconic=%d",restore,IsIconic(h)!=FALSE);
     apps::Refresh();
     dock::Update();  // a miniatura entra (ou sai) do Dock só agora
 }
@@ -235,6 +243,7 @@ void FinishComp() {
     bool restore = g_a.restore, realBack = g_a.realBack;
     g_a.target = nullptr;
     if (restore && IsWindow(h) && !realBack) { shell::Restaurar(h); SetForegroundWindow(h); }
+    Log(L"genie: compositor finished restore=%d iconic=%d",restore,IsIconic(h)!=FALSE);
     apps::Refresh();
     dock::Update();
 }
@@ -243,7 +252,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (m == WM_TIMER && h == g_wnd) {
         if (w == T_BACK) { KillTimer(h, T_BACK); RealBack(); SetWindowPos(g_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); dock::Raise(); }
-        else if (w == T_END) { KillTimer(h, T_END); if (g_a.restore) { RealBack(); SetWindowPos(g_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); SetTimer(h, T_SETTLE, 220, nullptr); } else FinishComp(); }  // o último quadro fica enquanto a janela redesenha
+        else if (w == T_END) { KillTimer(h, T_END); if (g_a.restore) { RealBack(); SetWindowPos(g_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); SetTimer(h, T_SETTLE, 320, nullptr); } else FinishComp(); }  // o último quadro fica enquanto a janela redesenha
         else if (w == T_SETTLE) FinishComp();
         return 0;
     }
@@ -274,10 +283,9 @@ bool Snap(HWND h, bool show, std::vector<uint32_t>& px, int& w, int& hh) {
     if (g_capTh) HideCap();
     if (FAILED(DwmRegisterThumbnail(g_cap, h, &g_capTh))) { g_capTh = nullptr; return false; }
     SIZE sz{};
-    if (SUCCEEDED(DwmQueryThumbnailSourceSize(g_capTh, &sz)) && sz.cx > 2 * g_a.inset && sz.cy > 2 * g_a.inset)
-        g_a.src = { g_a.inset, g_a.maxed ? g_a.inset : 0, sz.cx - g_a.inset, sz.cy - g_a.inset };
+    if(FAILED(DwmQueryThumbnailSourceSize(g_capTh,&sz))||!geniepolicy::Crop(g_a.src,sz.cx,sz.cy,g_a.inset,g_a.maxed)){HideCap();return false;}
     w = g_a.src.right - g_a.src.left; hh = g_a.src.bottom - g_a.src.top;
-    if (w < 4 || hh < 4 || w > 16384 || hh > 16384) { HideCap(); return false; }
+    if (w < 4 || hh < 4 || w > 16384 || hh > 16384 || (uint64_t)w*hh>32ull*1024*1024) { HideCap(); return false; }
     BOOL cloak = show ? FALSE : TRUE;
     DwmSetWindowAttribute(g_cap, DWMWA_CLOAK, &cloak, sizeof(cloak));
     // a janela da foto cobre a janela no instante de minimizar: sem isto ela era um retângulo de canto vivo e os cantos
@@ -289,7 +297,7 @@ bool Snap(HWND h, bool show, std::vector<uint32_t>& px, int& w, int& hh) {
     tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
     tp.rcSource = g_a.src; tp.rcDestination = { 0, 0, w, hh };
     tp.fVisible = TRUE; tp.opacity = 255; tp.fSourceClientAreaOnly = FALSE;
-    DwmUpdateThumbnailProperties(g_capTh, &tp);
+    if(FAILED(DwmUpdateThumbnailProperties(g_capTh,&tp))){HideCap();return false;}
     if (show) dock::Raise();
     HDC sdc = GetDC(nullptr), mdc = CreateCompatibleDC(sdc);
     BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), w, -hh, 1, 32, BI_RGB };
@@ -403,6 +411,7 @@ bool Start(HWND h) {
     double t0 = anim::Now();
     std::vector<uint32_t> px; int sw = 0, sh = 0;
     if (!Snap(h, !g_a.restore, px, sw, sh)) { Log(L"gênio (compositor): sem foto da janela; motor antigo"); return false; }
+    if(!g_a.restore&&!apps::IsHidden(h))dock::CacheMinPreview(h,px,sw,sh);
     double tSnap = anim::Now() - t0;
     // os níveis: a foto inteira e as metades, até ~16 px ou MAX_LEVELS
     std::vector<uint32_t> lv = std::move(px); int lw = sw, lh = sh;
@@ -534,9 +543,22 @@ bool Start(HWND h) {
         }
         if (IDCompositionAnimation* ao = Curve(op, D)) { g_fx->SetOpacity(ao); ao->Release(); }
     }
-    g_running = true; g_active = true;
-    g_a.t0 = anim::Now();
-    g_dev->Commit();
+    HRESULT commit=g_dev->Commit();
+    if(FAILED(commit)){
+        Log(L"genie: compositor commit failed hr=0x%08X",(unsigned)commit);Clear();return false;
+    }
+    if(!SetWindowPos(g_wnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)){
+        Log(L"genie: compositor overlay show failed error=%u",GetLastError());Clear();ShowWindow(g_wnd,SW_HIDE);return false;
+    }
+    DWORD cloak=0;
+    if(SUCCEEDED(DwmGetWindowAttribute(g_wnd,DWMWA_CLOAKED,&cloak,sizeof(cloak)))&&cloak){
+        Log(L"genie: compositor overlay cloaked=%u",cloak);Clear();ShowWindow(g_wnd,SW_HIDE);return false;
+    }
+    UINT ms=(UINT)std::lround(D*1000);
+    if(!SetTimer(g_wnd,T_END,ms+20,nullptr)){
+        Log(L"genie: compositor completion timer failed");Clear();ShowWindow(g_wnd,SW_HIDE);return false;
+    }
+    g_running=true;g_active=true;g_a.t0=anim::Now();
     {   // as cópias em média, fora desta thread (a foto de cada nível vai junto; a thread só lê e devolve)
         HWND wnd = g_wnd;
         Medias* job = md.release();
@@ -550,14 +572,11 @@ bool Start(HWND h) {
             if (!PostMessageW(wnd, WM_GN_MEDIA, 0, (LPARAM)job)) delete job;
         }).detach();
     }
-    SetWindowPos(g_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);  // por cima da foto
     dock::Raise();
     if (!g_a.restore) { DwmFlush(); HideCap(); }  // o compositor já está na tela: a foto parada sai
-    UINT ms = (UINT)std::lround(D * 1000);
     // Restaurar: a janela de verdade só volta no fim, por baixo do último quadro (a janela inteira no lugar dela). Voltava
     // aos 40% e, aqui no compositor, nada cobre o resto da tela (o motor antigo tinha a cópia da tela por cima): a janela
     // inteira aparecia pelas partes transparentes do funil, junto com ele ("o gênio tá meio bugado", 21/11/2026).
-    SetTimer(g_wnd, T_END, ms + 20, nullptr);
     Log(L"gênio (compositor): %d faixas em %d níveis, foto %dx%d em %.1f ms, níveis até %.1f ms, faixas até %.1f ms, preparo %.1f ms; o resto é com o DWM",
         n, g_levels, sw, sh, tSnap, tLv, tStrips, anim::Now() - t0);
     dock::Update();
@@ -567,7 +586,7 @@ bool Start(HWND h) {
 
 // Uma faixa de cada vez: v = 0 no alto da janela, 1 no pé.
 void Frame() {
-    if (g_a.settleAt) { if (anim::Now() - g_a.settleAt > 140) Finish(); return; }  // a janela já redesenhou atrás
+    if (g_a.settleAt) { if (anim::Now() - g_a.settleAt > 260) Finish(); return; }  // a janela já redesenhou atrás
     float t = std::min(1.f, (float)((anim::Now() - g_a.t0) / 1000.0) / DURATION);
     float p = g_a.restore ? 1 - anim::Ease(t) : anim::Ease(t);  // 0 = janela na tela, 1 = no Dock
     if (g_a.restore && t >= 0.4f) RealBack();  // volta cedo, escondida: tem tempo de redesenhar (e a animação do Windows acaba)
@@ -619,17 +638,19 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 // do Windows é a de antes do encaixe, maior: ao restaurar pela Dock o gênio crescia até esse tamanho e, no fim, a janela
 // saltava para dentro, para o tamanho de verdade (issue #8, carlosjrrr, 22/11/2026; mais visível no Firefox). Vale enquanto
 // a posição normal for a mesma de quando ela minimizou.
-struct Lembrada { RECT normal, vis, src; int inset; };
+struct Lembrada { RECT normal, vis, src; int inset; DWORD pid; };
 std::map<HWND, Lembrada> g_lembradas;
 
 bool WindowArea(HWND h, RECT& vis, RECT& src) {
     WINDOWPLACEMENT wp{ sizeof(wp) };
     if (!GetWindowPlacement(h, &wp)) return false;
-    HMONITOR mon = MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{ sizeof(mi) }; GetMonitorInfoW(mon, &mi);
+    const bool iconic=IsIconic(h);
+    DWORD pid=0;if(!GetWindowThreadProcessId(h,&pid))return false;
+    HMONITOR mon=iconic?MonitorFromRect(&wp.rcNormalPosition,MONITOR_DEFAULTTONEAREST):MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(mon,&mi))return false;
     RECT full = wp.rcNormalPosition;  // coordenadas da área de trabalho -> tela
     OffsetRect(&full, mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
-    bool maxed = (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
+    bool maxed=geniepolicy::Maximized(iconic,IsZoomed(h),(wp.flags&WPF_RESTORETOMAXIMIZED)!=0,GetPropW(h,L"MacJanelaAmpliada")!=nullptr);
     UINT dpi = GetDpiForWindow(h); if (!dpi) dpi = 96;
     int border = maxed ? 0 : MulDiv(7, dpi, 96);  // a borda invisível das janelas normais (lados e embaixo)
     if (maxed) vis = mi.rcWork;
@@ -642,18 +663,17 @@ bool WindowArea(HWND h, RECT& vis, RECT& src) {
     // Ainda na tela (pergunta do Windows antes de minimizar): o lugar de verdade manda. A posição "normal" de uma
     // janela encaixada (metade da tela, cantos, Snap Layouts) é a de antes do encaixe, e o gênio saía de outro lugar,
     // com outro tamanho: a janela pulava antes de escorrer (issue #16, 21/11/2026).
-    RECT wr, fb;
-    if (!maxed && !IsIconic(h) && IsWindowVisible(h) && GetWindowRect(h, &wr) &&
-        SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof(fb))) &&
-        fb.right > fb.left && fb.bottom > fb.top && fb.left >= wr.left && fb.top >= wr.top) {
-        vis = fb;
-        inset = fb.left - wr.left;
-        src = { inset, fb.top - wr.top, (wr.right - wr.left) - (wr.right - fb.right), (wr.bottom - wr.top) - (wr.bottom - fb.bottom) };
-        if (g_lembradas.size() > 128) g_lembradas.clear();
-        g_lembradas[h] = { wp.rcNormalPosition, vis, src, inset };
-    } else if (!maxed && IsIconic(h)) {
+    RECT wr{},fb{},crop{};
+    if(!iconic&&IsWindowVisible(h)&&GetWindowRect(h,&wr)&&
+       SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&fb,sizeof(fb)))&&geniepolicy::Frame(wr,fb,crop)){
+        vis=fb;src=crop;inset=crop.left;
+        if(!maxed){
+            if(g_lembradas.size()>128)g_lembradas.clear();
+            g_lembradas[h]={wp.rcNormalPosition,vis,src,inset,pid};
+        }else g_lembradas.erase(h);
+    }else if(!maxed&&iconic){
         auto it = g_lembradas.find(h);
-        if (it != g_lembradas.end() && EqualRect(&it->second.normal, &wp.rcNormalPosition)) {
+        if (it != g_lembradas.end() && it->second.pid==pid && EqualRect(&it->second.normal, &wp.rcNormalPosition)) {
             if (!EqualRect(&vis, &it->second.vis))
                 Log(L"gênio: volta para onde a janela estava (%d,%d %dx%d), não para a posição normal (%d,%d %dx%d)", it->second.vis.left, it->second.vis.top,
                     it->second.vis.right - it->second.vis.left, it->second.vis.bottom - it->second.vis.top, vis.left, vis.top, vis.right - vis.left, vis.bottom - vis.top);
@@ -661,7 +681,7 @@ bool WindowArea(HWND h, RECT& vis, RECT& src) {
         }
     }
     g_a.inset = inset; g_a.maxed = maxed;
-    return vis.right > vis.left && vis.bottom > vis.top;
+    return geniepolicy::Valid(vis)&&geniepolicy::Valid(src);
 }
 
 // cópia viva da tela por baixo do gênio: a mesa e as janelas visíveis (de baixo para cima), menos a que anima
@@ -695,71 +715,74 @@ void BuildReplica(HWND except) {
     for (auto it = wins.rbegin(); it != wins.rend(); ++it) add(*it);
 }
 
-void Start(HWND h, RECT slot, bool restore) {
+bool Start(HWND h, RECT slot, bool restore) {
     if (g_running) { if (comp::g_active) comp::FinishComp(); else Finish(); }  // uma de cada vez
     RECT vis, src;
-    if (!WindowArea(h, vis, src) || slot.right <= slot.left) {
-        if (restore) { shell::Restaurar(h); SetForegroundWindow(h); }
-        return;
+    if(!WindowArea(h,vis,src)||!geniepolicy::Valid(slot)){
+        Log(L"genie: rejected window or Dock geometry restore=%d",restore);return false;
     }
-    MONITORINFO mi{ sizeof(mi) }; GetMonitorInfoW(MonitorFromRect(&vis, MONITOR_DEFAULTTONEAREST), &mi);
+    MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(MonitorFromRect(&vis,MONITOR_DEFAULTTONEAREST),&mi))return false;
+    DWORD affinity=0;
+    if(GetWindowDisplayAffinity(h,&affinity)&&affinity){Log(L"genie: protected capture skipped");return false;}
     g_ovRect = mi.rcMonitor;
     int inset = g_a.inset; bool maxed = g_a.maxed;  // calculados pelo WindowArea
     g_a = Anim{};
     g_a.target = h; g_a.win = vis; g_a.slot = slot; g_a.src = src; g_a.restore = restore; g_a.inset = inset; g_a.maxed = maxed;
     g_a.n = std::clamp((int)((vis.bottom - vis.top) / 5), 24, MAX_STRIPS);
-    if (shell::Setting(L"genio_motor", L"composicao") == L"composicao" && comp::Start(h)) return;
-    // a fonte real (tamanho da miniatura) manda: corrige a fatia se a janela for de outro tamanho
-    SetWindowPos(g_ov, HWND_TOPMOST, g_ovRect.left, g_ovRect.top, g_ovRect.right - g_ovRect.left, g_ovRect.bottom - g_ovRect.top, SWP_NOACTIVATE);
-    HTHUMBNAIL whole = nullptr;
-    if (!restore && IsIconic(h) && SUCCEEDED(DwmRegisterThumbnail(g_ov, h, &whole))) {  // já sumiu (sem a pergunta do Windows): a janela inteira na hora  // minimizar: primeiro a janela inteira, já
-        DWM_THUMBNAIL_PROPERTIES tp{};
-        tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
-        tp.rcSource = src;
-        tp.rcDestination = { vis.left - g_ovRect.left, vis.top - g_ovRect.top, vis.right - g_ovRect.left, vis.bottom - g_ovRect.top };
-        tp.fVisible = TRUE; tp.opacity = 255; tp.fSourceClientAreaOnly = FALSE;
-        DwmUpdateThumbnailProperties(whole, &tp);
-        ShowWindow(g_ov, SW_SHOWNOACTIVATE);
-        dock::Raise();
-    }
-    g_a.n = std::clamp((int)((vis.bottom - vis.top) / 5), 24, MAX_STRIPS);
-    for (int i = 0; i < g_a.n; i++) {
-        HTHUMBNAIL th = nullptr;
-        if (FAILED(DwmRegisterThumbnail(g_ov, h, &th))) { th = nullptr; }
+    if (shell::Setting(L"genio_motor", L"composicao") == L"composicao" && comp::Start(h)) return true;
+    // A fallback must render a complete image, not a subset of failed strips.
+    if(!SetWindowPos(g_ov,HWND_TOPMOST,g_ovRect.left,g_ovRect.top,g_ovRect.right-g_ovRect.left,g_ovRect.bottom-g_ovRect.top,SWP_NOACTIVATE))return false;
+    auto discard=[&](){
+        for(auto th:g_a.strips)if(th)DwmUnregisterThumbnail(th);
+        g_a.strips.clear();ShowWindow(g_ov,SW_HIDE);
+        Log(L"genie: fallback thumbnails unavailable restore=%d",restore);return false;
+    };
+    g_a.n=std::clamp((int)((vis.bottom-vis.top)/5),24,MAX_STRIPS);
+    for(int i=0;i<g_a.n;i++){
+        HTHUMBNAIL th=nullptr;
+        if(FAILED(DwmRegisterThumbnail(g_ov,h,&th))||!th)return discard();
         g_a.strips.push_back(th);
     }
-    if (!g_a.strips.empty() && g_a.strips[0]) {  // o tamanho de verdade da miniatura manda no recorte
-        SIZE sz{};
-        if (SUCCEEDED(DwmQueryThumbnailSourceSize(g_a.strips[0], &sz)) && sz.cx > 2 * g_a.inset && sz.cy > 2 * g_a.inset)
-            g_a.src = { g_a.inset, g_a.maxed ? g_a.inset : 0, sz.cx - g_a.inset, sz.cy - g_a.inset };
-    }
+    SIZE sz{};
+    if(FAILED(DwmQueryThumbnailSourceSize(g_a.strips.front(),&sz))||!geniepolicy::Crop(g_a.src,sz.cx,sz.cy,g_a.inset,g_a.maxed))return discard();
     g_running = true;
     g_a.t0 = anim::Now();
     Frame();
-    ShowWindow(g_ov, SW_SHOWNOACTIVATE);
-    if (whole) { DwmFlush(); DwmUnregisterThumbnail(whole); }  // as faixas já estão no lugar
+    ShowWindow(g_ov,SW_SHOWNOACTIVATE);
+    DWORD cloak=0;
+    if(!IsWindowVisible(g_ov)||(SUCCEEDED(DwmGetWindowAttribute(g_ov,DWMWA_CLOAKED,&cloak,sizeof(cloak)))&&cloak)){
+        g_running=false;return discard();
+    }
+    Log(L"genie: fallback started strips=%d restore=%d",g_a.n,restore);
     dock::Raise();  // o Dock por cima: a janela entra nele
     ui::FrameClock(g_ov, WM_GN_FRAME, true);
     dock::Update();  // o Dock já abre (ou fecha) o espaço, aos poucos, enquanto a janela anda
+    return true;
 }
 
 bool Wanted(HWND h) {
-    if (!h || apps::IsShellWindow(h) || GetAncestor(h, GA_ROOT) != h) return false;
+    if (!h || !IsWindow(h)||IsHungAppWindow(h)||apps::IsShellWindow(h)||GetAncestor(h,GA_ROOT)!=h||bloqueio::Active()||jogo::Ativo())return false;
     LONG st = GetWindowLongW(h, GWL_STYLE), ex = GetWindowLongW(h, GWL_EXSTYLE);
-    if ((ex & WS_EX_TOOLWINDOW) || !(st & WS_CAPTION)) return false;
+    if(ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE))return false;
+    // Frameless/custom-chrome taskbar apps may have no native caption.
+    if(!(st&WS_CAPTION)&&(!(st&WS_MINIMIZEBOX)||!apps::IsAppWindow(h)))return false;
     return true;
 }
 
 DWORD g_pauseUntil;  // Win+D: sem gênio até esta hora (genio::Pause)
 void CALLBACK OnMinimize(HWINEVENTHOOK, DWORD ev, HWND h, LONG obj, LONG, DWORD, DWORD) {
-    if (obj != OBJID_WINDOW || ev != EVENT_SYSTEM_MINIMIZESTART || !Wanted(h)) return;
+    if (obj != OBJID_WINDOW || ev != EVENT_SYSTEM_MINIMIZESTART) return;
+    if(!Wanted(h)){
+        wchar_t cls[64]{};GetClassNameW(h,cls,64);
+        Log(L"genie: minimize event ineligible class=%ls",cls);return;
+    }
     const bool oculta = apps::IsHidden(h);
     if (revelar::Owns(h) || (oculta && !apps::OcultaComGenio(h))) return;  // Ocultar: só a da frente vai pelo gênio
     if ((int)(g_pauseUntil - GetTickCount()) > 0) return;  // Win+D: sem o gênio
     if (g_running && g_a.target == h) { Log(L"gênio: aviso de minimizou %.1f ms depois do começo", anim::Now() - g_a.t0); return; }  // já começou pela pergunta do Windows
     RECT slot = oculta ? dock::AppIconTarget(h) : dock::MinimizeTarget(h);
-    if (slot.right <= slot.left) return;
-    Start(h, slot, false);
+    if(!geniepolicy::Valid(slot)){Log(L"genie: minimize event without Dock target");return;}
+    if(!Start(h,slot,false))Log(L"genie: minimize event fell back to ordinary window state");
 }
 
 }  // namespace
@@ -777,10 +800,11 @@ void genio::Create(HINSTANCE hi) {
     ANIMATIONINFO ai{ sizeof(ai) };
     if (SystemParametersInfoW(SPI_GETANIMATION, sizeof(ai), &ai, 0)) {
         g_prevAnim = ai.iMinAnimate;
-        if (ai.iMinAnimate) { ai.iMinAnimate = FALSE; SystemParametersInfoW(SPI_SETANIMATION, sizeof(ai), &ai, 0); g_changedAnim = true; }
+        if(ai.iMinAnimate){ai.iMinAnimate=FALSE;g_changedAnim=SystemParametersInfoW(SPI_SETANIMATION,sizeof(ai),&ai,0)!=FALSE;}
     }
     if (shell::Setting(L"genio_motor", L"composicao") == L"composicao") comp::Init(hi);
     g_hook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, nullptr, OnMinimize, 0, 0, WINEVENT_OUTOFCONTEXT | shell::SemProprio());
+    Log(L"genie: minimize event hook installed=%d",g_hook!=nullptr);
     Log(L"gênio: ligado (animação do Windows %ls)", g_changedAnim ? L"desligada nesta sessão" : L"já estava desligada");
 }
 
@@ -794,7 +818,7 @@ void genio::Stop() {
     }
 }
 
-bool genio::Busy(HWND h) { return g_running && g_a.target == h; }
+bool genio::Busy(HWND h) { return g_running && (!h||g_a.target == h); }
 void genio::Pause(DWORD ms) { g_pauseUntil = GetTickCount() + ms; }
 
 // HSHELL_GETMINRECT: o Windows vai minimizar `h` (ela ainda está na tela). Começa o gênio agora e responde
@@ -809,18 +833,25 @@ bool genio::OnMinRect(HWND h, RECT* out) {
     RECT slot = oculta ? dock::AppIconTarget(h) : dock::MinimizeTarget(h);
     if (slot.right <= slot.left) return false;
     double t0 = anim::Now();
-    Start(h, slot, false);
+    if(!Start(h,slot,false))return false;
     Log(L"gênio: pergunta do Windows (iconic=%d), preparo %.1f ms, %zu janelas na cópia, %d faixas", IsIconic(h) ? 1 : 0, anim::Now() - t0, g_a.replica.size(), g_a.n);
     *out = slot;
     return true;
+}
+bool genio::PrepareMinimize(HWND h){
+    // Called synchronously by WacOS before dispatching the native minimize.
+    // The window is still visible. Do not swallow or duplicate its state change.
+    RECT slot{};bool ok=OnMinRect(h,&slot);
+    Log(L"genie: explicit pre-minimize start=%d",ok);
+    return ok;
 }
 int genio::Phase(HWND h) { return g_running && g_a.target == h ? (g_a.restore ? 2 : 1) : 0; }
 
 // clique na miniatura do Dock: a janela sai do lugar dela (tela) e volta pelo funil
 bool genio::Restore(HWND h, RECT fromSlot) {
-    if (!g_ov) return false;
-    Start(h, fromSlot, true);
-    return true;
+    if(!g_ov||!Wanted(h)||!IsIconic(h))return false;
+    bool ok=Start(h,fromSlot,true);
+    Log(L"genie: Dock restore start=%d",ok);return ok;
 }
 
 

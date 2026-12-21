@@ -6,6 +6,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "bidi-local.h"
 #include "fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <windowsx.h>
 #include <d2d1.h>
@@ -56,7 +57,8 @@ inline bool Init() {
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d);
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&dw);
     if (!d2d || !dw) return false;
-    family = HasFont(L"SF Pro Text") ? L"SF Pro Text" : HasFont(L"Inter") ? L"Inter" : L"Segoe UI";
+    // issue #283: no tema Mac OS X (Leopard) o texto é em Lucida, não a SF do macOS novo
+    family = semaforo::Leopard() && HasFont(L"Lucida Sans Unicode") ? L"Lucida Sans Unicode" : HasFont(L"SF Pro Text") ? L"SF Pro Text" : HasFont(L"Inter") ? L"Inter" : L"Segoe UI";
     return true;
 }
 
@@ -107,7 +109,7 @@ inline void Text(const std::wstring& s, IDWriteTextFormat* f, D2D1_RECT_F r, D2D
     if (s.empty() || !f) return;
     br->SetColor(c);
     // CLIP | ENABLE_COLOR_FONT (0x4): emojis em cor (Clima, Fotos...)
-    rt->DrawTextW(s.c_str(), (UINT32)s.size(), f, r, br, (D2D1_DRAW_TEXT_OPTIONS)(D2D1_DRAW_TEXT_OPTIONS_CLIP | 0x4));
+    bidi::Draw(dw,rt,s,f,r,br,(D2D1_DRAW_TEXT_OPTIONS)(D2D1_DRAW_TEXT_OPTIONS_CLIP|0x4));
 }
 inline void Fill(D2D1_RECT_F r, D2D1_COLOR_F c, float rad = 0) {
     br->SetColor(c);

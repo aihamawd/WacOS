@@ -25,20 +25,20 @@
 
 namespace {
 
-struct Cached { FILETIME mt{}; std::vector<atalhos::Item> items; std::wstring exe; };
+struct Cached { FILETIME mt{}; std::vector<atalhos::Item> items; std::vector<std::wstring> ids; };
 std::map<std::wstring, Cached> g_files;  // arquivo -> tarefas lidas
 
 std::wstring Lower(std::wstring s) { for (auto& c : s) c = towlower(c); return s; }
 
 void ReadCustom(const std::wstring& file, Cached& c) {
-    c.items.clear(); c.exe.clear();
+    c.items.clear(); c.ids.clear();
     HANDLE f = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
     DWORD size = GetFileSize(f, nullptr), rd = 0;
     if (size == INVALID_FILE_SIZE || size > 4 * 1024 * 1024) { CloseHandle(f); return; }
     std::vector<BYTE> b(size);
-    ReadFile(f, b.data(), size, &rd, nullptr);
-    CloseHandle(f);
+    bool readOk=ReadFile(f,b.data(),size,&rd,nullptr)!=FALSE;
+    CloseHandle(f);if(!readOk)return;b.resize(rd);
     const CLSID cl = CLSID_ShellLink;
     for (size_t i = 0; i + 16 < b.size(); i++) {
         if (memcmp(&b[i], &cl, 16)) continue;
@@ -52,10 +52,13 @@ void ReadCustom(const std::wstring& file, Cached& c) {
             sl->GetArguments(a, 2048);
             sl->GetWorkingDirectory(d, MAX_PATH);
             it.path = p; it.args = a; it.dir = d;
+            std::wstring appid;
             IPropertyStore* pst = nullptr;
             if (SUCCEEDED(sl->QueryInterface(IID_PPV_ARGS(&pst)))) {
                 PROPVARIANT v; PropVariantInit(&v);
                 if (SUCCEEDED(pst->GetValue(PKEY_Title, &v)) && v.vt == VT_LPWSTR && v.pwszVal) it.title = v.pwszVal;
+                PropVariantClear(&v);
+                if(SUCCEEDED(pst->GetValue(PKEY_AppUserModel_ID,&v))&&v.vt==VT_LPWSTR&&v.pwszVal)appid=Lower(v.pwszVal);
                 PropVariantClear(&v);
                 pst->Release();
             }
@@ -65,7 +68,7 @@ void ReadCustom(const std::wstring& file, Cached& c) {
                 if (SUCCEEDED(SHLoadIndirectString(it.title.c_str(), out, 256, nullptr))) it.title = out;
             }
             if (!it.title.empty() && !it.path.empty()) {
-                if (c.exe.empty()) c.exe = Lower(it.path);
+                c.ids.push_back(appid);
                 c.items.push_back(it);
             }
         }
@@ -249,6 +252,25 @@ std::vector<atalhos::Item> CubaseRecent(int max) {
     return out;
 }
 
+// SolidWorks stores its actual file MRU in a version-specific registry key.
+std::vector<atalhos::Item> SolidWorksRecent(const std::wstring& exe,int max){
+    std::vector<atalhos::Item> out;
+    DWORD unused=0,n=GetFileVersionInfoSizeW(exe.c_str(),&unused);
+    if(!n||n>4*1024*1024)return out;
+    std::vector<BYTE> ver(n);VS_FIXEDFILEINFO* info=nullptr;UINT len=0;
+    if(!GetFileVersionInfoW(exe.c_str(),0,n,ver.data())||!VerQueryValueW(ver.data(),L"\\",(void**)&info,&len)||!info||len<sizeof(*info))return out;
+    unsigned year=1992+HIWORD(info->dwProductVersionMS);
+    if(year<2000||year>2100)return out;
+    std::wstring key=L"Software\\SolidWorks\\SOLIDWORKS "+std::to_wstring(year)+L"\\Recent File List";
+    for(int i=1;i<=50&&(int)out.size()<max;i++){
+        wchar_t buf[32768]={};DWORD bytes=sizeof(buf);
+        if(RegGetValueW(HKEY_CURRENT_USER,key.c_str(),(L"File"+std::to_wstring(i)).c_str(),RRF_RT_REG_SZ,nullptr,buf,&bytes)!=ERROR_SUCCESS)continue;
+        std::wstring path=buf;auto ext=Lower(PathFindExtensionW(path.c_str()));
+        if(ext==L".sldprt"||ext==L".sldasm"||ext==L".slddrw")AddRecent(out,path,max);
+    }
+    return out;
+}
+
 // Plano B para qualquer app: os "Itens recentes" do Windows (a pasta Recent), só os arquivos que abrem
 // com este .exe, do mais novo para o mais velho
 std::vector<atalhos::Item> ShellRecent(const std::wstring& exe, int max) {
@@ -290,21 +312,33 @@ std::vector<atalhos::Item> ShellRecent(const std::wstring& exe, int max) {
 
 }  // namespace
 
-static std::vector<atalhos::Item> TasksDisco(const std::wstring& exePath) {
+static std::vector<atalhos::Item> TasksDisco(const std::wstring& exePath,const std::wstring& aumid=L"") {
     using atalhos::Item;
     std::vector<Item> out;
-    if (exePath.empty()) return out;
-    std::wstring want = Lower(exePath);
+    if(exePath.empty()&&aumid.empty())return out;
+    std::wstring want=Lower(exePath),identity=Lower(aumid);
+    auto base=Lower(PathFindFileNameW(want.c_str()));
+    bool shared=base==L"applicationframehost.exe"||base==L"explorer.exe"||base==L"rundll32.exe"||base==L"svchost.exe"||base==L"wwahost.exe"||base==L"wsmd.exe"||identity.find(L'!')!=std::wstring::npos;
     std::wstring dir = RecentDir() + L"\\CustomDestinations\\";
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((dir + L"*.customDestinations-ms").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return out;
-    FILETIME best{};
+    FILETIME best{};bool bestExact=false;
     do {
         std::wstring file = dir + fd.cFileName;
         auto& c = g_files[file];
         if (CompareFileTime(&c.mt, &fd.ftLastWriteTime) != 0) { c.mt = fd.ftLastWriteTime; ReadCustom(file, c); }
-        if (c.exe == want && !c.items.empty() && CompareFileTime(&fd.ftLastWriteTime, &best) > 0) { best = fd.ftLastWriteTime; out = c.items; }
+        std::vector<Item> matched;bool matchedExact=false;
+        for(size_t i=0;i<c.items.size();++i){
+            const auto& t=c.items[i];const auto& id=c.ids[i];
+            bool exact=!identity.empty()&&!id.empty()&&id==identity;
+            bool exeMatch=!shared&&!want.empty()&&Lower(t.path)==want&&(id.empty()||identity.empty());
+            if(!exact&&!exeMatch)continue;
+            if(exact&&!matchedExact){matched.clear();matchedExact=true;}
+            if(matchedExact&&!exact)continue;
+            if(std::none_of(matched.begin(),matched.end(),[&](const Item& x){return x.path==t.path&&x.args==t.args;}))matched.push_back(t);
+        }
+        if(!matched.empty()&&((matchedExact&&!bestExact)||(matchedExact==bestExact&&CompareFileTime(&fd.ftLastWriteTime,&best)>0))){best=fd.ftLastWriteTime;bestExact=matchedExact;out=std::move(matched);}
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     return out;
@@ -318,12 +352,15 @@ static std::vector<atalhos::Item> RecentDisco(const std::wstring& aumid, const s
     if (file.rfind(L"ableton live", 0) == 0) out = AbletonRecent(max);
     else if (file == L"fl64.exe" || file == L"fl.exe") out = FlRecent(max);
     else if (file.rfind(L"cubase", 0) == 0) out = CubaseRecent(max);
+    else if(file==L"sldworks.exe")out=SolidWorksRecent(exePath,max);
     if (!out.empty()) return out;
     IApplicationDocumentLists* dl = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ApplicationDocumentLists, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dl)))) return out;
     std::vector<std::wstring> ids;
     if (!aumid.empty()) ids.push_back(aumid);
-    if (!exePath.empty()) for (auto& i : ImplicitIds(exePath)) ids.push_back(i);
+    auto basename=Lower(PathFindFileNameW(exePath.c_str()));
+    if(!exePath.empty()&&aumid.find(L'!')==std::wstring::npos&&basename!=L"applicationframehost.exe"&&basename!=L"explorer.exe"&&basename!=L"wwahost.exe"&&basename!=L"wsmd.exe")
+        for(auto& i:ImplicitIds(exePath))ids.push_back(i);
     for (auto& id : ids) {
         if (FAILED(dl->SetAppID(id.c_str()))) continue;
         IObjectArray* arr = nullptr;
@@ -343,10 +380,18 @@ static std::vector<atalhos::Item> RecentDisco(const std::wstring& aumid, const s
             }
             IShellLinkW* sl = nullptr;
             if (SUCCEEDED(arr->GetAt(i, IID_PPV_ARGS(&sl))) && sl) {
-                wchar_t p[MAX_PATH] = {}; sl->GetPath(p, MAX_PATH, nullptr, 0);
-                Item it; it.path = p; it.recent = true;
-                it.title = PathFindFileNameW(p);
-                if (!it.path.empty()) out.push_back(it);
+                wchar_t p[32768]={},args[8192]={},dir[32768]={};
+                sl->GetPath(p,32768,nullptr,SLGP_RAWPATH);
+                sl->GetArguments(args,8192);sl->GetWorkingDirectory(dir,32768);
+                Item it;it.path=p;it.args=args;it.dir=dir;it.recent=it.args.empty();
+                IPropertyStore* props=nullptr;
+                if(SUCCEEDED(sl->QueryInterface(IID_PPV_ARGS(&props)))){
+                    PROPVARIANT v;PropVariantInit(&v);
+                    if(SUCCEEDED(props->GetValue(PKEY_Title,&v))&&v.vt==VT_LPWSTR&&v.pwszVal)it.title=v.pwszVal;
+                    PropVariantClear(&v);props->Release();
+                }
+                if(it.title.empty())it.title=PathFindFileNameW(p);
+                if(!it.path.empty()&&!it.title.empty())out.push_back(it);
                 sl->Release();
             }
         }
@@ -354,7 +399,7 @@ static std::vector<atalhos::Item> RecentDisco(const std::wstring& aumid, const s
         if (!out.empty()) { Log(L"atalhos: %zu recentes pela identidade %ls", out.size(), id.c_str()); break; }
     }
     dl->Release();
-    if (out.empty() && !exePath.empty()) out = ShellRecent(exePath, max);  // plano B: os Itens recentes do Windows
+
     return out;
 }
 
@@ -443,14 +488,14 @@ void atalhos::Run(const Item& it) {
 // O menu do Dock lia esses arquivos na thread da interface: com o disco ocupado o Shell inteiro parava no CreateFileW
 // (pilha do travamento de 22/11/2026, 14:50). A leitura vai numa thread, uma de cada vez, e o menu espera até 300 ms;
 // passou disso, abre sem esses itens (a leitura termina e deixa tudo guardado para a próxima vez).
+static std::mutex g_jumpRead;
 template <class F> static std::vector<atalhos::Item> ComPrazo(F ler) {
-    static std::mutex um;
     auto pr = std::make_shared<std::promise<std::vector<atalhos::Item>>>();
     auto fu = pr->get_future();
     std::thread([pr, ler] {
         HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         std::vector<atalhos::Item> r;
-        { std::lock_guard<std::mutex> l(um); r = ler(); }
+        if(SUCCEEDED(hr)){try{std::lock_guard<std::mutex> l(g_jumpRead);r=ler();}catch(...){}}
         if (SUCCEEDED(hr)) CoUninitialize();
         pr->set_value(std::move(r));
     }).detach();
@@ -461,10 +506,19 @@ template <class F> static std::vector<atalhos::Item> ComPrazo(F ler) {
     return fu.get();
 }
 
-std::vector<atalhos::Item> atalhos::Tasks(const std::wstring& exePath) {
-    return ComPrazo([exePath] { return TasksDisco(exePath); });
+std::vector<atalhos::Item> atalhos::Tasks(const std::wstring& exePath){
+    return TasksFor(L"",exePath);
+}
+std::vector<atalhos::Item> atalhos::TasksFor(const std::wstring& aumid,const std::wstring& exePath){
+    return ComPrazo([aumid,exePath]{return TasksDisco(exePath,aumid);});
 }
 
 std::vector<atalhos::Item> atalhos::Recent(const std::wstring& aumid, const std::wstring& exePath, int max) {
     return ComPrazo([aumid, exePath, max] { return RecentDisco(aumid, exePath, max); });
+}
+
+std::vector<atalhos::Item> atalhos::CompatibleRecent(const std::wstring& exePath,int max){
+    auto base=Lower(PathFindFileNameW(exePath.c_str()));
+    if(exePath.empty()||base==L"applicationframehost.exe"||base==L"explorer.exe"||base==L"rundll32.exe"||base==L"svchost.exe"||base==L"wwahost.exe"||base==L"wsmd.exe")return {};
+    return ComPrazo([exePath,max]{return ShellRecent(exePath,max);});
 }

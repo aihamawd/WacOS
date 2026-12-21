@@ -40,6 +40,7 @@ IUIAutomation* g_uia;
 
 struct State {
     HWND target = nullptr;                 // a janela do Explorer
+    HWND owner = nullptr;                  // parent of an in-shell modal alert
     std::function<void()> onYes;           // pergunta do próprio Shell (sem janela original)
     std::wstring title, info, yes, no;
     float titleH = 0, infoH = 0;
@@ -131,6 +132,12 @@ void DrawIcone(ID2D1DeviceContext* dc, D2D1_RECT_F r) {
 // com 20 de margem lateral, botões de 28 empilhados em largura total com 6 entre eles e 16 de margem; cantos de 26.
 const float T_PAD = 20, T_TOP = 20, T_ICON = 32, T_BM = 16, T_BTN = 28, T_GAP = 6;
 bool TahoeAlert() { return liquid::On(); }
+// Match only the two existing in-shell power confirmations, not intercepted app dialogs.
+bool TahoePower(){
+    return TahoeAlert()&&!liquid::Golden()&&!g.target&&!g.owner&&bool(g.onYes)&&!g.single&&!g.idThird&&
+      ((g.yes==Tr(L"Desligar")&&g.title==Tr(L"Tem certeza de que deseja desligar o computador agora?"))||
+       (g.yes==Tr(L"Reiniciar")&&g.title==Tr(L"Tem certeza de que deseja reiniciar o computador agora?")));
+}
 int Buttons() { return g.single ? 1 : g.idThird ? 3 : 2; }
 // macOS 27 Golden Gate (Finder-Empty-Trash.png, 2x): 260 de largura, cantos 26; ícone de 64 no canto de cima à esquerda
 // (20, 17); título em negrito 13 e texto 13 alinhados à esquerda a 23 da borda, o título a ~100 do alto; botões em
@@ -152,6 +159,7 @@ float PanelH() {
     if (LeoAlert()) return std::max(L_TOP + 64.f, L_TOP + 2 + g.titleH + (g.infoH > 0 ? 8 + g.infoH : 0)) + 18 + 20 + 18;
     if (GoldenWide()) return std::max(120.f, 34 + g.titleH + (g.infoH > 0 ? 2 + g.infoH : 0) + 14 + 19.5f + 13);
     if (GoldenAlert()) { int n = Buttons(); int rows = n == 3 ? 3 : 1; return G_IY + G_ICON + 19 + g.titleH + (g.infoH > 0 ? 10 + g.infoH : 0) + 17 + rows * G_BTN + (rows - 1) * G_GAP + G_BM; }
+    if (TahoePower()) return 20+44+14+g.titleH+(g.infoH>0?8+g.infoH:0)+20+28+16;
     if (TahoeAlert()) { int n = Buttons(); return T_TOP + T_ICON + 12 + g.titleH + (g.infoH > 0 ? 6 + g.infoH : 0) + 18 + n * T_BTN + (n - 1) * T_GAP + T_BM; }
  return APAD + AICON + 12 + g.titleH + (g.infoH > 0 ? 6 + g.infoH : 0) + 16 + ABTN + (g.idThird ? 2 * (ABTN + AGAP) : 0) + APAD; }
 
@@ -362,11 +370,66 @@ void Paint() {
         for (auto* f : { tb, ti, tbtn }) if (f) f->Release();
         br->Release();
         ui::GpuEnd(g_s);
+        // Change only the trash confirmation material; preserve every layout and other alerts.
+        bool trash=g.iconOf.empty() && !g.single && !g.idThird &&
+            (g.yes==Tr(L"Apagar") || g.yes==Tr(L"Mover para a Lixeira") || g.yes==Tr(L"Esvaziar Lixeira"));
         if (g_glass) backdrop::SetPieces(g_back, (float)wpx, (float)hpx, { { D2D1::RectF(0, 0, (float)wpx, (float)hpx), R * sc } },
-                                         dark ? D2D1::ColorF(0.16f, 0.16f, 0.17f, 0.82f) : D2D1::ColorF(0.96f, 0.95f, 0.94f, 0.80f), 30.f);
+                                         dark ? D2D1::ColorF(0.16f, 0.16f, 0.17f, trash?0.58f:0.82f) : D2D1::ColorF(0.96f, 0.95f, 0.94f, trash?0.58f:0.80f), trash?8.f:30.f);
         anim::Panel mo = anim::PanelIn(anim::Now() - g_openAt);
         ui::GpuMotion(g_s, mo.scale, wpx / 2.f, hpx / 2.f, mo.fade);
         if (g_glass) backdrop::Fade(g_back, mo.fade, mo.scale, wpx / 2.f, hpx / 2.f);
+        return;
+    }
+    if (TahoePower()) {
+        auto ink=dark?D2D1::ColorF(1,1,1,.94f):D2D1::ColorF(0,0,0,.88f);
+        if(!g_glass){br->SetColor(dark?D2D1::ColorF(.16f,.16f,.17f):D2D1::ColorF(.96f,.96f,.97f));dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0,0,AW,H),R,R),br);}
+        const D2D1_POINT_2F center{42,42};
+        br->SetColor(dark?D2D1::ColorF(1,1,1,.13f):D2D1::ColorF(0,0,0,.09f));
+        dc->FillEllipse(D2D1::Ellipse(center,22,22),br);
+        br->SetColor(ink);
+        // Native power symbol: circular arc with a vertical stem.
+        ID2D1Factory* factory=nullptr;dc->GetFactory(&factory);
+        ID2D1PathGeometry* path=nullptr;ID2D1GeometrySink* sink=nullptr;
+        if(factory&&SUCCEEDED(factory->CreatePathGeometry(&path))&&SUCCEEDED(path->Open(&sink))){
+            sink->BeginFigure({35,33},D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment({49,33},{11,11},0,D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,D2D1_ARC_SIZE_LARGE));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);sink->Close();
+            dc->DrawGeometry(path,br,2.4f);
+        }
+        if(sink)sink->Release();if(path)path->Release();if(factory)factory->Release();
+        dc->DrawLine({42,28},{42,42},br,2.4f);
+        auto* tb=ui::Format(13,DWRITE_FONT_WEIGHT_BOLD,false,DWRITE_TEXT_ALIGNMENT_LEADING);
+        auto* ti=ui::Format(11,DWRITE_FONT_WEIGHT_NORMAL,false,DWRITE_TEXT_ALIGNMENT_LEADING);
+        auto* bt=ui::Format(13,DWRITE_FONT_WEIGHT_NORMAL,false,DWRITE_TEXT_ALIGNMENT_CENTER);
+        if(tb)tb->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        if(ti)ti->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        if(bt)bt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        float y=78;
+        if(tb)dc->DrawTextW(g.title.c_str(),(UINT32)g.title.size(),tb,D2D1::RectF(20,y,AW-20,y+g.titleH),br);
+        y+=g.titleH+8;
+        if(ti&&g.infoH>0)dc->DrawTextW(g.info.c_str(),(UINT32)g.info.size(),ti,D2D1::RectF(20,y,AW-20,y+g.infoH),br);
+        const float bw=(AW-40-8)/2, by=H-16-28;
+        g.btn[2]={};
+        for(int i=0;i<2;++i){
+            auto r=D2D1::RectF(20+i*(bw+8),by,20+i*(bw+8)+bw,by+28);
+            g.btn[i]=r;bool down=g.press==i&&g.hover==i;
+            auto c=i==1?D2D1::ColorF(.82f, .16f,.20f):dark?D2D1::ColorF(1,1,1,.14f):D2D1::ColorF(0,0,0,.085f);
+            if(down){if(i==1)c.r*=.84f;else c.a*=1.6f;}
+            br->SetColor(c);dc->FillRoundedRectangle(D2D1::RoundedRect(r,14,14),br);
+            if(g.focus==i){
+                br->SetColor(ui::Accent());dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left-2,r.top-2,r.right+2,r.bottom+2),16,16),br,1.5f);
+            }
+            br->SetColor(i==1?D2D1::ColorF(1,1,1):ink);
+            const auto& label=i==1?g.yes:g.no;
+            if(bt)dc->DrawTextW(label.c_str(),(UINT32)label.size(),bt,r,br);
+        }
+        for(auto* f:{tb,ti,bt})if(f)f->Release();
+        br->Release();ui::GpuEnd(g_s);
+        if(g_glass)backdrop::SetPieces(g_back,(float)wpx,(float)hpx,{{D2D1::RectF(0,0,(float)wpx,(float)hpx),R*sc}},
+            dark?D2D1::ColorF(.16f,.16f,.17f,.86f):D2D1::ColorF(.96f,.96f,.97f,.90f),36.f);
+        auto mo=anim::PanelIn(anim::Now()-g_openAt);
+        ui::GpuMotion(g_s,mo.scale,wpx/2.f,hpx/2.f,mo.fade);
+        if(g_glass)backdrop::Fade(g_back,mo.fade,mo.scale,wpx/2.f,hpx/2.f);
         return;
     }
     if (TahoeAlert()) {
@@ -476,6 +539,11 @@ void Close() {
     ShowWindow(g_back, SW_HIDE);
     KillTimer(g_wnd, 1);
     g.target = nullptr;
+    if (g.owner && IsWindow(g.owner)) {
+        EnableWindow(g.owner, TRUE);
+        SetForegroundWindow(g.owner);
+    }
+    g.owner = nullptr;
     g.onYes = nullptr;
     g.idYes = g.idNo = g.idThird = 0;
     g.taskDlg = false;
@@ -567,7 +635,7 @@ void GuardaLugar(HWND dlg, const RECT& wr) {
 
 // textos da janela original (pergunta, nome do arquivo) e o alerta do Mac no lugar
 void Take(HWND dlg) {
-    if (g.target) return;
+    if (Aberto()) return;
     // Os textos direto dos Static da janela (caixas de mensagem como a "Confirm Save As" do Ableton). A UI
     // Automation voltava vazia nelas e a caixa ficava a do Windows (16/11/2026); ela segue para as do Explorer.
     std::vector<std::wstring> texts;
@@ -714,7 +782,7 @@ std::wstring Rotulo(const std::wstring& s) {  // botões do Windows em inglês �
     return s;
 }
 void TakeMessage(HWND dlg) {
-    if (g.target || !IsWindowVisible(dlg)) return;
+    if (Aberto() || !IsWindowVisible(dlg)) return;
     struct F { HWND text = nullptr; HWND btn[4]{}; int ids[4]{}; int n = 0; bool outro = false; } f;
     EnumChildWindows(dlg, [](HWND c, LPARAM l) -> BOOL {
         auto* f = (F*)l;
@@ -777,7 +845,7 @@ void Show(int cx, int cy) {
     g.titleH = TextH(g.title, 13, GoldenWide() ? DWRITE_FONT_WEIGHT_NORMAL : DWRITE_FONT_WEIGHT_BOLD, inner);
     g.infoH = TextH(g.info, GoldenAlert() ? 13.f : 11.f, DWRITE_FONT_WEIGHT_NORMAL, inner);
     g.hover = g.press = -1;
-    g.focus = 1;
+    g.focus = (TahoePower() || (g.owner && !g.single)) ? 0 : 1;
     if (g.px.empty()) SetIcon(g.iconOf);
     float sc = Sc();
     int wpx = (int)std::lround(AW * sc), hpx = (int)std::lround(PanelH() * sc);
@@ -814,9 +882,9 @@ void Show(int cx, int cy) {
 }  // namespace
 
 // pergunta do próprio Shell (Esvaziar Lixeira do Dock): o mesmo alerta, no meio da tela
-void alertas::Confirm(const std::wstring& title, const std::wstring& info, const std::wstring& yes, std::function<void()> onYes, const std::wstring& icon) {
-    if (g.target) return;  // já tem um alerta aberto
-    g.title = title; g.info = info; g.yes = yes; g.no = Tr(L"Cancelar");
+bool alertas::Confirm(const std::wstring& title, const std::wstring& info, const std::wstring& yes, std::function<void()> onYes, const std::wstring& icon, const std::wstring& no) {
+    if (g.target || g.onYes) return false;  // já tem um alerta aberto
+    g.title = title; g.info = info; g.yes = yes; g.no = no.empty() ? std::wstring(Tr(L"Cancelar")) : no;
     g.onYes = std::move(onYes);
     SetIcon(icon);
     MONITORINFO mi{ sizeof(mi) };
@@ -824,6 +892,26 @@ void alertas::Confirm(const std::wstring& title, const std::wstring& info, const
     GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTOPRIMARY), &mi);
     Show((mi.rcWork.left + mi.rcWork.right) / 2, mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 3);
     g.target = nullptr;
+    return true;
+}
+
+bool alertas::Prompt(HWND owner, const std::wstring& title, const std::wstring& info, const std::wstring& yes,
+                     std::function<void()> onYes, const std::wstring& icon, const std::wstring& cancel) {
+    if (!g_wnd || !owner || Aberto()) return false;
+    RECT bounds{};
+    if (!GetWindowRect(owner, &bounds)) return false;
+    g.owner = owner;
+    g.title = title;
+    g.info = info;
+    g.yes = yes;
+    g.no = cancel;
+    g.single = cancel.empty();
+    g.onYes = std::move(onYes);
+    SetIcon(icon);
+    EnableWindow(owner, FALSE);
+    Show((bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2);
+    SetTimer(g_wnd, 1, 300, nullptr);
+    return true;
 }
 
 namespace {
@@ -865,11 +953,12 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_pendente = nullptr;
             return 0;
         }
-        if (g.target && !IsWindow(g.target)) Close();
+        if ((g.target && !IsWindow(g.target)) || (g.owner && !IsWindow(g.owner))) Close();
         return 0;
+    case WM_CLOSE: Answer(false); return 0;
     case WM_KEYDOWN:
         if (w == VK_ESCAPE) Answer(false);
-        else if (w == VK_RETURN) Answer(true);
+        else if (w == VK_RETURN) Answer(TahoePower() ? g.focus == 1 : (!g.owner || g.focus == 1));
         else if (w == VK_SPACE) { if (g.focus == 2) Answer(false, true); else Answer(g.focus == 1); }
         else if ((w == VK_TAB || w == VK_LEFT || w == VK_RIGHT || w == VK_DOWN || w == VK_UP) && !g.single) {
             if (g.idThird) g.focus = g.focus == 1 ? 2 : g.focus == 2 ? 0 : 1;

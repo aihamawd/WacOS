@@ -30,11 +30,11 @@ const UINT WM_PG_SHOWN = WM_APP + 90, WM_PG_SNAP = WM_APP + 91, WM_PG_FRAME = WM
 // macOS 27 Golden Gate (Finder-Copy.png, 2x): janela opaca de 404 de largura, sem título, botões da janela de 14
 // centrados em (16, 16) a cada 23, cantos 16; cada cópia em 56: documento de 32 a 22 da borda, texto a 62, barra azul
 // de 8 de altura até 33 da borda direita, o "x" cinza de 11 depois dela e a linha de baixo em cinza de 13
-#define W (liquid::Golden() ? 404.f : 452.f)
-#define ROW (liquid::Golden() ? 56.f : 68.f)
+#define W (liquid::Golden() ? 404.f : CompactTahoe() ? 400.f : 452.f)
+#define ROW (liquid::Golden() || CompactTahoe() ? 56.f : 68.f)
 #define PAD (liquid::Golden() ? 22.f : 16.f)
-#define ICON (liquid::Golden() ? 32.f : 38.f)
-#define BTN (liquid::Golden() ? 11.f : 16.f)
+#define ICON (liquid::Golden() || CompactTahoe() ? 32.f : 38.f)
+#define BTN (liquid::Golden() ? 11.f : CompactTahoe() ? 13.f : 16.f)
 
 enum Kind { K_COPY, K_MOVE, K_DELETE, K_EXTRACT, K_COMPRESS, K_OTHER };
 
@@ -83,8 +83,9 @@ std::thread g_worker;
 
 float Sc() { return ui::Scale(g_wnd); }
 bool Tahoe() { return liquid::On(); }
-float TitleH() { return Tahoe() ? 32.f : 28.f; }
-float Radius() { return liquid::Golden() ? 16.f : Tahoe() ? 22.f : 10.f; }
+bool CompactTahoe(){return Tahoe()&&!liquid::Golden();}
+float TitleH() { return CompactTahoe()?24.f: Tahoe() ? 32.f : 28.f; }
+float Radius() { return liquid::Golden() ? 16.f : Tahoe() ? 16.f : 10.f; }
 float PanelH() { return TitleH() + std::max<size_t>(g_rows.size(), 1) * ROW + 6; }
 
 std::wstring Lower(std::wstring s) { for (auto& c : s) c = towlower(c); return s; }
@@ -131,7 +132,7 @@ void RunCmd(IUIAutomation* uia, const Cmd& c) {
 // botões da barra de título da janela (sem id; o nome muda com o idioma do Windows)
 bool BotaoDaBarra(const std::wstring& id, const std::wstring& name) {
     if (!id.empty()) return false;
-    for (auto n : { L"Minimize", L"Maximize", L"Close", L"Restore", L"Minimizar", L"Maximizar", L"Fechar", L"Restaurar" }) if (name == n) return true;
+    for (auto n : { L"Minimize", L"Maximize", L"Minimise", L"Maximise", L"Close", L"Restore", L"Minimizar", L"Maximizar", L"Fechar", L"Restaurar" }) if (_wcsicmp(name.c_str(),n)==0) return true;
     return false;
 }
 
@@ -296,7 +297,7 @@ bool ProgressTitle(HWND h) {
     wchar_t t[128] = {}; GetWindowTextW(h, t, 128);
     std::wstring s = t;
     if (s.empty() || s.find(L'%') != std::wstring::npos) return true;
-    for (auto p : { L"Progress", L"Progresso", L"Calculating", L"Calculando", L"Preparing", L"Preparando", L"Discovering", L"Descobrindo" })
+    for (auto p : { L"Progress", L"Progresso", L"Calculating", L"Calculando", L"Preparing", L"Preparando", L"Discovering", L"Discovered", L"Descobrindo" })
         if (Starts(s, p)) return true;
     return false;
 }
@@ -400,10 +401,10 @@ std::wstring Title() {
 // ---------------------------------------------------------------------------
 // Desenho
 
-D2D1_RECT_F CloseRect() { float cy = TitleH() / 2, d = Tahoe() ? 14.f : 12.f, x = liquid::Golden() ? 9.f : 13.f; return { x, cy - d / 2, x + d, cy + d / 2 }; }
+D2D1_RECT_F CloseRect() { float cy = TitleH() / 2, d = CompactTahoe()?12.f:Tahoe() ? 14.f : 12.f, x = liquid::Golden() ? 9.f : 13.f; return { x, cy - d / 2, x + d, cy + d / 2 }; }
 D2D1_RECT_F StopRect(int i) {
     if (liquid::Golden()) { float y = TitleH() + i * ROW + 23.5f; return { W - 14 - BTN, y - BTN / 2, W - 14, y + BTN / 2 }; }
-    float y = TitleH() + i * ROW + 31; return { W - PAD - BTN, y - BTN / 2, W - PAD, y + BTN / 2 }; }
+    float y = TitleH() + i * ROW + (CompactTahoe()?24.f:31.f); return { W - PAD - BTN, y - BTN / 2, W - PAD, y + BTN / 2 }; }
 D2D1_RECT_F PauseRect(int i) { auto r = StopRect(i); return { r.left - BTN - 8, r.top, r.left - 8, r.bottom }; }
 
 bool In(const D2D1_RECT_F& r, D2D1_POINT_2F p) { return p.x >= r.left - 3 && p.x < r.right + 3 && p.y >= r.top - 3 && p.y < r.bottom + 3; }
@@ -440,11 +441,11 @@ void Paint() {
     float sc = Sc();
     float H = PanelH();
     int wpx = (int)std::lround(W * sc), hpx = (int)std::lround(H * sc);
-    bool dark = ui::Dark(), tahoe = Tahoe(), golden = liquid::Golden();
+    bool dark = ui::Dark(), tahoe = Tahoe(), golden = liquid::Golden(), compact=CompactTahoe();
     const float R = Radius();
     if (g_glass) backdrop::SetPieces(g_back, (float)wpx, (float)hpx, { { D2D1::RectF(0, 0, (float)wpx, (float)hpx), R * sc } },
                                      golden ? (dark ? D2D1::ColorF(0.17f, 0.17f, 0.17f, 0.98f) : D2D1::ColorF(1, 1, 1, 0.98f)) :  // macOS 27: janela opaca
-                                     dark ? D2D1::ColorF(0.15f, 0.15f, 0.16f, tahoe ? 0.62f : 0.84f) : D2D1::ColorF(0.95f, 0.95f, 0.96f, tahoe ? 0.55f : 0.80f), 30.f);
+                                     dark ? D2D1::ColorF(0.15f, 0.15f, 0.16f, compact ? 0.92f : tahoe ? 0.62f : 0.84f) : D2D1::ColorF(0.95f, 0.95f, 0.96f, compact ? 0.94f : tahoe ? 0.55f : 0.80f), compact?40.f:30.f);
     ID2D1DeviceContext* dc = g_glass ? backdrop::ContentBegin(g_back, wpx, hpx, sc) : nullptr;
     g_inGlass = dc != nullptr;
     if (!dc) dc = ui::GpuBegin(g_s, wpx, hpx, sc);
@@ -459,7 +460,7 @@ void Paint() {
     if (golden) {
         br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.10f));
         dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), R - 0.5f, R - 0.5f), br, 1);
-    } else if (tahoe) liquid::Rim(dc, D2D1::RectF(0, 0, W, H), R, dark);
+    } else if (tahoe) liquid::Rim(dc, D2D1::RectF(0, 0, W, H), R, dark,compact?.42f:1.f);
     else {
         br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.16f) : D2D1::ColorF(0, 0, 0, 0.14f));
         dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), R - 0.5f, R - 0.5f), br, 1);
@@ -470,7 +471,7 @@ void Paint() {
     // barra de título: fechar (vermelho), os outros dois apagados, e o título no meio
     {
         D2D1_RECT_F c = CloseRect();
-        float d = c.right - c.left, gap = tahoe ? 9.f : 8.f;
+        float d = c.right - c.left, gap = compact?8.f:tahoe ? 9.f : 8.f;
         for (int k = 0; k < 3; k++) {
             D2D1_ELLIPSE e = D2D1::Ellipse({ c.left + d / 2 + k * (d + gap), (c.top + c.bottom) / 2 }, d / 2, d / 2);
             br->SetColor(k == 0 ? semaforo::Close() : (dark ? D2D1::ColorF(1, 1, 1, 0.16f) : D2D1::ColorF(0, 0, 0, 0.13f)));
@@ -491,7 +492,7 @@ void Paint() {
         IDWriteTextFormat* tt = Trimmed(13, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
         if (tt) tt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.80f) : D2D1::ColorF(0, 0, 0, 0.75f));
-        if (!golden) DrawText(dc, Title(), tt, D2D1::RectF(90, 0, W - 90, TitleH()), br);  // macOS 27: sem título
+        if (!golden&&!compact) DrawText(dc, Title(), tt, D2D1::RectF(90, 0, W - 90, TitleH()), br);  // macOS 27: sem título
         if (tt) tt->Release();
     }
 
@@ -506,14 +507,14 @@ void Paint() {
             br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.10f) : D2D1::ColorF(0, 0, 0, 0.09f));
             dc->FillRectangle(D2D1::RectF(PAD + ICON + 12, y, W - PAD, y + 1 / std::max(1.f, Sc())), br);
         }
-        D2D1_RECT_F ic = golden ? D2D1::RectF(PAD, y + 8, PAD + ICON, y + 8 + ICON) : D2D1::RectF(PAD, y + 14, PAD + ICON, y + 14 + ICON);
+        D2D1_RECT_F ic = (golden||compact) ? D2D1::RectF(PAD, y + 8, PAD + ICON, y + 8 + ICON) : D2D1::RectF(PAD, y + 14, PAD + ICON, y + 14 + ICON);
         if (r.kind == K_DELETE) ui::DrawTrash(dc, ic, true);
         else ui::DrawFolder(dc, ic, 0);
-        float x0 = golden ? 62.f : PAD + ICON + 12, xr = (r.canPause ? PauseRect(i).left : StopRect(i).left) - 10;
+        float x0 = (golden||compact) ? 62.f : PAD + ICON + 12, xr = (r.canPause ? PauseRect(i).left : StopRect(i).left) - 10;
         br->SetColor(text);
-        DrawText(dc, r.line1, t1, golden ? D2D1::RectF(x0, y + 4, W - 14, y + 20) : D2D1::RectF(x0, y + 9, W - PAD, y + 26), br);
+        DrawText(dc, r.line1, t1, (golden||compact) ? D2D1::RectF(x0, y + 4, W - 14, y + 20) : D2D1::RectF(x0, y + 9, W - PAD, y + 26), br);
         // barra fina do Mac: trilho cinza e o azul crescendo (calculando: um pedaço indo e voltando)
-        float bh = golden ? 8.f : tahoe ? 6.f : 5.f, by = golden ? y + 23.5f - bh / 2 : y + 31 - bh / 2;
+        float bh = golden ? 8.f : tahoe ? 6.f : 5.f, by = golden ? y + 23.5f-bh/2 : compact ? y + 24.f - bh / 2 : y + 31 - bh / 2;
         D2D1_RECT_F track = D2D1::RectF(x0, by, xr, by + bh);
         br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.14f) : D2D1::ColorF(0, 0, 0, 0.10f));
         dc->FillRoundedRectangle(D2D1::RoundedRect(track, bh / 2, bh / 2), br);
@@ -525,11 +526,11 @@ void Paint() {
             float a = track.left + u * (tw - seg);
             dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(a, by, a + seg, by + bh), bh / 2, bh / 2), br);
         } else if (r.shown > 0) {
-            float wfill = std::max(bh, tw * r.shown);
+            float wfill = compact?std::clamp(tw*r.shown,0.f,tw):std::max(bh, tw * r.shown);
             dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(track.left, by, track.left + wfill, by + bh), bh / 2, bh / 2), br);
         }
         br->SetColor(gray);
-        DrawText(dc, r.line2, t2, golden ? D2D1::RectF(x0, y + 33, W - 14, y + 51) : D2D1::RectF(x0, y + 40, W - PAD, y + 56), br);
+        DrawText(dc, r.line2, t2, (golden||compact) ? D2D1::RectF(x0, y + 33, W - 14, y + 51) : D2D1::RectF(x0, y + 40, W - PAD, y + 56), br);
         // pausar/continuar e parar: círculos cinza com o desenho branco (o "xmark.circle.fill" do Mac)
         for (int b = r.canPause ? 0 : 1; b < 2; b++) {
             D2D1_RECT_F rc = b == 0 ? PauseRect(i) : StopRect(i);
@@ -670,7 +671,7 @@ void OnSnap(std::vector<WinSnap>* snap) {
                 continue;
             }
             if (it->second == 0) { ShowOriginal(s.h, false); continue; }  // já desistimos dela
-        } else if (semBlocos.count(s.h) && semBlocos[s.h] != 0) semBlocos.erase(s.h);
+        } else semBlocos.erase(s.h);
         if (s.interrupted) ShowOriginal(s.h, true);  // pergunta: responde na janela do Windows
         else HideOriginal(s.h);
         for (auto& t : s.tiles) {

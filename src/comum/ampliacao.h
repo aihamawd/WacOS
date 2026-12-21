@@ -63,6 +63,11 @@ inline void Verde(HWND h, bool over) {
 
 inline void Alternar(HWND h) {
     Verde(h, false);  // clicou no verde antes do menu aparecer: só amplia
+    static UINT space=RegisterWindowMessageW(L"WacOSSpaceZoomLocal");
+    if(HWND shell=FindWindowW(L"ShellMensagens",nullptr)){
+        DWORD_PTR accepted=0;
+        if(space&&SendMessageTimeoutW(shell,space,(WPARAM)h,0,SMTO_ABORTIFHUNG,300,&accepted)&&accepted==1)return;
+    }
     int cmd = IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE;
     SetWindowSubclass(h, Sub, SUBCLASS, 0);
     BOOL noAnim = TRUE;  // sem a animação de maximizar do Windows por baixo da nossa (piscava no fim)

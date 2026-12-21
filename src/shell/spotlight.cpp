@@ -5,6 +5,22 @@
 // o índice de arquivos próprio (indice.cpp, numa thread), uma calculadora e "Pesquisar na Web".
 // Teclas: ↑/↓ (e ←/→ nas miniaturas) escolhem, Enter abre, Ctrl+Enter mostra no Arquivos, Esc apaga/fecha.
 #include "shell.h"
+#include "wsm-icon-style-local.h"
+#include "../comum/wsm-desktop-integration.h"
+#include "tahoe-banner-material-local.h"
+#include "launchpad-categories-local.h"
+#include "chip-rail-local.h"
+#include "../comum/bidi-local.h"
+#include "app-order-local.h"
+#include "spotlight_tools.h"
+#include "spotlight_local.h"
+#include "spotlight_ocr_local.h"
+#include "spotlight_math_local.h"
+#include "spotlight_fx_local.h"
+#include "spotlight_clip_local.h"
+#include "spotlight_action_local.h"
+#include "../comum/mackeys-local.h"
+#include "../comum/iconnorm.h"
 #include <condition_variable>
 #include <deque>
 #include "../comum/simbolos.h"
@@ -24,6 +40,8 @@
 #include "../menu/context_menu.h"
 #include "../comum/vidro.h"
 #include <set>
+#include <charconv>
+#include <sstream>
 #pragma comment(lib, "winhttp.lib")
 #import "C:\\Program Files\\Common Files\\System\\ado\\msado15.dll" no_namespace rename("EOF", "AdoEOF")
 
@@ -51,7 +69,13 @@ const float GG_BAR_W = 520;
 extern int g_mode;
 void Metricas() {
     bool t = liquid::On();
-    W = t ? (g_mode == 1 ? 764.f : 640.f) : 720.f;  // Tahoe: o Apps (modo Aplicativos) é mais largo
+    W = t ? 640.f : 720.f;  // Tahoe: o Apps (modo Aplicativos) é mais largo
+    const bool tahoeApps = t && !liquid::Golden() && g_mode == 1;
+    APP_CELL_H = tahoeApps ? 102.f : 92.f;
+    APP_ICON = tahoeApps ? 72.f : 77.f;
+    APP_COLS = tahoeApps ? 5.f : 7.f;
+    APP_ICON_TOP = tahoeApps ? 6.f : 1.f;
+    APP_NAME_TOP = tahoeApps ? 82.f : 76.f;
     FIELD_H = t ? 56.f : 60.f;
     CARD_H = t ? 57.f : 66.f;
     CIRC_GAP = t ? 8.f : 12.f;
@@ -70,9 +94,14 @@ void Metricas() {
 const float LEO_ROW = 20, LEO_COL = 112;  // Leopard: linhas de 20 e a coluna das categorias
 const UINT WM_SP_FILES = WM_APP + 60, WM_SP_ICON = WM_APP + 61, WM_SP_APPS = WM_APP + 62, WM_SP_FRAME = WM_APP + 63, WM_SP_SUGG = WM_APP + 64, WM_SP_FORA = WM_APP + 65;
 const UINT_PTR T_SEARCH = 1, T_CARET = 2, T_ICONS = 3, T_REGRAB = 4, T_VOZ = 5;
+const UINT WM_SP_PROVIDER = WM_APP + 67, WM_SP_LOCAL = WM_APP + 68;
+const UINT_PTR T_PROVIDER = 8, T_VERIFY_LOCAL = 9, T_CLIP_REFRESH = 10, T_LOCAL_TIMER = 11, T_CLIP_PASTE = 12;
+const UINT WM_SP_CLIP = WM_APP + 69;
+const UINT WM_SP_GUEST = WM_APP + 71;
+const UINT_PTR T_GUEST = 17;
 const UINT WM_SP_VOZ = WM_APP + 66;  // voz.cpp: o texto falado (ditado pelo microfone do campo)
 
-enum Kind { K_APP, K_SETTING, K_DOC, K_FOLDER, K_IMAGE, K_MEDIA, K_OTHER, K_CALC, K_WEB, K_AI };  // K_AI: Perguntar à Siri (issue #39)
+enum Kind { K_APP, K_SETTING, K_DOC, K_FOLDER, K_IMAGE, K_MEDIA, K_OTHER, K_CALC, K_WEB, K_AI, K_LINK, K_COPY, K_ONLINE, K_INFO, K_GAME, K_DICT, K_ACTION, K_CLIP, K_TIMER, K_HISTORY };  // K_AI: Perguntar à Siri (issue #39)
 
 struct Result {
     Kind kind;
@@ -87,6 +116,7 @@ struct Row {  // cabeçalho (res < 0), cartão do melhor resultado, linha ou min
     RowType type = R_ROW;
     D2D1_RECT_F r{};  // posição no conteúdo (sem a rolagem)
     int sect = -1;    // cabeçalho: o Kind da seção (para o "Mostrar Mais")
+    int appCategory = -1; // invisible category boundary for app reorder
 };
 std::set<int> g_more, g_canMore;  // seções abertas por inteiro / seções que têm mais do que mostram (como no Mac)
 
@@ -233,6 +263,14 @@ double g_openAt, g_closeAt, g_lastFrame;  // ms de anim::Now (relógio de alta p
 ui::GpuSurface g_s;
 IDWriteTextFormat *g_tfField, *g_tfRow, *g_tfHead, *g_tfTitle, *g_tfSub, *g_tfCell, *g_tfChip;
 std::wstring g_query;
+std::vector<Result> g_providerRows;
+int g_providerGen = -1;
+std::atomic<bool> g_providerBusy{false};
+std::atomic<bool> g_filesBusy{false};
+std::atomic<bool> g_guestBusy{false};
+bool g_toolMode = false;
+std::wstring g_autoUrl;
+std::wstring Completion();
 bool g_selAll;                   // Ctrl+A: o próximo caractere substitui tudo
 bool g_caretOn = true;
 DWORD g_closedAt;
@@ -250,7 +288,7 @@ std::atomic<int> g_gen{ 0 };     // geração da busca de arquivos (respostas an
 // ícones: chave (app:parsing / arquivo:caminho / pagina) → pixels; bitmaps da GPU criados ao desenhar
 // small: ícone de baixa resolução (só 16/32/48 px no programa): vai num quadrado cinza, como o macOS 26 faz
 // com ícones fora do padrão; failed: o app não tem ícone (quadrado com a inicial)
-struct Icon { UINT w = 0, h = 0; std::vector<BYTE> px; ID2D1Bitmap* bmp = nullptr; bool loading = false, lowres = false, failed = false; };
+struct Icon { UINT w = 0, h = 0; std::vector<BYTE> px; ID2D1Bitmap* bmp = nullptr; bool loading = false, lowres = false, failed = false; ULONGLONG lastUse = 0; };
 std::map<std::wstring, Icon> g_icons;
 std::mutex g_iconMu;
 
@@ -712,7 +750,7 @@ struct Calc {
     }
 };
 
-bool Calculate(const std::wstring& q, std::wstring& out) {
+bool CalculateLegacy(const std::wstring& q, std::wstring& out) {
     bool op = false, digit = false;
     for (wchar_t c : q) {
         if (iswdigit(c)) digit = true;
@@ -753,17 +791,117 @@ std::wstring LikeEscape(const std::wstring& q) {
     return o;
 }
 
-void SearchFiles(int gen, std::wstring q) {
+constexpr std::wstring_view kGuestFile=L"wsmfile:";
+bool GuestFile(const std::wstring& s){return s.starts_with(kGuestFile);}
+std::string GuestHex(std::wstring_view value){
+    if(value.empty()||value.size()>4096)return {};
+    int len=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),(int)value.size(),nullptr,0,nullptr,nullptr);
+    if(len<=0||len>4096)return {};
+    std::string bytes(len,'\0');WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),(int)value.size(),bytes.data(),len,nullptr,nullptr);
+    const char* h="0123456789abcdef";std::string out;out.reserve(bytes.size()*2);
+    for(unsigned char c:bytes){if(!c)return {};out+=h[c>>4];out+=h[c&15];}return out;
+}
+std::wstring GuestUnhex(std::string_view value){
+    if(value.empty()||value.size()>8192||value.size()%2)return {};
+    auto digit=[](char c)->int{return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:-1;};
+    std::string bytes;
+    for(size_t i=0;i<value.size();i+=2){int a=digit(value[i]),b=digit(value[i+1]);if(a<0||b<0||!(a||b))return {};bytes+=char(a*16+b);}
+    int len=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),(int)bytes.size(),nullptr,0);
+    if(len<=0)return {};std::wstring out(len,L'\0');MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),(int)bytes.size(),out.data(),len);return out;
+}
+bool GuestCommand(const wchar_t* op,std::wstring_view value,std::string& output,const std::function<bool()>& cancelled={},DWORD timeout=2200){
+    if(wcscmp(op,L"search")&&wcscmp(op,L"search-personal")&&wcscmp(op,L"open")&&wcscmp(op,L"reveal"))return false;
+    const auto hex=GuestHex(value);if(hex.empty())return false;
+    wchar_t appdata[32768]{},sys[32768]{};
+    DWORD a=GetEnvironmentVariableW(L"LOCALAPPDATA",appdata,32768),b=GetSystemDirectoryW(sys,32768);
+    if(!a||a>=32768||!b||b>=32768)return false;
+    std::wstring ssh=std::wstring(sys)+L"\\OpenSSH\\ssh.exe";
+    std::wstring cfg=std::wstring(appdata)+L"\\Programs\\WSM\\runtime\\wacos-file-access\\ssh_config";
+    if(GetFileAttributesW(ssh.c_str())==INVALID_FILE_ATTRIBUTES||GetFileAttributesW(cfg.c_str())==INVALID_FILE_ATTRIBUTES)return false;
+    std::wstring cmd=L"\""+ssh+L"\" -T -F \""+cfg+L"\" -o BatchMode=yes -o ConnectTimeout=2 wsm-home \"~/Library/Application\\ Support/WSM/spotlight-v1/wsm-spotlight "+op+L" "+std::wstring(hex.begin(),hex.end())+L"\"";
+    SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE read=nullptr,write=nullptr;
+    if(!CreatePipe(&read,&write,&sa,0))return false;
+    if(!SetHandleInformation(read,HANDLE_FLAG_INHERIT,0)){CloseHandle(read);CloseHandle(write);return false;}
+    HANDLE nul=CreateFileW(L"NUL",GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,nullptr);
+    if(nul==INVALID_HANDLE_VALUE){CloseHandle(read);CloseHandle(write);return false;}
+    STARTUPINFOEXW si{};si.StartupInfo.cb=sizeof(si);si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput=nul;si.StartupInfo.hStdOutput=write;si.StartupInfo.hStdError=nul;
+    SIZE_T size=0;InitializeProcThreadAttributeList(nullptr,1,0,&size);
+    std::vector<BYTE> buffer(size);si.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
+    HANDLE handles[]={write,nul};
+    bool initialized=InitializeProcThreadAttributeList(si.lpAttributeList,1,0,&size)!=FALSE;
+    bool attrs=initialized&&UpdateProcThreadAttribute(si.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,handles,sizeof(handles),nullptr,nullptr);
+    PROCESS_INFORMATION pi{};
+    BOOL ok=attrs&&CreateProcessW(ssh.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|EXTENDED_STARTUPINFO_PRESENT,nullptr,nullptr,&si.StartupInfo,&pi);
+    if(initialized)DeleteProcThreadAttributeList(si.lpAttributeList);
+    CloseHandle(nul);CloseHandle(write);
+    if(!ok){CloseHandle(read);return false;}
+    CloseHandle(pi.hThread);bool valid=true;const auto start=GetTickCount64();
+    for(;;){
+        if((cancelled&&cancelled())||GetTickCount64()-start>timeout){valid=false;break;}
+        DWORD avail=0;
+        if(PeekNamedPipe(read,nullptr,0,nullptr,&avail,nullptr)&&avail){
+            char buf[4096];DWORD got=0;
+            if(!ReadFile(read,buf,std::min<DWORD>(avail,sizeof(buf)),&got,nullptr)||!got){valid=false;break;}
+            output.append(buf,got);if(output.size()>90000){valid=false;break;}continue;
+        }
+        if(WaitForSingleObject(pi.hProcess,10)==WAIT_OBJECT_0){
+            DWORD remaining=0;if(PeekNamedPipe(read,nullptr,0,nullptr,&remaining,nullptr)&&remaining)continue;
+            break;
+        }
+    }
+    if(!valid){TerminateProcess(pi.hProcess,1);WaitForSingleObject(pi.hProcess,250);}
+    DWORD code=1;GetExitCodeProcess(pi.hProcess,&code);CloseHandle(pi.hProcess);CloseHandle(read);
+    return valid&&code==0;
+}
+std::unique_ptr<std::vector<Result>> QueryGuest(int gen,const std::wstring& q,bool personal){
+    auto out=std::make_unique<std::vector<Result>>();
+    std::string response;
+    std::wstring status;
+    if(GuestCommand(personal?L"search-personal":L"search",q,response,[gen]{return gen!=g_gen;})){
+        std::istringstream lines(response);std::string line;std::set<std::wstring> seen;
+        while(std::getline(lines,line)&&out->size()<40){
+            if(line=="STATUS PUBLIC"){status=L"macOS personal folders are not enabled";continue;}
+            if(line=="STATUS DENIED"){status=L"macOS denied access to some personal folders";continue;}
+            if(line=="STATUS BOUNDED"){status=L"macOS search reached its scan limit";continue;}
+            if(line=="STATUS PERSONAL"){status=L"Personal folders enabled - select to disable";continue;}
+            if(line.size()<5||(line[0]!='D'&&line[0]!='F')||line[1]!=' ')continue;
+            auto space=line.find(' ',2);if(space==line.npos)continue;int score=0;
+            auto num=std::from_chars(line.data()+2,line.data()+space,score);
+            if(num.ec!=std::errc{}||num.ptr!=line.data()+space||score<1||score>100)continue;
+            auto path=GuestUnhex(std::string_view(line).substr(space+1));
+            if(!path.starts_with(L"/Users/wsm/")||!seen.insert(path).second)continue;
+            auto slash=path.find_last_of(L'/');if(slash==path.npos||slash+1==path.size())continue;
+            auto name=path.substr(slash+1);
+            out->push_back({KindOf(path,line[0]=='D'),name,std::wstring(kGuestFile)+path,L"macOS - "+path.substr(0,slash),score});
+        }
+    }
+    if(status.empty()&&personal)status=L"macOS search unavailable - select to disable";
+    if(!status.empty())out->push_back({K_INFO,L"macOS search scope",L"wsmfile:scope",status,0});
+    return out;
+}
+void SearchGuest(int gen,std::wstring q,bool personal){
+    auto out=QueryGuest(gen,q,personal);
+    if(gen==g_gen&&g_wnd&&PostMessageW(g_wnd,WM_SP_GUEST,gen,reinterpret_cast<LPARAM>(out.get())))out.release();
+}
+void MergeFileProvider(std::vector<Result>& files,std::vector<Result>& incoming,bool guest){
+    files.erase(std::remove_if(files.begin(),files.end(),[guest](const Result& r){return GuestFile(r.target)==guest;}),files.end());
+    files.insert(files.end(),std::make_move_iterator(incoming.begin()),std::make_move_iterator(incoming.end()));
+    std::stable_sort(files.begin(),files.end(),[](const Result& a,const Result& b){return a.score>b.score;});
+}
+void SearchFiles(int gen, std::wstring q,std::wstring scope=L"") {
     auto* out = new std::vector<Result>;
     if (indice::Ready()) {  // o índice próprio (indice.cpp): tudo na memória, milissegundos
         std::vector<indice::Hit> hits;
-        indice::Search(Fold(q), 60, [gen] { return gen != g_gen; }, hits);
+        indice::Search(Fold(q), 60, [gen] { return gen != g_gen; }, hits,scope);
         for (auto& h : hits) {
             if (h.name.size() > 4 && !_wcsicmp(h.name.c_str() + h.name.size() - 4, L".lnk")) continue;  // atalhos: os apps já aparecem
             out->push_back({ KindOf(h.path, h.dir), h.name, h.path, h.path.substr(0, h.path.find_last_of(L'\\')), h.score });
         }
-        if (gen != g_gen || !PostMessageW(g_wnd, WM_SP_FILES, gen, (LPARAM)out)) delete out;
-        return;
+        if (!out->empty() || gen != g_gen) {
+            if (gen != g_gen || !PostMessageW(g_wnd, WM_SP_FILES, gen, (LPARAM)out)) delete out;
+            return;
+        }
     }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // índice ainda sendo feito: o do Windows Search
     try {
@@ -773,6 +911,9 @@ void SearchFiles(int gen, std::wstring q) {
             // só pelo nome (como a lista do Spotlight); os mais usados recentemente primeiro
             std::wstring sql = L"SELECT TOP 60 System.ItemUrl, System.ItemNameDisplay FROM SystemIndex WHERE System.FileName LIKE '%" + LikeEscape(q) +
                                L"%' AND System.FileExtension <> '.lnk' ORDER BY System.DateModified DESC";
+            if (q.size()>=3 && q.size()<=100 && q.find_first_of(L"\"\'*?[]") == q.npos) {
+                sql=L"SELECT TOP 60 System.ItemUrl, System.ItemNameDisplay FROM SystemIndex WHERE (System.FileName LIKE '%"+LikeEscape(q)+L"%' OR CONTAINS(System.Search.Contents, '\""+q+L"\"')) AND System.FileExtension <> '.lnk' ORDER BY System.DateModified DESC";
+            }
             _RecordsetPtr rs;
             rs.CreateInstance(__uuidof(Recordset));
             rs->Open(sql.c_str(), _variant_t((IDispatch*)con, true), adOpenForwardOnly, adLockReadOnly, adCmdText);
@@ -785,7 +926,7 @@ void SearchFiles(int gen, std::wstring q) {
                         std::wstring p = url.substr(5);
                         for (auto& c : p) if (c == L'/') c = L'\\';
                         std::wstring low = Lower(p);
-                        if (low.find(L"\\appdata\\") == std::wstring::npos && low.find(L"\\$recycle.bin") == std::wstring::npos) {
+                        if ((scope.empty()||low.rfind(Lower(scope)+(scope.back()==L'\\'?L"":L"\\"),0)==0)&&low.find(L"\\appdata\\") == std::wstring::npos && low.find(L"\\$recycle.bin") == std::wstring::npos) {
                             DWORD at = GetFileAttributesW(p.c_str());
                             if (at != INVALID_FILE_ATTRIBUTES) {
                                 Result r;
@@ -793,7 +934,7 @@ void SearchFiles(int gen, std::wstring q) {
                                 r.kind = KindOf(p, (at & FILE_ATTRIBUTE_DIRECTORY) != 0);
                                 r.target = p;
                                 r.detail = p.substr(0, p.find_last_of(L'\\'));
-                                r.score = Score(r.name, fq);
+                                r.score = std::max(20,Score(r.name, fq));
                                 out->push_back(r);
                             }
                         }
@@ -818,6 +959,9 @@ std::wstring IconKey(const Result& r) {
     case K_CALC: return L"calc";
     case K_WEB: return L"web";
     case K_AI: return L"siri";
+    case K_CLIP:return L"clipboard";
+    case K_HISTORY:return L"history";
+    case K_LINK: case K_COPY: case K_ONLINE: case K_INFO: case K_DICT: case K_ACTION: case K_GAME: return L"tool:" + r.name;
     default: return L"file:" + r.target;
     }
 }
@@ -864,11 +1008,13 @@ void IconWorker() {
 }
 
 void RequestIcon(const Result& r, int px) {
+    if(GuestFile(r.target))return;
     std::wstring key = IconKey(r);
-    if (key == L"calc" || key == L"web") return;
+    if (key == L"calc" || key == L"web" || r.kind >= K_LINK) return;
     {
         std::lock_guard<std::mutex> l(g_iconMu);
         auto& ic = g_icons[key];
+        ic.lastUse = GetTickCount64();
         if (ic.loading || !ic.px.empty() || ic.bmp) return;
         ic.loading = true;
         g_iconQ.push_back({ r, key, px });
@@ -881,15 +1027,26 @@ void RequestIcon(const Result& r, int px) {
     g_iconCv.notify_one();
 }
 
+static std::wstring GuestIconIdentity(std::wstring target){
+    for(auto& c:target)c=towlower(c);
+    if(target.starts_with(L"wsm.app."))target=L"aumid:"+target;
+    return apps::IsWsmApp(target)?target:L"";
+}
 void LoadIcon(const Result& copy, const std::wstring& key, int px) {
     {
         Icon got;
-        bool ok = false;
+        bool ok = false, nativePhone = false;
         if (copy.kind == K_APP) {
             std::wstring exe;
             if (copy.target.size() > 4 && !_wcsicmp(copy.target.c_str() + copy.target.size() - 4, L".exe")) exe = copy.target;
             std::wstring png = apps::PackIconByName(copy.name, exe);  // ícone do Mac quando houver
-            ok = !png.empty() && ui::LoadPng(png, got.w, got.h, got.px);
+            auto id=GuestIconIdentity(copy.target);
+            if(!id.empty()){
+                auto custom=apps::CustomIcon(copy.name,id);
+                ok=!custom.empty()&&ui::LoadPng(custom,got.w,got.h,got.px);
+                if(!ok)ok=nativePhone=wsm_icon::PhoneArt(id,got.w,got.h,got.px);
+            }
+            if(!ok)ok = !png.empty() && ui::LoadPng(png, got.w, got.h, got.px);
             if (!ok) {
                 // só o ícone (sem a moldura de miniatura do Windows, que deixava o ícone minúsculo dentro de uma
                 // caixa), no tamanho grande; o que sobra em volta é cortado
@@ -933,6 +1090,10 @@ void LoadIcon(const Result& copy, const std::wstring& key, int px) {
             ok = ui::ShellImage(copy.target, px, got.w, got.h, got.px, copy.kind != K_IMAGE);
         }
         {
+            if(ok&&copy.kind==K_APP&&nativePhone){ui::Downscale(got.w,got.h,got.px,128);got.lowres=false;}
+            else if(ok&&copy.kind==K_APP&&!liquid::Leopard()){
+                if(iconnorm::Normalize(got.w,got.h,got.px,liquid::Golden()||ui::Dark(),false,128))got.lowres=false;
+            }
             std::lock_guard<std::mutex> l(g_iconMu);
             auto& ic = g_icons[key];
             ic.loading = false;
@@ -959,12 +1120,19 @@ ID2D1Bitmap* IconFor(ID2D1RenderTarget* rt, const Result& r) {
     auto it = g_icons.find(IconKey(r));
     if (it == g_icons.end()) return nullptr;
     auto& ic = it->second;
+    ic.lastUse = GetTickCount64();
     if (!ic.bmp && !ic.px.empty()) {
         double now = anim::Now();
         if (now - g_uploadFrame > 8) { g_uploadFrame = now; g_uploads = 0; }
         if (g_uploads >= 3) { if (g_wnd) PostMessageW(g_wnd, WM_SP_ICON, 0, 0); return nullptr; }  // pede outro quadro
         g_uploads++;
-        if (r.kind == K_APP) { dock::Cela(ic.w, ic.h, ic.px); std::wstring st = ui::IconStyle(); if (st != L"padrao") ui::StyleIcon(ic.w, ic.h, ic.px, st); }  // issue #45: o quadrado cinza também  // Tahoe: Escuro/Transparente/Tingido também aqui
+        if (r.kind == K_APP) {
+            auto st=ui::IconStyle();
+            UINT w=0,h=0;std::vector<BYTE> variant;
+            if(wsm_icon::AppVariant(r.name,r.target,st,w,h,variant)){
+                ui::Downscale(w,h,variant,128);ic.w=w;ic.h=h;ic.px=std::move(variant);
+            }else wsm_icon::Style(ic.w,ic.h,ic.px,st);
+        }  // issue #45: o quadrado cinza também  // Tahoe: Escuro/Transparente/Tingido também aqui
         ic.bmp = ui::Bitmap(rt, ic.w, ic.h, ic.px); ic.px.clear(); ic.px.shrink_to_fit();
     }
     return ic.bmp;
@@ -985,6 +1153,10 @@ const wchar_t* Section(Kind k) {
     case K_CALC: return Tr(L"Calculadora");
     case K_WEB: return Tr(L"Web");
     case K_AI: return L"Siri";
+    case K_GAME:return L"Games";
+    case K_DICT:return L"Dictionary";
+    case K_ACTION:return L"Actions";
+    case K_LINK: case K_COPY: case K_ONLINE: case K_INFO: return L"Quick Actions";
     default: return Tr(L"Outros");
     }
 }
@@ -1000,6 +1172,10 @@ const wchar_t* KindName(Kind k) {
     case K_CALC: return Tr(L"Calculadora");
     case K_WEB: return Tr(L"Pesquisar na Web");
     case K_AI: return L"Siri";
+    case K_GAME:return L"Playnite game";
+    case K_DICT:return L"Dictionary";
+    case K_ACTION:return L"Action";
+    case K_LINK: case K_COPY: case K_ONLINE: case K_INFO: return L"Quick Action";
     default: return Tr(L"Arquivo");
     }
 }
@@ -1009,17 +1185,53 @@ const wchar_t* KindName(Kind k) {
 std::vector<std::wstring> g_sugg;  // sugestões para g_suggFor
 std::wstring g_suggFor;
 
-std::wstring UrlEncode(const std::wstring& q) {
-    std::wstring u;
-    for (wchar_t c : q) {
-        if (c < 128 && (iswalnum(c) || c == L'-' || c == L'_' || c == L'.')) u += c;
-        else if (c == L' ') u += L'+';
-        else {
-            char b[8]; int n = WideCharToMultiByte(CP_UTF8, 0, &c, 1, b, 8, nullptr, nullptr);
-            for (int i = 0; i < n; i++) { wchar_t h[4]; swprintf_s(h, L"%%%02X", (unsigned char)b[i]); u += h; }
+std::wstring UrlEncode(const std::wstring& q) { return spottools::Encode(q); }
+
+// Explicit network lookups only. The request URL is generated by the built-in providers,
+// never from returned JSON or shell commands. A stale generation cannot update the panel.
+void FetchProvider(int gen, std::wstring url) {
+    std::wstring host, path;
+    bool dictionary = url.rfind(L"https://api.dictionaryapi.dev/api/v2/entries/en/",0)==0;
+    bool translation = url.rfind(L"https://api.mymemory.translated.net/get?q=",0)==0;
+    if (dictionary || translation) {
+        auto pos = url.find(L'/',8); host=url.substr(8,pos-8);path=url.substr(pos);
+    }
+    std::wstring answer;
+    if (!host.empty() && gen == g_gen) {
+        HINTERNET ses=WinHttpOpen(L"WacOSSpotlight/1.0",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
+        if(ses) {
+            WinHttpSetTimeouts(ses,2500,2500,3500,3500);
+            HINTERNET con=WinHttpConnect(ses,host.c_str(),INTERNET_DEFAULT_HTTPS_PORT,0);
+            HINTERNET req=con?WinHttpOpenRequest(con,L"GET",path.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE):nullptr;
+            DWORD policy=WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            if(req && WinHttpSetOption(req,WINHTTP_OPTION_REDIRECT_POLICY,&policy,sizeof(policy)) &&
+                WinHttpSendRequest(req,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0) && WinHttpReceiveResponse(req,nullptr)) {
+                DWORD code=0, n=sizeof(code);
+                if(WinHttpQueryHeaders(req,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,WINHTTP_HEADER_NAME_BY_INDEX,&code,&n,WINHTTP_NO_HEADER_INDEX)&&code==200){
+                    std::string body;char buf[4096];DWORD got=0;bool complete=false;
+                    while(gen==g_gen && body.size()<=65536){
+                        if(!WinHttpReadData(req,buf,sizeof(buf),&got))break;
+                        if(!got){complete=true;break;}body.append(buf,got);
+                    }
+                    if(complete && body.size()<=65536){
+                        int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,body.data(),(int)body.size(),nullptr,0);
+                        if(count>0){
+                            std::wstring w(count,0);MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,body.data(),(int)body.size(),w.data(),count);
+                            if(dictionary)answer=spottools::Field(w,L"definition");
+                            else if(spottools::Status200(w))answer=spottools::Field(w,L"translatedText");
+                        }
+                    }
+                }
+            }
+            if(req)WinHttpCloseHandle(req);if(con)WinHttpCloseHandle(con);WinHttpCloseHandle(ses);
         }
     }
-    return u;
+    auto* rows=new std::vector<Result>;
+    if(!answer.empty()&&answer.size()<=4096&&answer.find(L'\0')==answer.npos)
+        rows->push_back({K_COPY,answer,answer,dictionary?L"Free Dictionary API - Enter to copy":L"MyMemory translation - Enter to copy"});
+    else rows->push_back({K_INFO,L"No online result. Try the browser option below.",L"",L"Service unavailable or no match"});
+    g_providerBusy=false;
+    if(gen!=g_gen||!g_wnd||!PostMessageW(g_wnd,WM_SP_PROVIDER,gen,(LPARAM)rows))delete rows;
 }
 
 // ["consulta",["s1","s2",...],...]: pega as strings do segundo item
@@ -1077,6 +1289,30 @@ void FetchSuggestions(int gen, std::wstring q) {
     if (gen != g_gen || !g_wnd || !PostMessageW(g_wnd, WM_SP_SUGG, gen, (LPARAM)out)) delete out;
 }
 
+void WarmLocal(bool ocr) {
+    bool idle=false;
+    if(spotlocal::Due()&&spotlocal::catalogBusy.compare_exchange_strong(idle,true))std::thread([]{SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);try{spotlocal::LoadCatalog();spotfx::LoadCached();}catch(...){}spotlocal::catalogBusy=false;if(g_wnd)PostMessageW(g_wnd,WM_SP_LOCAL,0,0);}).detach();
+    idle=false;
+    if(ocr&&GetTickCount64()-spotocr::last.load()>15000&&spotocr::busy.compare_exchange_strong(idle,true))std::thread([]{SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);spotocr::Build();if(g_wnd)PostMessageW(g_wnd,WM_SP_LOCAL,1,0);}).detach();
+}
+spotclip::Snapshot g_clipboard;
+std::atomic<bool> g_clipBusy{false};
+unsigned g_clipGeneration=0;
+bool g_clipRequested=false;
+std::wstring g_actionParam,g_quickAssign,g_folderScope;
+std::vector<std::wstring> g_actionHistory,g_searchHistory;
+bool g_showHistory=false;
+std::wstring g_kindScope;
+std::map<std::wstring,int> g_actionUse;
+ULONGLONG g_timerDeadline=0;
+HWND g_pasteTarget=nullptr;
+DWORD g_pasteSequence=0;
+void RequestClipboard(){
+ if(g_clipRequested)return;if(g_clipBusy.exchange(true)){SetTimer(g_wnd,T_CLIP_REFRESH,250,nullptr);return;}
+ g_clipRequested=true;auto gen=++g_clipGeneration;g_clipboard.status=L"Loading clipboard history...";
+ std::thread([gen]{auto* data=new spotclip::Snapshot;try{winrt::init_apartment(winrt::apartment_type::multi_threaded);*data=spotclip::Read();winrt::uninit_apartment();}catch(...){data->status=L"Clipboard history unavailable.";}g_clipBusy=false;if(!g_wnd||!PostMessageW(g_wnd,WM_SP_CLIP,gen,(LPARAM)data))delete data;}).detach();
+}
+void ClearClipboardView(){++g_clipGeneration;g_clipRequested=false;g_clipboard={};}
 int g_mode;  // Tahoe: 0 tudo, 1 aplicativos, 2 arquivos, 3 ações (círculos ao lado da cápsula)
 bool ModeAllows(int k);
 
@@ -1097,10 +1333,21 @@ void ModeChanged() {
 }
 bool g_appsList;     // apps em lista em vez de grade (botão ⋯)
 std::vector<D2D1_RECT_F> g_chipR;
+D2D1_RECT_F g_chipRail{},g_chipLeft{},g_chipRight{};
+float g_chipOffset=0,g_chipNow=0,g_chipLimit=0,g_chipDownX=0,g_chipDownOffset=0;
+int g_chipPressed=-1;
+bool g_chipDrag=false,g_chipDown=false;
+bool InChipRect(D2D1_POINT_2F p,D2D1_RECT_F r){return r.right>r.left&&r.bottom>r.top&&p.x>=r.left&&p.x<r.right&&p.y>=r.top&&p.y<r.bottom;}
+int ChipAt(D2D1_POINT_2F p){for(int i=0;i<(int)g_chipR.size();i++)if(InChipRect(p,g_chipR[i]))return i;return -1;}
+void CancelChipDrag(){
+    bool had=g_chipDown;g_chipDown=g_chipDrag=false;g_chipPressed=-1;
+    if(had&&GetCapture()==g_wnd)ReleaseCapture();
+}
+void ResetChipRail(){CancelChipDrag();g_chipOffset=g_chipNow=g_chipLimit=0;g_chipRail=g_chipLeft=g_chipRight={};g_chipR.clear();}
 D2D1_RECT_F g_moreR{};
 D2D1_RECT_F g_micR{};  // o microfone do campo (o clique: ditar a busca)
 
-bool ModePanel() { return liquid::On() && g_mode >= 1 && g_mode <= 3; }
+bool ModePanel() { return liquid::On() && g_mode >= 1 && g_mode <= 4; }
 std::vector<std::wstring> Chips() {
     std::vector<std::wstring> v;
     if (!liquid::On()) return v;
@@ -1108,13 +1355,22 @@ std::vector<std::wstring> Chips() {
     else if (g_mode == 2 || (g_mode == 0 && liquid::Golden())) v = { Tr(L"Documentos"), Tr(L"Pastas"), Tr(L"Imagens"), Tr(L"Músicas e Filmes"), Tr(L"Outros") };
     return v;
 }
-bool HasChips() { return (ModePanel() && g_mode != 3) || (liquid::Golden() && g_mode == 0 && !g_query.empty()); }
+bool HasChips() { if (g_toolMode) return false; return (ModePanel() && g_mode != 3 && g_mode != 4) || (liquid::Golden() && g_mode == 0 && !g_query.empty()); }
 // macOS 27: com fichas, a lista começa 6 abaixo delas (fichas de 26 com o centro a 33 do alto do painel)
 float ListTop() { if (liquid::Leopard()) return FIELD_H + 1; return liquid::Golden() && HasChips() ? FIELD_H + GG_GAP + 52 : FIELD_H + 1 + GG_GAP + (HasChips() ? CHIPS_H : 0); }
-bool ChipAllows(Kind k, const std::wstring& name) {
+bool ChipAllows(Kind k, const std::wstring& name,const std::wstring& parsing=L"") {
+    if(!g_kindScope.empty()){
+        auto ext=Lower(std::filesystem::path(name).extension().wstring());
+        if(g_kindScope==L"pdf")return k==K_DOC&&ext==L".pdf";
+        if(g_kindScope==L"word")return k==K_DOC&&(ext==L".doc"||ext==L".docx"||ext==L".rtf");
+        if(g_kindScope==L"excel")return k==K_DOC&&(ext==L".xls"||ext==L".xlsx"||ext==L".csv");
+        if(g_kindScope==L"image")return k==K_IMAGE;
+        if(g_kindScope==L"folder")return k==K_FOLDER;
+        if(g_kindScope==L"document")return k==K_DOC;
+    }
     bool ggAll = liquid::Golden() && g_mode == 0;  // macOS 27: as fichas também no Spotlight comum
     if (!g_chip || (!ModePanel() && !ggAll)) return true;
-    if (g_mode == 1) return k != K_APP || launchpad::Category(name) == g_chip;
+    if (g_mode == 1) return k != K_APP || launchpad::Category(name,parsing) == g_chip;
     if (g_mode == 2 || ggAll) {
         static const Kind kinds[] = { K_OTHER, K_DOC, K_FOLDER, K_IMAGE, K_MEDIA, K_OTHER };
         return g_chip < 6 && k == kinds[g_chip];
@@ -1195,9 +1451,16 @@ double g_editAt;
 int g_press = -1;           // célula pressionada (índice em g_rows)
 bool g_pressWasSel;         // já era a escolhida: soltar sem arrastar abre (o segundo clique)
 bool g_dragging;
+bool g_deferredAppsRefresh=false;
+bool Arrangable(const Row& row){return row.type==R_APP&&row.res>=0&&row.res<(int)g_res.size()&&row.sect!=7;}
+void ClearAppPress(){
+    g_press=-1;g_dragging=false;
+    if(g_wnd){KillTimer(g_wnd,6);if(GetCapture()==g_wnd)ReleaseCapture();}
+}
+
 D2D1_POINT_2F g_downPt, g_dragPt;
 std::map<std::wstring, D2D1_POINT_2F> g_cellAt;  // onde cada app está desenhado: desliza até o lugar novo
-const UINT_PTR T_HOLD = 5;
+const UINT_PTR T_HOLD = 6;
 // Arrastar um resultado (arquivo, pasta, app com .exe) para fora, como no Mac: soltar copia (ou cria atalho).
 int g_fpress = -1;          // linha de arquivo pressionada
 bool g_fileDrag;            // o arrasto do shell está em curso (não fecha ao perder o foco)
@@ -1220,35 +1483,74 @@ std::wstring JoinBar(const std::vector<std::wstring>& v) {
 }
 bool CanArrange() { return g_mode == 1 && !g_appsList && g_chip == 0 && Fold(g_query).empty(); }
 
+struct LocalAction{const wchar_t* id,*title,*words,*detail;};
+const LocalAction LOCAL_ACTIONS[]={
+ {L"note",L"New Quick Note",L"create note quick notes qn",L"Notes - open Quick Note"},
+ {L"timer",L"Start Timer",L"timer countdown start timer tm",L"Enter duration in Spotlight"},
+ {L"timerclock",L"Open Timer in Clock",L"clock timer settings",L"Clock - timer tab"},
+ {L"canceltimer",L"Cancel Spotlight Timer",L"stop cancel countdown",L"Cancel the active Spotlight timer"},
+ {L"stopwatch",L"Open Stopwatch",L"stopwatch chronometer sw",L"Clock - stopwatch"},
+ {L"alarm",L"Open Alarms",L"alarm set alarm wake up",L"Clock - alarms"},
+ {L"calendar",L"Open Calendar",L"calendar event appointment schedule",L"Calendar - manage events"},
+ {L"reminders",L"Open Reminders",L"reminder task todo",L"Reminders - manage tasks"},
+ {L"clipboard",L"Clipboard History",L"clipboard paste history clip",L"Search history inside Spotlight"},
+ {L"mute",L"Toggle Mute",L"mute unmute sound audio silence",L"System audio - toggle mute"},
+ {L"volup",L"Volume Up",L"increase volume louder sound",L"System audio - increase volume"},
+ {L"voldown",L"Volume Down",L"decrease volume quieter sound",L"System audio - decrease volume"},
+ {L"wifi",L"Wi-Fi Settings",L"wifi wireless network",L"System Settings - Wi-Fi"},
+ {L"bluetooth",L"Bluetooth Settings",L"bluetooth pairing",L"System Settings - Bluetooth"}
+};
+std::vector<Result> ActionResults(const std::wstring& q,bool all){
+ std::vector<Result> out;
+ for(auto& a:LOCAL_ACTIONS){if(std::wstring(a.id)==L"canceltimer"&&!g_timerDeadline)continue;
+ auto key=shell::Setting((L"spotlight_quick_"+std::wstring(a.id)).c_str(),L"");int score=q.empty()?1:std::max(Score(a.title,q),Score(a.words,q));if(all&&!key.empty()&&Lower(key)==q)score=1000;
+ if((all||score>=50)&&(q.empty()||score)){std::wstring detail=a.detail;if(!key.empty())detail+=L" | "+key;out.push_back({K_ACTION,a.title,a.id,detail,score+std::min(20,g_actionUse[a.id])});}}
+    if(g_timerDeadline&&q.empty())out.insert(out.begin(),{K_INFO,L"Timer running: "+spotact::DurationText((int)((g_timerDeadline>GetTickCount64()?g_timerDeadline-GetTickCount64():0)+999)/1000),L"",L"Use Cancel Spotlight Timer to stop",100});
+ if(q.rfind(L"start timer ",0)==0){int seconds=spotact::Duration(q.substr(12));if(seconds)out.insert(out.begin(),{K_TIMER,L"Start timer for "+spotact::DurationText(seconds),std::to_wstring(seconds),L"Enter to start",2000});}
+ std::stable_sort(out.begin(),out.end(),[](const Result& a,const Result& b){return a.score>b.score;});
+ return out;
+}
 void BuildMode() {
     if (g_mode == 1) {
         std::vector<Result> v;
         {
             std::lock_guard<std::mutex> l(g_mu);
             for (auto& a : g_apps)  // sem os tirados à mão e, com launchpad_sem_sistema, sem as ferramentas do Windows
-                if (ChipAllows(K_APP, a.name) && !launchpad::Escondido(a.name, a.parsing)) v.push_back({ K_APP, a.name, a.parsing, L"", a.use });
+                if (ChipAllows(K_APP, a.name,a.parsing) && !launchpad::Escondido(a.name, a.parsing)) v.push_back({ K_APP, a.name, a.parsing, L"", a.use });
         }
-        std::sort(v.begin(), v.end(), [](const Result& a, const Result& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0; });
-        auto ord = SplitBar(shell::Setting(L"apps_ordem", L""));  // a ordem arrastada; quem não está nela vai para o fim
-        if (!ord.empty()) {
-            std::map<std::wstring, int> rank;
-            for (int k = 0; k < (int)ord.size(); k++) rank.emplace(ord[k], k);
-            auto rk = [&](const Result& r) { auto it = rank.find(r.name); return it == rank.end() ? 1 << 30 : it->second; };
-            std::stable_sort(v.begin(), v.end(), [&](const Result& a, const Result& b) { return rk(a) < rk(b); });
+        const bool grouped=shell::Setting(L"apps_sort_local",L"category")!=L"name";
+        auto ord=SplitBar(shell::Setting(L"apps_ordem",L""));
+        std::map<std::wstring,int> rank,category;
+        for(int k=0;k<(int)ord.size();k++)rank.emplace(ord[k],k);
+        for(const auto& r:v)category.emplace(r.target,launchpad::Category(r.name,r.target));
+        auto cat=[&](const Result& r){return category.at(r.target);};
+        auto rk=[&](const Result& r){auto it=rank.find(r.name);return it==rank.end()?1<<30:it->second;};
+        std::stable_sort(v.begin(),v.end(),[&](const Result& a,const Result& b){
+            if(grouped&&cat(a)!=cat(b))return cat(a)<cat(b);
+            if(rk(a)!=rk(b))return rk(a)<rk(b);
+            int name=_wcsicmp(a.name.c_str(),b.name.c_str());return name?name<0:a.target<b.target;
+        });
+        // Keep the familiar frequently used row, but never promote utilities or helpers.
+        if(liquid::On()&&!g_appsList&&g_chip==0&&v.size()>(liquid::Golden()?14:10)){
+            std::vector<Result> top;
+            for(const auto& r:v)if(!grouped||lpcat::Primary(cat(r)))top.push_back(r);
+            std::stable_sort(top.begin(),top.end(),[](const Result& a,const Result& b){return a.score>b.score;});
+            const int count=liquid::Golden()?7:5;
+            if((int)top.size()>=count){
+                if(!liquid::Golden())g_rows.push_back({TrPick(L"Sugestões",L"Suggestions"),-1,R_HEAD});
+                for(int k=0;k<count;k++){g_res.push_back(top[k]);Row row{L"",(int)g_res.size()-1,R_APP};row.sect=7;g_rows.push_back(row);}
+            }
         }
-        // macOS 27 (Apps.png): a primeira fileira são os 7 apps mais usados, separada do resto por uma linha fina
-        if (liquid::Golden() && !g_appsList && g_chip == 0 && v.size() > 14) {
-            std::vector<Result> top = v;
-            std::stable_sort(top.begin(), top.end(), [](const Result& a, const Result& b) { return a.score > b.score; });
-            for (int k = 0; k < 7; k++) { g_res.push_back(top[k]); Row s{ L"", (int)g_res.size() - 1, R_APP }; s.sect = 7; g_rows.push_back(s); }
-        }
-        bool firstAfter = true;
-        for (auto& r : v) {
+        // Category order is independent of the visible section layout.
+        // All Apps remains one continuous grid; a selected filter may show its title.
+        if(g_chip>0&&!v.empty())g_rows.push_back({launchpad::CategoryName(g_chip),-1,R_HEAD});
+        bool firstAfter=true;
+        for(auto& r:v){
             g_res.push_back(r);
-            Row a{ L"", (int)g_res.size() - 1, g_appsList ? R_ROW : R_APP };
-            if (firstAfter && !g_rows.empty() && g_rows.back().sect == 7) a.sect = 8;  // a primeira depois da linha
-            firstAfter = false;
-            g_rows.push_back(a);
+            Row row{L"",(int)g_res.size()-1,g_appsList?R_ROW:R_APP};
+            row.appCategory=grouped?cat(r):-1;
+            if(firstAfter&&!g_rows.empty()&&g_rows.back().sect==7)row.sect=8;
+            firstAfter=false;g_rows.push_back(row);
         }
     } else if (g_mode == 2) {
         // lidos do disco no máximo a cada 5 s (trocar de filtro e voltar não relê)
@@ -1264,6 +1566,8 @@ void BuildMode() {
         if (!v.empty()) g_rows.push_back({ Tr(L"Recentes"), -1, R_HEAD });
         for (auto& r : v) { g_res.push_back(r); g_rows.push_back({ L"", (int)g_res.size() - 1, R_ROW }); }
     } else if (g_mode == 3) {
+        g_rows.push_back({ L"Quick Actions", -1, R_HEAD });
+        for(auto& a:ActionResults(L"",true)){g_res.push_back(a);g_rows.push_back({L"",(int)g_res.size()-1,R_ROW});}
         g_rows.push_back({ Tr(L"Sugestões"), -1, R_HEAD });
         for (auto& pg : SETTINGS) { g_res.push_back({ K_SETTING, Tr(pg.name), pg.id, L"", 0 }); g_rows.push_back({ L"", (int)g_res.size() - 1, R_ROW }); }
     }
@@ -1273,14 +1577,65 @@ void BuildMode() {
 }
 
 void Rebuild() {
+    if(g_press>=0||g_dragging)ClearAppPress();
+    g_cellAt.clear();
+    if(!CanArrange())g_edit=false;
+    g_deferredAppsRefresh=false;
     g_res.clear();
     g_rows.clear();
     g_canMore.clear();
     g_sel = -1;
     g_scroll = 0;
+    g_toolMode = false;
+    auto addLocal=[&](Result r){g_res.push_back(std::move(r));g_rows.push_back({L"",(int)g_res.size()-1,R_ROW});};
+    if(g_mode==4){
+        g_toolMode=true;
+        for(auto& item:g_clipboard.items)if(spotclip::Matches(item,g_query))addLocal({K_CLIP,item.preview,item.id,item.kind+L" | Enter: paste | Ctrl+Enter: copy"});
+        if(g_rows.empty())addLocal({K_INFO,g_clipboard.status.empty()?L"No matching clipboard items":g_clipboard.status,L"",L"Windows clipboard history"});
+        if(!g_rows.empty())g_sel=0;return;
+    }
+    if(g_showHistory&&g_query.empty()&&g_mode!=4){
+        g_toolMode=true;
+        for(auto& id:g_actionHistory)for(auto& a:LOCAL_ACTIONS)if(id==a.id){addLocal({K_ACTION,a.title,a.id,L"Recent action"});break;}
+        for(auto& q:g_searchHistory)addLocal({K_HISTORY,q,q,L"Recent search"});
+        if(g_rows.empty())addLocal({K_INFO,L"No recent executed searches or actions",L"",L"Session history"});g_sel=0;return;
+    }
+    if(!g_quickAssign.empty()){
+        g_toolMode=true;addLocal({K_INFO,L"Assign quick key: "+g_query,L"",L"1-5 letters/digits; Enter saves, blank clears, Esc cancels"});g_sel=0;return;
+    }
+    if(g_query.rfind(L"/",0)==0&&g_mode!=4){
+        g_toolMode=true;auto q=Lower(g_query.substr(1));for(auto kind:{L"pdf",L"word",L"excel",L"image",L"folder",L"document"})if(std::wstring(kind).find(q)!=std::wstring::npos)addLocal({K_INFO,L"Search "+std::wstring(kind)+L" files",L"scope:"+std::wstring(kind),L"Enter to apply file kind"});if(g_rows.empty())addLocal({K_INFO,L"No matching file kind",L"",L"Try /pdf, /image, /word"});g_sel=0;return;
+    }
+    if(!g_actionParam.empty()){
+        g_toolMode=true;int secs=spotact::Duration(g_query);
+        addLocal({secs?K_TIMER:K_INFO,secs?L"Start timer for "+spotact::DurationText(secs):L"Duration (e.g. 5 min or 1h 30m)",secs?std::to_wstring(secs):L"",g_timerDeadline?L"Replaces active timer on Enter":L"Enter to start; Esc to cancel"});g_sel=0;return;
+    }
+    std::vector<spottools::Action> actions;
+    auto natural=spotlocal::NaturalTranslation(g_query);
+    auto localTranslation=(g_mode==0||g_mode==3)?spotlocal::LocalTranslation(g_query):L"";
+    if(!localTranslation.empty())actions.push_back({spottools::Type::Copy,localTranslation,localTranslation,L"Arabic WordNet - offline lexical translations"});
+    spotfx::Request fx{};bool currency=(g_mode==0||g_mode==3)&&spotfx::Parse(g_query,fx);
+    if(currency){std::wstring n,d;if(spotfx::Result(fx,n,d))actions.push_back({spottools::Type::Copy,n,n,d});else actions.push_back({spottools::Type::Info,spotfx::busy||spotfx::Needs()?L"Fetching daily exchange rates...":L"Exchange rates unavailable",L"",L"ExchangeRate-API"});actions.push_back({spottools::Type::Link,L"Rates By ExchangeRate-API",L"https://www.exchangerate-api.com",L"Source and update frequency"});}
+    bool parsed=currency||!localTranslation.empty();
+    if(!parsed){auto input=natural.empty()?g_query:natural;bool candidate=spottools::Parse(input,actions);parsed=candidate&&(g_mode==3||!std::all_of(actions.begin(),actions.end(),[](auto& a){return a.type==spottools::Type::Info;}));}
+    if ((g_mode==0||g_mode==3) && parsed) {
+        g_toolMode=true;
+        if(!liquid::Golden())g_rows.push_back({L"Quick Actions",-1,R_HEAD});
+        auto add=[&](const Result& r){g_res.push_back(r);g_rows.push_back({L"",(int)g_res.size()-1,R_ROW});};
+        if(g_providerGen==g_gen)for(auto& r:g_providerRows)add(r);
+        for(auto& a:actions){
+            Kind k=a.type==spottools::Type::Browser?K_WEB:a.type==spottools::Type::Link?K_LINK:a.type==spottools::Type::Copy?K_COPY:a.type==spottools::Type::Online?K_ONLINE:K_INFO;
+            // While fetching or after a result, keep the browser fallback but not the duplicate fetch row.
+            if(k==K_ONLINE&&g_providerGen==g_gen&&!g_providerRows.empty())continue;
+            add({k,a.name,a.target,a.detail});
+        }
+        for(int i=0;i<(int)g_rows.size();i++)if(g_rows[i].res>=0){g_sel=i;break;}
+        return;
+    }
     std::wstring q = Fold(g_query);
     while (!q.empty() && q.back() == L' ') q.pop_back();
     if (q.empty()) {
+        if(!g_folderScope.empty()||!g_kindScope.empty()){addLocal({K_INFO,L"Type to search within the selected scope",L"",L"Esc removes scope"});g_sel=0;return;}
         if (ModePanel()) BuildMode();
         else if (liquid::Golden() && g_mode == 0) {
             // macOS 27 (vídeo do MacVince, 5:56): com o campo vazio, a lista mostra os modos com os atalhos à direita
@@ -1288,7 +1643,7 @@ void Rebuild() {
         }
         return;
     }
-    std::vector<Result> appsR, setR;
+    std::vector<Result> appsR, setR, gameR;
     {
         std::lock_guard<std::mutex> l(g_mu);
         for (auto& a : g_apps) {
@@ -1298,7 +1653,7 @@ void Rebuild() {
                 while (pos != std::wstring::npos && pos > 0 && a.words[pos - 1] != L' ') pos = a.words.find(q, pos + 1);
                 if (pos != std::wstring::npos) s = 95;
             }
-            if (!s || !ChipAllows(K_APP, a.name)) continue;
+            if (!s || !ChipAllows(K_APP, a.name,a.parsing)) continue;
             if (s == 80) s = 90;  // começo de uma palavra do nome ("chr" em "Google Chrome") vale quase o começo do nome
             appsR.push_back({ K_APP, a.name, a.parsing, L"", s + LearnedBonus(a, q) + DockBonus(a) });
         }
@@ -1326,19 +1681,24 @@ void Rebuild() {
     auto byScore = [](const Result& a, const Result& b) { return a.score > b.score || (a.score == b.score && a.name.size() < b.name.size()); };
     std::stable_sort(appsR.begin(), appsR.end(), byScore);
     std::stable_sort(setR.begin(), setR.end(), byScore);
+    if(g_mode==0 && q.size()>=2){auto gameQ=q;if(gameQ.rfind(L"pn ",0)==0)gameQ=spottools::Trim(gameQ.substr(3));
+        for(auto& g:spotlocal::Games()){int score=Score(g.name,gameQ);if(!score&&gameQ==spotlocal::Acronym(g.name))score=80;if(score>=40)gameR.push_back({K_GAME,g.name,L"playnite://playnite/start/"+g.id,L"Playnite game",score});}
+        std::stable_sort(gameR.begin(),gameR.end(),byScore);}
+    if(g_mode==0||g_mode==3){auto ar=ActionResults(q,g_mode==3);if(!ar.empty()&&(ar.front().kind==K_TIMER||ar.front().score>=1000)){g_toolMode=true;for(auto& a:ar)addLocal(a);g_sel=0;return;}}
+    std::wstring definition=g_mode==0?spotlocal::Definition(g_query):L"";
     // melhor resultado: a conta; senão o app/ajuste/arquivo de maior nota (o app ganha no empate)
     std::vector<std::pair<const wchar_t*, std::vector<Result>>> groups;
     Result top{ K_OTHER };
     bool hasTop = false;
-    if (Calculate(g_query, g_calc)) { top = { K_CALC, g_calc, g_calc, g_query }; hasTop = true; }
+    if (spotmath::Calculate(g_query, g_calc)) { top = { K_CALC, g_calc, g_calc, g_query }; hasTop = true; }
     else {
         // como no Mac, apps vêm antes de ajustes e arquivos com a mesma nota (e mesmo um pouco menor)
         const Result* best = nullptr;
         int bestScore = 0;
-        const int bonus[] = { 25, 5, 0 };  // app ganha de pasta/arquivo com nota parecida (antes: uma pasta "Chrome" passava na frente do Google Chrome)
+        const int bonus[] = { 25, 5, 0, 10 };  // app ganha de pasta/arquivo com nota parecida (antes: uma pasta "Chrome" passava na frente do Google Chrome)
         int k = 0;
-        for (auto* v : { &appsR, &setR, &g_files }) {
-            if (!v->empty() && (*v)[0].score + bonus[k] > bestScore) { best = &(*v)[0]; bestScore = best->score + bonus[k]; }
+        for (auto* v : { &appsR, &setR, &g_files, &gameR }) {
+            for(auto& candidate:*v){if(!ModeAllows(candidate.kind)||!ChipAllows(candidate.kind,candidate.name,candidate.target))continue;if(candidate.score+bonus[k]>bestScore){best=&candidate;bestScore=candidate.score+bonus[k];}break;}
             k++;
         }
         if (best && best->score >= 50) { top = *best; hasTop = true; }
@@ -1348,31 +1708,29 @@ void Rebuild() {
         if (!ModeAllows(k)) return;
         if (g_more.count(k)) max = 200;
         for (auto& r : v) {
-            if (r.kind != k || !ChipAllows(r.kind, r.name)) continue;
+            if (r.kind != k || !ChipAllows(r.kind, r.name,r.target)) continue;
+            if(!g_folderScope.empty()&&(&v==&g_files)&&Lower(r.target).rfind(Lower(g_folderScope)+(g_folderScope.back()==L'\\'?L"":L"\\"),0)!=0)continue;
             if (hasTop && r.kind == top.kind && r.target == top.target) continue;
             if (o.size() >= max) { g_canMore.insert(k); break; }
             o.push_back(r);
         }
         if (!o.empty()) groups.push_back({ Section(k), o });
     };
-    if (hasTop && (!ModeAllows(top.kind) || !ChipAllows(top.kind, top.name))) hasTop = false;  // Tahoe: modo escolhido num círculo
+    if (hasTop && (!ModeAllows(top.kind) || !ChipAllows(top.kind, top.name,top.target))) hasTop = false;
+    if(!definition.empty()&&(!hasTop||top.score<100)&&top.kind!=K_CALC){top={K_DICT,spottools::Trim(g_query),definition,L"WordNet / Arabic WordNet - Dictionary",100};hasTop=true;}  // Tahoe: modo escolhido num círculo
     if (hasTop) groups.push_back({ Tr(L"Melhor Resultado"), { top } });
     take(appsR, K_APP, 5);
     take(setR, K_SETTING, 5);
-    for (Kind k : { K_DOC, K_FOLDER, K_IMAGE, K_MEDIA, K_OTHER }) take(g_files, k, k == K_IMAGE ? 14 : 4);  // imagens: duas fileiras
+    if(g_mode==0){std::vector<Result> games;for(auto& r:gameR){if(hasTop&&r.target==top.target)continue;games.push_back(r);if(games.size()>=6)break;}if(!games.empty())groups.push_back({L"Games",games});}
+    if(!definition.empty()&&(!hasTop||top.kind!=K_DICT))groups.push_back({L"Dictionary",{{K_DICT,spottools::Trim(g_query),definition,L"WordNet / Arabic WordNet - Dictionary"}}});
+    if(g_mode==0||g_mode==3){auto local=ActionResults(q,g_mode==3);if(!local.empty()){if(local.size()>8&&g_mode==0)local.resize(8);groups.push_back({L"Actions",local});}}
+    for (Kind k : { K_DOC, K_FOLDER, K_IMAGE, K_MEDIA, K_OTHER }) take(g_files, k, k == K_IMAGE ? 14 : 4);
+    if((g_mode==0||g_mode==2)&&g_folderScope.empty())for(auto& r:g_files)if(r.kind==K_INFO&&r.target==L"wsmfile:scope")groups.push_back({L"macOS", {r}});  // imagens: duas fileiras
+    if(g_mode==0 && q.size()>=3){std::vector<Result> images;for(auto& path:spotocr::Search(g_query)){auto p=path.wstring();if(std::any_of(g_files.begin(),g_files.end(),[&](auto& r){return !_wcsicmp(r.target.c_str(),p.c_str());}))continue;images.push_back({K_IMAGE,path.filename().wstring(),p,L"Text in image (local OCR)",35});}if(!images.empty())groups.push_back({L"Text in Images",images});}
     if (g_mode == 0) {
-        std::vector<Result> web{ { K_WEB, Tr(L"Pesquisar no Google por “") + g_query + L"”", g_query } };
-        std::wstring fq = Fold(g_query);
-        if (Fold(g_suggFor) == fq || (!g_suggFor.empty() && fq.rfind(Fold(g_suggFor), 0) == 0)) {
-            for (auto& sg : g_sugg) {
-                if (Fold(sg) == fq) continue;
-                if (fq.size() > Fold(g_suggFor).size() && Fold(sg).rfind(fq, 0) != 0) continue;  // sugestão antiga que não serve mais
-                web.push_back({ K_WEB, sg, sg });
-                if (web.size() >= 5) break;
-            }
-        }
+        std::vector<Result> web{{K_WEB,L"Search Web: "+g_query,g_query,L"Default browser search"},{K_LINK,L"Search App Store: "+g_query,L"ms-windows-store://search/?query="+spottools::Encode(g_query),L"Microsoft Store"}};
         if (siri::Pronta()) groups.push_back({ L"Siri", { { K_AI, Tr(L"Perguntar à Siri: “") + g_query + L"”", g_query } } });
-        groups.push_back({ Tr(L"Sugestões do Google"), web });
+        groups.push_back({ L"Search", web });
     }
     // macOS 27 Golden Gate: uma lista só, sem cabeçalhos, sem o cartão do melhor resultado e sem miniaturas (cada
     // resultado numa linha de 63,5 com o nome e, embaixo, o tipo e o lugar em cinza)
@@ -1432,6 +1790,11 @@ float Layout() {
         }
         if (inTiles) { y += TILE + TILE_GAP; inTiles = false; }
         float h = row.type == R_MODE ? 47.f : row.type == R_HEAD ? HEAD_H : row.type == R_CARD ? CARD_H : liquid::Golden() ? CARD_H : ROW_H;
+        if(row.res>=0 && g_res[row.res].kind==K_CLIP)h=std::max(h,58.f);
+        else if(row.res>=0 && g_res[row.res].kind==K_DICT)
+            h=std::clamp(76.f+20.f*std::ceil(g_res[row.res].target.size()/48.f),106.f,220.f);
+        else if(row.res>=0 && g_res[row.res].kind==K_COPY && g_res[row.res].name.size()>40)
+            h=std::min(200.f,std::max(h,60.f+20.f*std::ceil(g_res[row.res].name.size()/45.f)));
         row.r = D2D1::RectF(PAD, y, W - PAD, y + h);
         y += h + (row.type == R_CARD ? 4 : 0);
     }
@@ -1442,7 +1805,12 @@ float Layout() {
 
 float ListHeight() { return Layout(); }
 
-float PanelH() { return g_rows.empty() && !HasChips() ? FIELD_H : ListTop() + std::min(MAX_LIST_H - (ListTop() - FIELD_H - 1), ListHeight()); }
+float g_maxPanelH = 0;  // max DIP height that keeps a clean margin above the Dock
+float PanelH() {
+    float cap = g_maxPanelH > FIELD_H + 1.f ? std::min(WIN_H, g_maxPanelH) : WIN_H;
+    float maxList = std::max(0.f, cap - ListTop());
+    return g_rows.empty() && !HasChips() ? FIELD_H : ListTop() + std::min(maxList, ListHeight());
+}
 
 float Sc() { return ui::Scale(g_wnd); }
 
@@ -1463,13 +1831,36 @@ Pal Colors() {
 
 void Text(ID2D1RenderTarget* rt, const std::wstring& s, IDWriteTextFormat* tf, D2D1_RECT_F r, ID2D1SolidColorBrush* br, D2D1_COLOR_F c) {
     br->SetColor(c);
-    rt->DrawTextW(s.c_str(), (UINT32)s.size(), tf, r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    bidi::Draw(ui::dw,rt,s,tf,r,br,D2D1_DRAW_TEXT_OPTIONS_CLIP,true);
 }
 
+// The input buffer stays in logical Unicode order. Draw RTL queries as one
+// shaped layout and use DirectWrite's actual end-caret position.
+void RtlQuery(ID2D1RenderTarget* rt,IDWriteTextFormat* tf,D2D1_RECT_F r,ID2D1SolidColorBrush* br,D2D1_COLOR_F color,D2D1_COLOR_F selection,D2D1_COLOR_F caret){
+    if(!tf||r.right<=r.left||r.bottom<=r.top)return;
+    IDWriteTextLayout* l=nullptr;
+    if(FAILED(ui::dw->CreateTextLayout(g_query.c_str(),(UINT32)g_query.size(),tf,r.right-r.left,r.bottom-r.top,&l))||!l)return;
+    bidi::Apply(l,g_query);
+    l->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    rt->PushAxisAlignedClip(r,D2D1_ANTIALIAS_MODE_ALIASED);
+    if(g_selAll){
+        UINT32 n=0;l->HitTestTextRange(0,(UINT32)g_query.size(),0,0,nullptr,0,&n);
+        if(n&&n<=g_query.size()+1){std::vector<DWRITE_HIT_TEST_METRICS> spans(n);if(SUCCEEDED(l->HitTestTextRange(0,(UINT32)g_query.size(),0,0,spans.data(),n,&n))){
+            br->SetColor(selection);for(UINT32 i=0;i<n;++i){auto& x=spans[i];rt->FillRectangle({r.left+x.left,r.top+x.top,r.left+x.left+x.width,r.top+x.top+x.height},br);}
+        }}
+    }
+    br->SetColor(color);rt->DrawTextLayout({r.left,r.top},l,br,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    if(g_caretOn&&!g_selAll){FLOAT x=0,y=0;DWRITE_HIT_TEST_METRICS m{};
+        if(SUCCEEDED(l->HitTestTextPosition((UINT32)g_query.size(),FALSE,&x,&y,&m))){
+            br->SetColor(caret);rt->FillRectangle({r.left+x,r.top+m.top+2,r.left+x+1.5f,r.top+m.top+m.height-2},br);
+        }}
+    rt->PopAxisAlignedClip();l->Release();
+}
 // nome com o trecho digitado em negrito ("zoom preços"), como no Mac
 void NameText(ID2D1RenderTarget* rt, const std::wstring& s, IDWriteTextFormat* tf, D2D1_RECT_F r, ID2D1SolidColorBrush* br, D2D1_COLOR_F c) {
     IDWriteTextLayout* lay = nullptr;
     if (FAILED(ui::dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), tf, r.right - r.left, r.bottom - r.top, &lay))) return;
+    bidi::Apply(lay,s,false,true);
     std::wstring q = Fold(g_query);
     while (!q.empty() && q.back() == L' ') q.pop_back();
     size_t at = q.empty() ? std::wstring::npos : Fold(s).find(q);
@@ -1480,17 +1871,22 @@ void NameText(ID2D1RenderTarget* rt, const std::wstring& s, IDWriteTextFormat* t
 }
 
 void DrawIcon(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Result& r, D2D1_RECT_F box, const Pal& p) {
+    if(GuestFile(r.target)&&r.kind!=K_INFO){
+        if(r.kind==K_FOLDER)ui::DrawFolder(dc,box,0);
+        else{br->SetColor(p.text2);simbolo::Draw(dc,r.kind==K_IMAGE?L"photo":r.kind==K_MEDIA?L"film":L"doc",box,br);}
+        return;
+    }
     if (r.kind == K_AI) {  // a Siri: o símbolo do Apple Intelligence em roxo
         br->SetColor(D2D1::ColorF(0.62f, 0.38f, 1.f));
         float k = (box.right - box.left) * 0.12f;
         simbolo::Draw(dc, L"apple.intelligence", D2D1::RectF(box.left + k, box.top + k, box.right - k, box.bottom - k), br);
         return;
     }
-    if (r.kind == K_CALC || r.kind == K_WEB) {
+    if (r.kind == K_CALC || r.kind == K_WEB || r.kind >= K_LINK) {
         br->SetColor(p.text2);
         float k = (box.right - box.left) * 0.12f;
         D2D1_RECT_F in{ box.left + k, box.top + k, box.right - k, box.bottom - k };
-        if (!simbolo::Draw(dc, r.kind == K_WEB ? L"globe" : L"plus.magnifyingglass", in, br))
+        if (!simbolo::Draw(dc, r.kind==K_CLIP?L"clipboard":r.kind==K_TIMER?L"timer":r.kind==K_DICT?L"book.closed":r.kind==K_ACTION?L"bolt":r.kind==K_GAME?L"gamecontroller":(r.kind == K_WEB || r.kind == K_LINK || r.kind == K_ONLINE) ? L"globe" : L"plus.magnifyingglass", in, br))
             dc->DrawEllipse(D2D1::Ellipse({ (in.left + in.right) / 2, (in.top + in.bottom) / 2 }, (in.right - in.left) / 2, (in.bottom - in.top) / 2), br);
         return;
     }
@@ -1552,6 +1948,7 @@ std::wstring Accessory(const Result& r) {
     case K_SETTING: return EhWin(r.target) ? NomeWin() : Tr(L"Ajustes do Sistema");
     case K_WEB: return L"\x2197";
     case K_AI: return L"";
+    case K_CLIP: case K_TIMER: case K_HISTORY: case K_ACTION: case K_DICT: case K_GAME: case K_LINK: case K_COPY: case K_ONLINE: case K_INFO: return r.detail;
     case K_CALC: return Tr(L"Calculadora");
     default: {
         size_t s = r.detail.find_last_of(L'\\');
@@ -1607,12 +2004,13 @@ float CapEnd(float pw) {
     float e = anim::Spring(Since(), 0.20f, 0.64f);  // recua ~50% em 70 ms, passa um pouco em ~170 ms e assenta em ~400
     return W - (W - pw) * e;
 }
-const wchar_t* ModeName(int m) { return m == 1 ? Tr(L"Aplicativos") : m == 2 ? Tr(L"Arquivos") : m == 3 ? Tr(L"Ações") : liquid::Golden() ? Tr(L"Pesquisar ou Perguntar") : Tr(L"Busca do Spotlight"); }
-const wchar_t* ModeSymbol(int m) { return m == 1 ? L"square.grid.2x2" : m == 2 ? L"folder" : m == 3 ? L"slider.horizontal.3" : L"magnifyingglass"; }
+const wchar_t* ModeName(int m) { return m == 1 ? Tr(L"Aplicativos") : m == 2 ? Tr(L"Arquivos") : m == 3 ? Tr(L"Ações") : m==4?L"Search Clipboard":liquid::Golden() ? Tr(L"Pesquisar ou Perguntar") : Tr(L"Busca do Spotlight"); }
+const wchar_t* ModeSymbol(int m) { return m == 1 ? L"square.grid.2x2" : m == 2 ? L"folder" : m == 3 ? L"slider.horizontal.3" : m==4?L"clipboard":L"magnifyingglass"; }
 bool ModeAllows(int k) {
     if (g_mode == 1) return k == K_APP || k == K_CALC;
     if (g_mode == 2) return k == K_DOC || k == K_FOLDER || k == K_IMAGE || k == K_MEDIA || k == K_OTHER;
-    if (g_mode == 3) return k == K_SETTING;
+    if (g_mode == 3) return k == K_SETTING||k==K_ACTION||k==K_TIMER;
+    if (g_mode == 4) return k==K_CLIP;
     return true;
 }
 
@@ -1669,6 +2067,8 @@ void PaintLeopard() {
     dc->DrawEllipse(D2D1::Ellipse({ f.left + 12, my - 1 }, 4, 4), br, 1.5f);
     dc->DrawLine({ f.left + 15, my + 2 }, { f.left + 18, my + 5 }, br, 1.8f);
     D2D1_RECT_F tr = D2D1::RectF(f.left + 24, f.top, f.right - 8, f.bottom);
+    if(bidi::Rtl(g_query))RtlQuery(dc,tfN,tr,br,D2D1::ColorF(0,0,0,.9f),D2D1::ColorF(.36f,.60f,.95f,.35f),D2D1::ColorF(0,0,0,.9f));
+    else {
     float tw = ui::TextWidth(tfN, g_query);
     if (g_selAll && !g_query.empty()) {
         br->SetColor(D2D1::ColorF(0.36f, 0.60f, 0.95f, 0.35f));
@@ -1677,6 +2077,7 @@ void PaintLeopard() {
     br->SetColor(D2D1::ColorF(0, 0, 0, 0.9f));
     dc->DrawTextW(g_query.c_str(), (UINT32)g_query.size(), tfN, tr, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     if (g_caretOn && !g_selAll) dc->FillRectangle(D2D1::RectF(tr.left + tw + 0.5f, f.top + 4, tr.left + tw + 1.5f, f.bottom - 4), br);
+    }
     // a lista
     if (H > FIELD_H + 2) {
         float top = ListTop();
@@ -1760,6 +2161,7 @@ void Paint() {
     }
     // borda do vidro: 1 px claro por dentro (escuro) / escuro (claro)
     const float R = SpotR(H);
+    const bool bannerMaterial=liquid::On()&&!liquid::Golden();
     const float mt = MorphT(), pw = liquid::On() ? std::max(PillW(), std::min(W, g_pill)) : W;
     const bool compact = liquid::On() && mt < 0.995f;  // cápsula + círculos (ou no meio da passagem para o painel)
     const float ca = 1 - mt, cdx = pw - PillW();     // círculos: somem e deslizam com a borda da cápsula
@@ -1785,7 +2187,8 @@ void Paint() {
                 g->Release();
             }
             if (fac) fac->Release();
-        } else liquid::Rim(dc, D2D1::RectF(0, 0, capEnd, H), std::min(SpotR(H), H / 2), dark, 0.8f);
+        } else if(bannerMaterial) tahoeBannerMaterial::Border(dc,br,D2D1::RectF(0,0,capEnd,H),std::min(SpotR(H),H/2),tahoeBannerMaterial::LineAlpha(dark));
+        else liquid::Rim(dc, D2D1::RectF(0, 0, capEnd, H), std::min(SpotR(H), H / 2), dark, 0.8f);
         if (ca > 0.01f) dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), ca * ca), nullptr);
         for (int i = 0; i < 4 && ca > 0.01f; i++) {
             float e = CircE(i);
@@ -1797,7 +2200,8 @@ void Paint() {
                 // o brilho dos cantos só acende no círculo sob o ponteiro, vindo do lado dele (guia, seção 29.1)
                 bool hov = g_spHover.x >= c.left && g_spHover.x < c.right && g_spHover.y >= c.top && g_spHover.y < c.bottom;
                 float lpx = g_spLuz.x >= 0 ? g_spLuz.x : g_spHover.x, lpy = g_spLuz.y >= 0 ? g_spLuz.y : g_spHover.y;
-                liquid::Rim(dc, c, cr, dark, 0.8f, hov ? 1.f : 0.f, hov ? std::clamp((lpx - c.left) / (c.right - c.left), 0.f, 1.f) : -1, hov ? std::clamp((lpy - c.top) / (c.bottom - c.top), 0.f, 1.f) : -1);
+                if(bannerMaterial) tahoeBannerMaterial::Border(dc,br,c,cr,tahoeBannerMaterial::LineAlpha(dark));
+                else liquid::Rim(dc, c, cr, dark, 0.8f, hov ? 1.f : 0.f, hov ? std::clamp((lpx - c.left) / (c.right - c.left), 0.f, 1.f) : -1, hov ? std::clamp((lpy - c.top) / (c.bottom - c.top), 0.f, 1.f) : -1);
             }
             static const wchar_t* sym[4] = { L"square.grid.2x2", L"folder", L"slider.horizontal.3", L"rectangle.on.rectangle" };
             br->SetColor(D2D1::ColorF(p.text2.r, p.text2.g, p.text2.b, p.text2.a * std::clamp((e - 0.55f) / 0.4f, 0.f, 1.f)));  // o símbolo aparece quando o círculo se solta
@@ -1806,7 +2210,7 @@ void Paint() {
         }
         if (ca > 0.01f) dc->PopLayer();
     } else if (liquid::On()) {
-        if ((!backdrop::Liquid() || backdrop::Real()) && !liquid::Golden()) liquid::Rim(dc, D2D1::RectF(0, 0, W, H), R, ui::Dark());  // vidro real em peças: o contorno é nosso (Golden Gate: cada peça tem o seu)
+        if(bannerMaterial) tahoeBannerMaterial::Border(dc,br,D2D1::RectF(0,0,W,H),R,tahoeBannerMaterial::LineAlpha(ui::Dark()));
     } else {
     br->SetColor(ui::Dark() ? D2D1::ColorF(1, 1, 1, 0.14f) : D2D1::ColorF(0, 0, 0, 0.10f));
     dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), R - 0.5f, R - 0.5f), br, 1);
@@ -1839,6 +2243,16 @@ void Paint() {
     if (!gg) simbolo::Draw(dc, ModeSymbol(g_mode), D2D1::RectF(20, FIELD_H / 2 - 12, 44, FIELD_H / 2 + 12), br);
     else if (g_query.empty() && g_mode != 0) simbolo::Draw(dc, ModeSymbol(g_mode), D2D1::RectF(13.5f, FIELD_H / 2 - 12, 37.5f, FIELD_H / 2 + 12), br);
     D2D1_RECT_F field = gg ? D2D1::RectF(g_query.empty() && g_mode != 0 ? 58.f : 20.f, 0, fpw - 38, FIELD_H) : D2D1::RectF(56, 0, fpw - 20, FIELD_H);
+    const bool tahoeSearch=liquid::On()&&!gg&&g_mode==0&&!g_toolMode;
+    const Result* fieldApp=nullptr;
+    if(tahoeSearch&&!g_query.empty()&&g_sel>=0&&g_sel<(int)g_rows.size()){
+        int i=g_rows[g_sel].res;
+        if(i>=0&&i<(int)g_res.size()&&g_res[i].kind==K_APP)fieldApp=&g_res[i];
+    }
+    if(fieldApp){
+        field.right-=42;
+        DrawIcon(dc,br,*fieldApp,D2D1::RectF(fpw-50,FIELD_H/2-15,fpw-20,FIELD_H/2+15),p);
+    }
     static IDWriteTextFormat* tfFieldGG = ui::Format(22, DWRITE_FONT_WEIGHT_NORMAL);
     IDWriteTextFormat* const tfF = gg && tfFieldGG ? tfFieldGG : g_tfField;
     g_micR = {};
@@ -1871,29 +2285,45 @@ void Paint() {
         dc->DrawLine({ mx - 4, my + 10.5f }, { mx + 4, my + 10.5f }, br, 1.6f);
     }
     if (g_query.empty()) {
-        Text(dc, ModeName(g_mode), tfF, field, br, pf.place);
-        if (g_mode >= 1 && g_mode <= 3 && !gg) {  // o atalho do modo, à direita (o "⌘1" do Mac; aqui Ctrl+1); macOS 27: sem
+        Text(dc,!g_quickAssign.empty()?L"Assign quick key":!g_actionParam.empty()?L"Timer duration":!g_folderScope.empty()?L"Search selected folder":!g_kindScope.empty()?L"Search "+g_kindScope+L" files":std::wstring(ModeName(g_mode)), tfF, field, br, pf.place);
+        if(tahoeSearch&&g_caretOn&&!g_selAll){
+            br->SetColor(p.text2);dc->FillRectangle(D2D1::RectF(field.left-2,FIELD_H/2-14,field.left-.5f,FIELD_H/2+14),br);
+        }
+        if (g_mode >= 1 && g_mode <= 4 && !gg) {  // o atalho do modo, à direita (o "⌘1" do Mac; aqui Ctrl+1); macOS 27: sem
             static IDWriteTextFormat* tfKey = ui::Format(13, DWRITE_FONT_WEIGHT_MEDIUM, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
-            wchar_t k[16]; swprintf_s(k, L"Ctrl %d", g_mode);
+            wchar_t k[16]; swprintf_s(k, L"\u2318%d", g_mode);
             float right = gg ? fpw - 56 : (ModePanel() && g_mode == 1) ? W - 60 : fpw - 20;  // Golden Gate: a 38 da borda (o desenho vai 18 para a direita)
             if (tfKey) Text(dc, k, tfKey, D2D1::RectF(right - 90, 0, right, FIELD_H), br, pf.place);
         }
+    } else if(bidi::Rtl(g_query)){
+        RtlQuery(dc,tfF,field,br,pf.text,D2D1::ColorF(p.sel.r,p.sel.g,p.sel.b,.45f),p.sel);
     } else {
         float tw = ui::TextWidth(tfF, g_query);
         if (g_selAll) {  // tudo selecionado (Ctrl+A / ao reabrir)
             br->SetColor(D2D1::ColorF(p.sel.r, p.sel.g, p.sel.b, 0.45f));
             dc->FillRectangle(D2D1::RectF(field.left - 1, FIELD_H / 2 - 17, field.left + tw + 1, FIELD_H / 2 + 17), br);
         }
+        auto candidate=Completion();
+        bool openHint=!g_selAll&&g_mode!=4&&!g_toolMode&&g_sel>=0&&g_sel<(int)g_rows.size()&&g_rows[g_sel].res>=0;
+        if(openHint){const auto& result=g_res[g_rows[g_sel].res];openHint=(result.kind==K_APP||result.kind==K_GAME||result.kind==K_FOLDER||result.kind==K_DOC||result.kind==K_IMAGE||result.kind==K_MEDIA)&&(Lower(result.name)==Lower(g_query)||candidate==result.name);}
+        float hintAt=field.left+ui::TextWidth(tfF,candidate.empty()?g_query:candidate)+7;
+        if(openHint&&hintAt+63<field.right){
+            auto pill=D2D1::RectF(tahoeSearch?hintAt-3:field.left-5,FIELD_H/2-16,hintAt+57,FIELD_H/2+16);
+            br->SetColor(D2D1::ColorF(1,1,1,(gg||ui::Dark())?.12f:.55f));dc->FillRoundedRectangle(D2D1::RoundedRect(pill,9,9),br);
+            static IDWriteTextFormat* hintFmt=ui::Format(12,DWRITE_FONT_WEIGHT_NORMAL);
+            if(hintFmt)Text(dc,L"— Open",hintFmt,D2D1::RectF(hintAt,0,hintAt+56,FIELD_H),br,pf.place);
+        }
         Text(dc, g_query, tfF, field, br, pf.text);
         // completa o melhor resultado em cinza ("saf" → "ari"), como no Mac
         bool completou = false;
-        if (!g_selAll && g_sel >= 0 && g_rows[g_sel].res >= 0) {
-            const Result& r = g_res[g_rows[g_sel].res];
-            if (r.kind != K_WEB && r.kind != K_CALC && r.kind != K_AI && Lower(r.name).rfind(Lower(g_query), 0) == 0 && r.name.size() > g_query.size()) {
-                Text(dc, r.name.substr(g_query.size()), tfF, D2D1::RectF(field.left + tw, 0, field.right, FIELD_H), br, pf.place);
-                completou = true;
-            }
-            else if (r.kind == K_CALC) Text(dc, L" = " + r.name, tfF, D2D1::RectF(field.left + tw, 0, field.right, FIELD_H), br, pf.place);
+        auto completion=Completion();
+        if(!completion.empty()){
+            Text(dc,completion.substr(g_query.size()),tfF,D2D1::RectF(field.left+tw,0,field.right,FIELD_H),br,openHint?pf.text2:pf.place);
+            completou=true;
+        }
+        else if(!g_selAll && g_sel>=0 && g_sel<(int)g_rows.size() && g_rows[g_sel].res>=0){
+            const auto& r=g_res[g_rows[g_sel].res];
+            if(r.kind==K_CALC || (g_toolMode && r.kind==K_COPY && r.name.size()<40)) Text(dc,L" = "+r.name,tfF,D2D1::RectF(field.left+tw,0,field.right,FIELD_H),br,pf.place);
         }
         // com o resto do nome completado em cinza o Mac não mostra a barrinha do cursor entre o digitado e o cinza (ela
         // cortava o nome: "nvi|DIA App", 22/11/2026)
@@ -1939,19 +2369,50 @@ void Paint() {
             IDWriteTextFormat* tfC = gg && tfChipGG ? tfChipGG : g_tfChip;
             if (tfC) tfC->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             if (gg) x = 20;  // macOS 27: fichas de 26 com texto de 15, a 20 da borda do painel
-            for (int i = 0; i < (int)chips.size(); i++) {
-                float tw = ui::TextWidth(tfC, chips[i]), ch = gg ? 13.f : 12.f;
-                D2D1_RECT_F c = D2D1::RectF(x, cy - ch, x + tw + (gg ? 24 : 26), cy + ch);  // pílulas de 24 de altura (guia, seção 39)
-                if (c.right > W - PAD) break;
-                bool on = g_chip == i + 1;
-                br->SetColor(on ? D2D1::ColorF(p.sel.r, p.sel.g, p.sel.b, 0.85f) : dark ? D2D1::ColorF(1, 1, 1, 0.07f) : D2D1::ColorF(1, 1, 1, 0.38f));
-                dc->FillRoundedRectangle(D2D1::RoundedRect(c, ch, ch), br);
-                if (!on) liquid::Rim(dc, c, ch, dark, 0.6f);
-                Text(dc, chips[i], tfC, c, br, on ? D2D1::ColorF(1, 1, 1, 1) : gg ? p.text : p.text2);
-                g_chipR.push_back(c);
-                x = c.right + 8;
+            const bool appChips=g_mode==1;
+            float ch=gg?13.f:12.f;
+            g_chipRail=g_chipLeft=g_chipRight={};
+            std::vector<float> widths; widths.reserve(chips.size());
+            for(auto& label:chips)widths.push_back(ui::TextWidth(tfC,label)+(gg?24.f:26.f));
+            auto rail=chiprail::Build(widths,x,W-PAD,8,22,appChips?g_chipNow:0.f);
+            if(appChips){
+                g_chipLimit=rail.maxOffset;g_chipOffset=chiprail::Clamp(g_chipOffset,g_chipLimit);g_chipNow=rail.offset;
+                g_chipRail=D2D1::RectF(rail.left,cy-ch-2,rail.right,cy+ch+2);
+                if(rail.overflow){
+                    g_chipLeft=D2D1::RectF(x,cy-ch,rail.left,cy+ch);
+                    g_chipRight=D2D1::RectF(rail.right,cy-ch,W-PAD,cy+ch);
+                }
+                dc->PushAxisAlignedClip(g_chipRail,D2D1_ANTIALIAS_MODE_ALIASED);
             }
-        }
+            for(int i=0;i<(int)chips.size();i++){
+                auto span=appChips?rail.chips[i]:chiprail::Span{x,x+widths[i]};
+                D2D1_RECT_F c=D2D1::RectF(span.left,cy-ch,span.right,cy+ch);
+                if(!appChips&&c.right>W-PAD)break;
+                if(appChips){
+                    auto hit=chiprail::Visible(span,rail);
+                    g_chipR.push_back(D2D1::RectF(hit.left,c.top,hit.right,c.bottom));
+                    if(hit.right<=hit.left)continue;
+                }else g_chipR.push_back(c);
+                bool on=g_chip==i+1;
+                br->SetColor(on?D2D1::ColorF(p.sel.r,p.sel.g,p.sel.b,.85f):dark?D2D1::ColorF(1,1,1,.07f):D2D1::ColorF(1,1,1,.38f));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(c,ch,ch),br);
+                if(!on)liquid::Rim(dc,c,ch,dark,.6f);
+                Text(dc,chips[i],tfC,c,br,on?D2D1::ColorF(1,1,1,1):gg?p.text:p.text2);
+                x=c.right+8;
+            }
+            if(appChips){
+                dc->PopAxisAlignedClip();
+                auto arrow=[&](D2D1_RECT_F r,int dir,bool enabled){
+                    if(r.right<=r.left)return;
+                    auto color=p.text2;color.a*=enabled?.95f:.25f;br->SetColor(color);
+                    float cx=(r.left+r.right)*.5f;
+                    dc->DrawLine({cx-dir*2.5f,cy-4},{cx+dir*1.5f,cy},br,1.5f);
+                    dc->DrawLine({cx+dir*1.5f,cy},{cx-dir*2.5f,cy+4},br,1.5f);
+                };
+                arrow(g_chipLeft,-1,g_chipNow>.5f);arrow(g_chipRight,1,g_chipNow<g_chipLimit-.5f);
+            }
+        }else{g_chipR.clear();g_chipRail=g_chipLeft=g_chipRight={};}
+
         dc->PushAxisAlignedClip(D2D1::RectF(0, listTop, W, H - 1), D2D1_ANTIALIAS_MODE_ALIASED);
         // macOS 27: o que rola some esmaecendo nos 26 de cima da lista (antes cortava seco, colado nas fichas)
         ID2D1LinearGradientBrush* edgeMask = nullptr;
@@ -1985,7 +2446,7 @@ void Paint() {
                 br->SetColor(p.text);
                 simbolo::Draw(dc, syms[row.sect], D2D1::RectF(ix - 12, cy - 11, ix + 12, cy + 11), br);
                 Text(dc, Tr(names[row.sect]), tfM, D2D1::RectF(r.left + 58, r.top, r.right - 90, r.bottom), br, p.text);
-                wchar_t k[16]; swprintf_s(k, L"Ctrl %d", row.sect + 1);
+                wchar_t k[16]; swprintf_s(k, L"\u2318%d", row.sect + 1);
                 if (tfK) Text(dc, k, tfK, D2D1::RectF(r.right - 140, r.top, r.right - 28, r.bottom), br, p.text2);
                 continue;
             }
@@ -2003,14 +2464,28 @@ void Paint() {
                 if (gg && row.sect == 8) {  // macOS 27: a linha fina entre os mais usados e o resto
                     br->SetColor(D2D1::ColorF(1, 1, 1, 0.24f));
                     dc->FillRectangle(D2D1::RectF(18.5f, r.top - 8, W - 18.5f, r.top - 7), br);
+                } else if (liquid::On() && !gg && row.sect == 8) {
+                    br->SetColor(ui::Dark()?D2D1::ColorF(1,1,1,.13f):D2D1::ColorF(0,0,0,.10f));
+                    dc->FillRectangle(D2D1::RectF(PAD + 8, r.top - 10, W - PAD - 8, r.top - 9), br);
                 }
                 if (g_dragging && i == g_press) continue;  // o arrastado vai por cima, no ponteiro
-                if (auto it = g_cellAt.find(res.target); it != g_cellAt.end())  // deslizando até o lugar novo
+                if (auto it = g_cellAt.find(res.target); row.sect!=7 && it != g_cellAt.end())  // deslizando até o lugar novo
                     r = D2D1::RectF(it->second.x, it->second.y + oy, it->second.x + (row.r.right - row.r.left), it->second.y + oy + (row.r.bottom - row.r.top));
-                bool edit = g_edit && CanArrange();
-                if (s && !edit && (!gg || g_keyNav)) { br->SetColor(p.hi); dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 6, r.top + 4, r.right - 6, r.bottom - 4), 16, 16), br); }
+                bool edit = g_edit && CanArrange() && row.sect!=7;
                 float cx = (r.left + r.right) / 2;
                 D2D1_RECT_F ir = D2D1::RectF(cx - APP_ICON / 2, r.top + APP_ICON_TOP, cx + APP_ICON / 2, r.top + APP_ICON_TOP + APP_ICON);
+                if (s && !edit && (!gg || g_keyNav)) {
+                    if (liquid::On() && !gg && g_mode == 1) {
+                        // Tahoe: selection follows the icon, not the entire grid cell.
+                        // Keep the label and adjacent cells outside the highlight.
+                        auto hl = D2D1::RectF(ir.left - 3.f, ir.top - 3.f, ir.right + 3.f, ir.bottom + 3.f);
+                        br->SetColor(ui::Dark()?D2D1::ColorF(1,1,1,.14f):D2D1::ColorF(0,0,0,.10f));
+                        dc->FillRoundedRectangle(D2D1::RoundedRect(hl,18.f,18.f),br);
+                    } else {
+                        br->SetColor(p.hi);
+                        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 6, r.top + 4, r.right - 6, r.bottom - 4),16,16),br);
+                    }
+                }
                 D2D1_MATRIX_3X2_F base; dc->GetTransform(&base);
                 if (edit) {  // balança uns 2 graus, cada um no seu ritmo, como no Launchpad
                     float tt = (float)((anim::Now() - g_editAt) / 1000.0);
@@ -2068,12 +2543,44 @@ void Paint() {
             if (card) {  // cartão do melhor resultado: fundo claro e borda fina
                 float cr = liquid::On() ? 20.f : 14.f;
                 br->SetColor(s ? p.hi : p.card);
-                dc->FillRoundedRectangle(D2D1::RoundedRect(r, cr, cr), br);
-                if (liquid::On()) liquid::Rim(dc, r, cr, ui::Dark(), 0.7f);
+                if(!tahoeSearch||s)dc->FillRoundedRectangle(D2D1::RoundedRect(r, cr, cr), br);
+                if (liquid::On()) {if(!tahoeSearch)liquid::Rim(dc, r, cr, ui::Dark(), 0.7f);}
                 else {
                 br->SetColor(p.sep);
                 dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), 13.5f, 13.5f), br, 1);
                 }
+            }
+            if(res.kind==K_CLIP){
+                float cy=(r.top+r.bottom)/2;
+                DrawIcon(dc,br,res,D2D1::RectF(r.left+14,cy-14,r.left+42,cy+14),p);
+                Text(dc,res.name,g_tfTitle,D2D1::RectF(r.left+54,r.top+3,r.right-58,r.top+29),br,p.text);
+                static IDWriteTextFormat* clipSub=ui::Format(12,DWRITE_FONT_WEIGHT_NORMAL);
+                if(clipSub)Text(dc,res.detail,clipSub,D2D1::RectF(r.left+54,r.top+29,r.right-58,r.bottom-3),br,p.text2);
+                br->SetColor(p.text2);simbolo::Draw(dc,L"doc.on.doc",D2D1::RectF(r.right-42,cy-10,r.right-22,cy+10),br);
+                continue;
+            }
+            if(res.kind==K_DICT){
+                DrawIcon(dc,br,res,D2D1::RectF(r.left+12,r.top+12,r.left+42,r.top+42),p);
+                Text(dc,res.name,g_tfTitle,D2D1::RectF(r.left+50,r.top+4,r.right-12,r.top+30),br,p.text);
+                static IDWriteTextFormat* dictFormat=ui::Format(15,DWRITE_FONT_WEIGHT_NORMAL);
+                IDWriteTextLayout* lay=nullptr;
+                if(dictFormat&&SUCCEEDED(ui::dw->CreateTextLayout(res.target.c_str(),(UINT32)res.target.size(),dictFormat,r.right-r.left-66,r.bottom-r.top-58,&lay))){
+                    lay->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);lay->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                    br->SetColor(p.text);dc->DrawTextLayout(D2D1::Point2F(r.left+50,r.top+34),lay,br,D2D1_DRAW_TEXT_OPTIONS_CLIP);lay->Release();}
+                Text(dc,L"Dictionary - Enter to copy",g_tfSub,D2D1::RectF(r.left+50,r.bottom-23,r.right-12,r.bottom-3),br,p.text2);continue;
+            }
+            if(res.kind==K_COPY && res.name.size()>40){
+                float cy=(r.top+r.bottom)/2;
+                DrawIcon(dc,br,res,D2D1::RectF(r.left+10,cy-14,r.left+38,cy+14),p);
+                static IDWriteTextFormat* wrapped=ui::Format(16,DWRITE_FONT_WEIGHT_NORMAL);
+                IDWriteTextLayout* lay=nullptr;
+                if(SUCCEEDED(ui::dw->CreateTextLayout(res.name.c_str(),(UINT32)res.name.size(),wrapped,r.right-r.left-64,r.bottom-r.top-30,&lay))){
+                    lay->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    lay->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                    br->SetColor(p.text);dc->DrawTextLayout(D2D1::Point2F(r.left+48,r.top+6),lay,br,D2D1_DRAW_TEXT_OPTIONS_CLIP);lay->Release();
+                }
+                Text(dc,res.detail,g_tfSub,D2D1::RectF(r.left+48,r.bottom-24,r.right-10,r.bottom-4),br,p.text2);
+                continue;
             }
             if (gg && !card) {  // macOS 27: ícone de 36 a 30 da borda, nome de 17 a 80 e o tipo · lugar em cinza de 15 embaixo
                 static IDWriteTextFormat* tfT = ui::Format(17, DWRITE_FONT_WEIGHT_NORMAL);
@@ -2102,12 +2609,27 @@ void Paint() {
             float accW = acc.empty() ? 0 : std::min(200.f, ui::TextWidth(g_tfSub, acc) + 4);
             float tx = r.left + (card ? 12 + ic + 14 : 8 + ic + 10);
             std::wstring name = res.kind == K_CALC ? res.detail + L" = " + res.name : res.name;
-            NameText(dc, name, card ? g_tfTitle : g_tfRow, D2D1::RectF(tx, r.top, r.right - accW - 16, r.bottom), br, p.text);
-            if (!acc.empty()) Text(dc, acc, g_tfSub, D2D1::RectF(r.right - accW - 12, r.top, r.right - 12, r.bottom), br, p.text2);
+            if(tahoeSearch&&card&&res.kind==K_APP){
+                NameText(dc,name,g_tfTitle,D2D1::RectF(tx,r.top+4,r.right-16,r.top+32),br,p.text);
+                static IDWriteTextFormat* appSub=ui::Format(12.5f,DWRITE_FONT_WEIGHT_NORMAL);
+                Text(dc,Tr(L"Aplicativo"),appSub,D2D1::RectF(tx,r.top+30,r.right-16,r.bottom-4),br,p.text2);
+            }else{
+                NameText(dc, name, card ? g_tfTitle : g_tfRow, D2D1::RectF(tx, r.top, r.right - accW - 16, r.bottom), br, p.text);
+                if (!acc.empty()) Text(dc, acc, g_tfSub, D2D1::RectF(r.right - accW - 12, r.top, r.right - 12, r.bottom), br, p.text2);
+            }
         }
         if (g_dragging && g_press >= 0 && g_press < (int)g_rows.size() && g_rows[g_press].res >= 0) {  // o app arrastado, no ponteiro
             float k = APP_ICON * 1.12f;
             DrawIcon(dc, br, g_res[g_rows[g_press].res], D2D1::RectF(g_dragPt.x - k / 2, g_dragPt.y - k / 2, g_dragPt.x + k / 2, g_dragPt.y + k / 2), p);
+        }
+        if(tahoeSearch){
+            const float view=H-listTop-3,total=ListHeight();
+            if(view>36&&total>view+2){
+                const float track=view-12,thumb=std::max(24.f,track*view/total);
+                const float y=listTop+6+(track-thumb)*std::clamp(g_scrollNow/std::max(1.f,total-view),0.f,1.f);
+                auto ink=p.text2;ink.a*=.58f;br->SetColor(ink);
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(W-8,y,W-4,y+thumb),2,2),br);
+            }
         }
         if (edgeMask) { dc->PopLayer(); edgeMask->Release(); }
         dc->PopAxisAlignedClip();
@@ -2128,7 +2650,7 @@ void Paint() {
         // Tahoe (vídeo do macOS 26): vidro claro e leitoso que pega a cor do fundo (a cápsula fica azulada sobre o azul)
         // Tahoe: medido na tela (guia, seções 52 e 60): escuro 0,19 × fundo + 0,12 (81 % de 0,148); claro 0,26 × fundo
         // + 0,73 (74 % de 0,986): o Spotlight do macOS 26 é quase opaco, o "líquido" fica na borda
-        D2D1_COLOR_F tint = gg ? TintaGG() : !liquid::On() ? p.tint : ui::Dark() ? D2D1::ColorF(0.148f, 0.148f, 0.155f, 0.81f) : D2D1::ColorF(0.986f, 0.986f, 0.99f, 0.74f);
+        D2D1_COLOR_F tint = gg ? TintaGG() : !liquid::On() ? p.tint : tahoeBannerMaterial::Tint(ui::Dark());
         if (compact && backdrop::Real()) {  // cada peça com a lente dela; os círculos saem da cápsula (e encolhem até sumir)
             float cw = CapEnd(pw);
             std::vector<backdrop::Piece> pcs;
@@ -2149,16 +2671,16 @@ void Paint() {
                         pcs.push_back({ D2D1::RectF((cx - hw) * sc, (cy - hh) * sc, (cx + hw) * sc, (cy + hh) * sc), hh * sc });
                     }
             }
-            backdrop::SetPieces(g_back, W * sc, H * sc, pcs, tint, 10.f);
+            backdrop::SetPiecesStable(g_back, W * sc, H * sc, pcs, tint, bannerMaterial?tahoeBannerMaterial::Frost:10.f, bannerMaterial||anim::Now()-g_openAt>650);
         } else if (gg && backdrop::Real()) {  // Golden Gate: a barra e o painel em duas peças de vidro
             tint = TintaGG();  // tinta escura por cima do fundo bem desfocado (nunca transparente)
             const float fpw2 = std::min(W, GG_BAR_W), fx2 = (W - fpw2) / 2;
             std::vector<backdrop::Piece> pcs{ { D2D1::RectF(fx2 * sc, 0, (fx2 + fpw2) * sc, FIELD_H * sc), FIELD_H / 2 * sc } };
             if (H > FIELD_H + 1.5f) pcs.push_back({ D2D1::RectF(0, (FIELD_H + GG_GAP) * sc, W * sc, H * sc), 30 * sc });
-            backdrop::SetPieces(g_back, W * sc, H * sc, pcs, tint, 10.f);  // o desfoque segue o controle (mínimo igual ao do Tahoe)
+            backdrop::SetPiecesStable(g_back, W * sc, H * sc, pcs, tint, 10.f, anim::Now()-g_openAt>650);  // o desfoque segue o controle (mínimo igual ao do Tahoe)
         } else if (liquid::On() && backdrop::Real()) {  // Tahoe: vidro claro atrás do texto, como o Spotlight do macOS 26
             std::vector<backdrop::Piece> pcs{ { D2D1::RectF(0, 0, pw * sc, H * sc), SpotR(H) * sc } };
-            backdrop::SetPieces(g_back, W * sc, H * sc, pcs, tint, 10.f);
+            backdrop::SetPiecesStable(g_back, W * sc, H * sc, pcs, tint, tahoeBannerMaterial::Frost, true);
         } else backdrop::Set(g_back, pw * sc, H * sc, SpotR(H) * sc, tint);
 
 
@@ -2172,11 +2694,42 @@ RECT PlaceRect() {
     int wpx = (int)std::lround(W * sc), hpx = (int)std::lround(WIN_H * sc);
     MONITORINFO mi{ sizeof(mi) };
     POINT c; GetCursorPos(&c);
-    GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTOPRIMARY), &mi);
+    HMONITOR hmon = MonitorFromPoint(c, MONITOR_DEFAULTTOPRIMARY);
+    GetMonitorInfoW(hmon, &mi);
     RECT m = mi.rcMonitor;
     // no Mac (Sequoia) o campo fica a ~22% da altura da tela; no Tahoe a 30 % (guia, seção 39); o painel cresce para baixo
     int x = m.left + (m.right - m.left - wpx) / 2, y = m.top + (int)((m.bottom - m.top) * (liquid::On() ? 0.30f : 0.22f));
-    if (liquid::Leopard()) { x = m.right - wpx - 2; y = m.top + menubar::Height(); }  // Leopard: desce da lupa, na ponta direita
+    if (liquid::Leopard()) {
+        x = m.right - wpx - 2; y = m.top + menubar::Height();
+        g_maxPanelH = WIN_H;
+    } else {
+        // Keep a clean margin between Spotlight / Tahoe & Golden Gate Launchpad ("Apps") and the Dock
+        // on every edge (bottom, left, or right), never overlapping or touching the Dock.
+        RECT safe = mi.rcWork;
+        int gap = (int)std::lround(16 * sc);
+        safe.top = std::max<LONG>(safe.top, m.top + menubar::Height() + gap);
+        RECT dk{};
+        if (dock::Vidro(&dk)) {
+            RECT inter{};
+            if (IntersectRect(&inter, &dk, &m)) {
+                bool horiz = (dk.right - dk.left) >= (dk.bottom - dk.top);
+                if (horiz && dk.top > (m.top + m.bottom) / 2) {
+                    safe.bottom = std::min<LONG>(safe.bottom, dk.top - gap);
+                } else if (!horiz && dk.left < (m.left + m.right) / 2) {
+                    safe.left = std::max<LONG>(safe.left, dk.right + gap);
+                } else if (!horiz) {
+                    safe.right = std::min<LONG>(safe.right, dk.left - gap);
+                }
+            }
+        } else {
+            safe.bottom -= gap;
+        }
+        if (safe.right - safe.left >= wpx) x = std::clamp<int>(x, safe.left, safe.right - wpx);
+        int availH = std::max<int>((int)std::lround((FIELD_H + 60.f) * sc), (int)(safe.bottom - safe.top));
+        if (hpx > availH) hpx = availH;
+        if (y + hpx > safe.bottom) y = std::max<int>(safe.top, safe.bottom - hpx);
+        g_maxPanelH = std::max(FIELD_H, (safe.bottom - y) / std::max(0.5f, sc));
+    }
     return { x, y, x + wpx, y + hpx };
 }
 
@@ -2240,7 +2793,7 @@ bool Step() {
     Layout();
     if (g_edit || !g_cellAt.empty()) {  // Apps tremendo: cada célula desliza até o lugar novo
         for (auto& row : g_rows) {
-            if (row.type != R_APP || row.res < 0) continue;
+            if (!Arrangable(row)) continue;
             const std::wstring& t = g_res[row.res].target;
             auto it = g_cellAt.find(t);
             if (it == g_cellAt.end()) { g_cellAt[t] = { row.r.left, row.r.top }; continue; }
@@ -2283,6 +2836,10 @@ bool Step() {
         moving |= ease(g_selBot, g_rows[g_sel].r.bottom, 0.05f);
     } else g_selTop = g_selBot = -1;
     moving |= ease(g_scrollNow, g_scroll, 0.06f);
+    if(g_mode==1&&!g_chipDown){
+        if(anim::reduceMotion)g_chipNow=g_chipOffset;
+        else moving|=ease(g_chipNow,g_chipOffset,.065f);
+    }
     if (g_open) {
         moving |= now - g_openAt < 520;  // a mola de abrir assenta
         if (liquid::On()) moving |= GooAnimating();  // os círculos saindo da cápsula
@@ -2319,13 +2876,26 @@ void Refresh() {
     Paint();
 }
 
+std::wstring Completion(){
+ if(g_selAll||g_query.empty()||g_toolMode)return {};
+ auto match=[&](const Result& r){return (r.kind==K_APP||r.kind==K_SETTING||r.kind==K_GAME||r.kind==K_DOC||r.kind==K_FOLDER||r.kind==K_IMAGE||r.kind==K_MEDIA||r.kind==K_OTHER)&&r.name.size()>g_query.size()&&r.name.size()<=200&&Lower(r.name).rfind(Lower(g_query),0)==0;};
+ if(g_sel>=0&&g_sel<(int)g_rows.size()&&g_rows[g_sel].res>=0){auto& r=g_res[g_rows[g_sel].res];if(match(r))return r.name; if(liquid::On()&&!liquid::Golden()&&g_mode==0&&(r.kind==K_APP||r.kind==K_GAME||r.kind==K_SETTING)&&Lower(r.name)==Lower(g_query))return {};}
+ for(auto& r:g_res)if(match(r))return r.name;return {};
+}
 void QueryChanged() {
+    g_keyNav=false;g_showHistory=false;
     g_files.clear();
+    KillTimer(g_wnd,T_GUEST);
+    g_providerRows.clear();g_providerGen=-1;g_autoUrl.clear();
+    KillTimer(g_wnd,T_PROVIDER);
     g_more.clear();  // texto novo: as seções voltam ao resumo
     ++g_gen;
     Refresh();
     KillTimer(g_wnd, T_SEARCH);
-    if (Fold(g_query).size() >= 2) SetTimer(g_wnd, T_SEARCH, 140, nullptr);  // espera parar de digitar
+    if(g_mode==4||!g_actionParam.empty()||!g_quickAssign.empty()){g_caretOn=true;SetTimer(g_wnd,T_CARET,530,nullptr);return;}
+    if (Fold(g_query).size() >= 2) {WarmLocal(false);SetTimer(g_wnd,T_SEARCH,140,nullptr);
+        if((g_mode==0||g_mode==2)&&g_folderScope.empty()&&wsm_integration::active(wsm_integration::read(),true))SetTimer(g_wnd,T_GUEST,180,nullptr);}
+    if((g_mode==0||g_mode==3)&&spotlocal::LocalTranslation(g_query).empty()){std::vector<spottools::Action> a;auto n=spotlocal::NaturalTranslation(g_query);if(spottools::Parse(n.empty()?g_query:n,a))for(auto& r:a)if(r.type==spottools::Type::Online){g_autoUrl=r.target;SetTimer(g_wnd,T_PROVIDER,700,nullptr);break;}}  // espera parar de digitar
     g_caretOn = true;
     SetTimer(g_wnd, T_CARET, 530, nullptr);
 }
@@ -2333,6 +2903,7 @@ void QueryChanged() {
 // O teclado precisa vir para cá: o Windows só deixa trocar o primeiro plano a quem recebeu a última
 // entrada; ligando a entrada da nossa thread à do app da frente por um instante, a troca passa
 void Grab(HWND w) {
+    AllowSetForegroundWindow(ASFW_ANY);
     HWND fg = GetForegroundWindow();
     DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0, me = GetCurrentThreadId();
     bool attached = fgThread && fgThread != me && AttachThreadInput(me, fgThread, TRUE);
@@ -2340,6 +2911,16 @@ void Grab(HWND w) {
     BringWindowToTop(w);
     SetFocus(w);
     if (attached) AttachThreadInput(me, fgThread, FALSE);
+    if (GetForegroundWindow() != w || GetFocus() != w) {
+        shell::LiberaFrente();
+        fg = GetForegroundWindow();
+        fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        attached = fgThread && fgThread != me && AttachThreadInput(me, fgThread, TRUE);
+        SetForegroundWindow(w);
+        BringWindowToTop(w);
+        SetFocus(w);
+        if (attached) AttachThreadInput(me, fgThread, FALSE);
+    }
 }
 
 Composicao g_comp;  // sílaba ainda em composição no fim da busca (composicao.h)
@@ -2349,8 +2930,12 @@ void Close(bool restore = false) {
     if (voz::Ouvindo()) voz::Parar();  // o ditado não continua com o Spotlight fechado
     g_comp.Cancela(g_wnd, g_query);
     g_open = false;
+    if(g_mode==4){ClearClipboardView();g_query.clear();g_res.clear();g_rows.clear();g_sel=-1;}
+    g_actionParam.clear();g_quickAssign.clear();g_folderScope.clear();g_kindScope.clear();g_showHistory=false;
     menubar::SoundChanged(false);  // a cápsula da lupa da barra sai
-    g_edit = g_dragging = false; g_press = -1; g_cellAt.clear();
+    ResetChipRail();
+    if(g_press>=0||g_dragging)ClearAppPress();
+    g_edit = g_dragging = false; g_press = -1; g_cellAt.clear();g_deferredAppsRefresh=false;
     KillTimer(g_wnd, T_REGRAB);
     // fechado pelo Esc ou pelo atalho: o app de antes volta para a frente (senão o Windows escolhia outro,
     // e o Notas sumia atrás do Chrome)
@@ -2358,10 +2943,17 @@ void Close(bool restore = false) {
     g_closedAt = GetTickCount(); g_closeAt = anim::Now();
     ++g_gen;
     KillTimer(g_wnd, T_SEARCH);
+    KillTimer(g_wnd,T_PROVIDER);
     KillTimer(g_wnd, T_CARET);
     Animate();  // esmaece; o Step esconde as janelas no fim
 }
 
+void SwitchLocalMode(int mode){
+ if(g_mode==4)ClearClipboardView();
+ g_actionParam.clear();g_quickAssign.clear();g_folderScope.clear();g_kindScope.clear();g_showHistory=false;
+ ResetChipRail();g_mode=mode;g_chip=0;g_query.clear();g_selAll=false;g_scroll=0;
+ if(mode==4)RequestClipboard();ModeChanged();QueryChanged();
+}
 void ShowInFinder(const std::wstring& path) {
     for (auto& a : apps::list)
         if (a.finder) { shell::Abrir(L"open", a.launch.c_str(), (L"\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL); return; }
@@ -2371,6 +2963,55 @@ void ShowInFinder(const std::wstring& path) {
 void Open(int row, bool reveal) {
     if (row < 0 || row >= (int)g_rows.size() || g_rows[row].res < 0) return;
     Result r = g_res[g_rows[row].res];
+    if(GuestFile(r.target)&&!wsm_integration::active(wsm_integration::read(),true))return;
+    if(r.kind==K_INFO&&r.target==L"wsmfile:scope"){
+        bool personal=shell::Setting(L"spotlight_wsm_personal",L"0")==L"1";
+        if(personal){shell::SetSetting(L"spotlight_wsm_personal",L"0");QueryChanged();return;}
+        g_fileDrag=true;
+        int choice=MessageBoxW(g_wnd,L"Search macOS Desktop, Documents, Downloads, Pictures, Movies and Music? macOS may ask for folder access. You can refuse access or turn this option off again from the macOS search scope result. No security permissions are changed by WacOS.",L"macOS Spotlight",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2);
+        g_fileDrag=false;
+        if(g_open)Grab(g_wnd);
+        if(choice==IDYES){shell::SetSetting(L"spotlight_wsm_personal",L"1");QueryChanged();}
+        return;
+    }
+    if(GuestFile(r.target)){
+        auto path=r.target.substr(kGuestFile.size());Close();apps::EsperaAbrir();
+        std::thread([path,reveal]{std::string out;if(!GuestCommand(reveal?L"reveal":L"open",path,out,{},5000))MessageBeep(MB_ICONWARNING);}).detach();
+        return;
+    }
+    if(r.kind==K_HISTORY){g_showHistory=false;g_mode=0;g_query=r.target;g_selAll=false;QueryChanged();return;}
+    if(r.kind==K_CLIP){
+        auto it=std::find_if(g_clipboard.items.begin(),g_clipboard.items.end(),[&](auto& c){return c.id==r.target;});
+        if(it==g_clipboard.items.end()||!spotclip::Restore(*it)){MessageBeep(MB_ICONWARNING);g_clipRequested=false;RequestClipboard();return;}
+        HWND target=g_prevFg;Close(true);
+        if(!reveal&&target&&IsWindow(target)){g_pasteTarget=target;g_pasteSequence=GetClipboardSequenceNumber();SetTimer(g_wnd,T_CLIP_PASTE,160,nullptr);}return;
+    }
+    if(r.kind==K_TIMER){
+        int secs=_wtoi(r.target.c_str());if(secs<1||secs>86400)return;
+        g_timerDeadline=GetTickCount64()+1000ULL*secs;SetTimer(g_wnd,T_LOCAL_TIMER,250,nullptr);
+        ilha::Notificacao(L"Spotlight",L"Timer started",spotact::DurationText(secs),{},{});Close(true);return;
+    }
+    if(r.kind==K_ACTION){
+        if(r.target==L"clipboard"){SwitchLocalMode(4);return;}
+        if(r.target==L"timer"){g_actionParam=L"timer";g_query.clear();g_selAll=false;QueryChanged();return;}
+        if(r.target==L"canceltimer"){g_timerDeadline=0;KillTimer(g_wnd,T_LOCAL_TIMER);Close(true);return;}
+        g_actionUse[r.target]++;g_actionHistory.erase(std::remove(g_actionHistory.begin(),g_actionHistory.end(),r.target),g_actionHistory.end());g_actionHistory.insert(g_actionHistory.begin(),r.target);if(g_actionHistory.size()>20)g_actionHistory.resize(20);
+    }
+    if(r.kind==K_INFO){
+        if(r.target.rfind(L"scope:",0)==0){SwitchLocalMode(2);g_kindScope=r.target.substr(6);QueryChanged();return;}
+        if(!r.target.empty()){g_query=r.target;g_selAll=false;QueryChanged();}
+        return;
+    }
+    if(r.kind==K_ONLINE){
+        bool idle=false;
+        if(!g_providerBusy.compare_exchange_strong(idle,true))return;
+        int gen=g_gen;
+        g_providerGen=gen;g_providerRows={{K_INFO,L"Looking up online...",L"",L"Please use the browser option if unavailable"}};
+        Refresh();std::thread(FetchProvider,gen,r.target).detach();return;
+    }
+    if(g_mode!=4&&(r.kind==K_APP||r.kind==K_GAME||r.kind==K_FOLDER||r.kind==K_DOC||r.kind==K_IMAGE||r.kind==K_MEDIA||r.kind==K_OTHER)&&!g_query.empty()){
+        g_searchHistory.erase(std::remove(g_searchHistory.begin(),g_searchHistory.end(),g_query),g_searchHistory.end());g_searchHistory.insert(g_searchHistory.begin(),g_query);if(g_searchHistory.size()>20)g_searchHistory.resize(20);
+    }
     if (r.kind == K_APP && !reveal) {  // aprende: este texto leva a este app
         std::wstring q = Fold(g_query);
         while (!q.empty() && q.back() == L' ') q.pop_back();
@@ -2380,6 +3021,7 @@ void Open(int row, bool reveal) {
         for (auto& a : g_apps) if (a.parsing == target) { a.use += 3; break; }
     }
     Close();
+    apps::EsperaAbrir();  // o app aberto fica na frente quando o Spotlight some (issue #268)
     switch (r.kind) {
     case K_APP: {
         std::wstring target = L"shell:AppsFolder\\" + r.target;
@@ -2405,25 +3047,41 @@ void Open(int row, bool reveal) {
         break;
     }
     case K_SETTING: if (EhWin(r.target)) AbreWin(r.target); else shell::OpenSettings(r.target); break;
+    case K_ACTION: {
+        auto launch=[&](const wchar_t* exe,const wchar_t* args=nullptr){auto path=shell::dir+L"\\"+exe;if(GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES)shell::Abrir(L"open",path.c_str(),args,nullptr,SW_SHOWNORMAL);else MessageBeep(MB_ICONWARNING);};
+        if(r.target==L"note")launch(EXE_NOTES,L"--nota-rapida");
+        else if(r.target==L"timerclock")launch(EXE_CLOCK,L"--timer");
+        else if(r.target==L"stopwatch")launch(EXE_CLOCK,L"--cronometro");
+        else if(r.target==L"alarm")launch(EXE_CLOCK,L"--alarme");
+        else if(r.target==L"calendar")launch(EXE_CALENDAR);
+        else if(r.target==L"reminders")launch(EXE_REMINDERS);
+        else if(r.target==L"wifi"||r.target==L"bluetooth")shell::OpenSettings(r.target);
+        else if(r.target==L"mute")som::Key(VK_VOLUME_MUTE,false);
+        else if(r.target==L"volup")som::Key(VK_VOLUME_UP,false);
+        else if(r.target==L"voldown")som::Key(VK_VOLUME_DOWN,false);
+
+        break;}
+    case K_GAME: case K_LINK: shell::Abrir(L"open",r.target.c_str(),nullptr,nullptr,SW_SHOWNORMAL);break;
+    case K_DICT:
+    case K_COPY:
     case K_CALC:
         if (OpenClipboard(g_wnd)) {
             EmptyClipboard();
-            size_t n = (r.name.size() + 1) * sizeof(wchar_t);
-            if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, n)) { memcpy(GlobalLock(g), r.name.c_str(), n); GlobalUnlock(g); SetClipboardData(CF_UNICODETEXT, g); }
+            const std::wstring& value=(r.kind==K_COPY||r.kind==K_DICT)?r.target:r.name;
+            size_t n = (value.size() + 1) * sizeof(wchar_t);
+            if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, n)) {
+                if(void* ptr=GlobalLock(g)){memcpy(ptr,value.c_str(),n);GlobalUnlock(g);if(!SetClipboardData(CF_UNICODETEXT,g))GlobalFree(g);}
+                else GlobalFree(g);
+            }
             CloseClipboard();
         }
         break;
     case K_AI: siri::Perguntar(r.target); break;
     case K_WEB: {
-        std::wstring u = L"https://www.google.com/search?q=";
-        for (wchar_t c : r.target) {
-            if (iswalnum(c) && c < 128) u += c;
-            else if (c == L' ') u += L'+';
-            else {  // UTF-8 com %XX
-                char b[8]; int n = WideCharToMultiByte(CP_UTF8, 0, &c, 1, b, 8, nullptr, nullptr);
-                for (int i = 0; i < n; i++) { wchar_t h[4]; swprintf_s(h, L"%%%02X", (unsigned char)b[i]); u += h; }
-            }
-        }
+        if(spotlocal::BrowserSearch(r.target))break;
+        // Fallback for browsers without a portable search command; configurable, not a claimed browser preference.
+        auto base=shell::Setting(L"spotlight_search_url",L"https://www.google.com/search?q=");if(base.rfind(L"https://",0)!=0)base=L"https://www.google.com/search?q=";
+        std::wstring u=base+spottools::Encode(r.target);
         shell::Abrir(L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         break;
     }
@@ -2432,6 +3090,7 @@ void Open(int row, bool reveal) {
         else if (!AbrirNoAppMac(r.target)) shell::Abrir(L"open", r.target.c_str(), nullptr, r.detail.c_str(), SW_SHOWNORMAL);
         break;
     }
+    if(r.kind>=K_LINK||r.kind==K_WEB)return; // do not log private text from quick actions
     Log(L"spotlight: %ls %ls", reveal ? L"mostrando" : L"abrindo", r.name.c_str());
 }
 
@@ -2512,7 +3171,7 @@ D2D1_POINT_2F Pt(LPARAM l) { float sc = Sc(); return { (short)LOWORD(l) / sc, (s
 
 int RowAt(D2D1_POINT_2F p) {  // linha/miniatura embaixo do ponto (coordenadas da janela)
     if (p.y <= ListTop()) return -1;
-    float y = p.y - ListTop() + g_scroll;
+    float y = p.y - ListTop() + g_scrollNow;
     for (int i = 0; i < (int)g_rows.size(); i++) {
         auto& r = g_rows[i].r;
         if (g_rows[i].res >= 0 && p.x >= r.left && p.x < r.right && y >= r.top && y < r.bottom) return i;
@@ -2521,6 +3180,9 @@ int RowAt(D2D1_POINT_2F p) {  // linha/miniatura embaixo do ponto (coordenadas d
 }
 
 void StartEdit() {
+    if(!CanArrange())return;
+    Layout();g_cellAt.clear();
+    for(auto& row:g_rows)if(Arrangable(row))g_cellAt.emplace(g_res[row.res].target,D2D1::Point2F(row.r.left,row.r.top));
     g_edit = true;
     g_editAt = anim::Now();
     g_sel = -1;
@@ -2528,6 +3190,8 @@ void StartEdit() {
     Paint();
 }
 void EndEdit() {
+    if(g_dragging){ClearAppPress();float saved=g_scroll;Rebuild();g_scroll=g_scrollNow=saved;}
+    else if(g_press>=0)ClearAppPress();
     g_edit = false;
     Animate();
     Paint();
@@ -2558,7 +3222,9 @@ void AppsMenu(HWND h, LPARAM l) {
     auto mi = [](const std::wstring& t, int id, bool dis = false) { ctxmenu::Item i; i.label = t; i.id = id; i.disabled = dis; return i; };
     std::vector<ctxmenu::Item> items;
     items.push_back(mi(Tr(g_edit ? L"Concluir Edição" : L"Editar Apps"), 1, !g_edit && !CanArrange()));
-    items.push_back(mi(Tr(L"Organizar por Nome"), 2, shell::Setting(L"apps_ordem", L"").empty()));
+    bool grouped=shell::Setting(L"apps_sort_local",L"category")!=L"name";
+    ctxmenu::Item group=mi(TrPick(L"Organizar por Categoria",L"Organize by Category"),4);group.checked=grouped;items.push_back(group);
+    items.push_back(mi(Tr(L"Organizar por Nome"),2,!grouped&&shell::Setting(L"apps_ordem",L"").empty()));
     bool semSis = shell::Setting(L"launchpad_sem_sistema", L"1") == L"1";
     ctxmenu::Item sys = mi(Tr(L"Ocultar Apps do Sistema"), 3);  // Painel de Controle, Mapa de Caracteres, Ferramentas do Windows...
     sys.checked = semSis;
@@ -2575,7 +3241,8 @@ void AppsMenu(HWND h, LPARAM l) {
     ClientToScreen(h, &sp);
     int id = ctxmenu::ShowItems(h, sp, items);
     if (id == 1) { if (g_edit) EndEdit(); else StartEdit(); }
-    else if (id == 2) { shell::SetSetting(L"apps_ordem", L""); RebuildKeep(); }
+    else if (id == 2) { shell::SetSetting(L"apps_sort_local",L"name");shell::SetSetting(L"apps_ordem", L""); RebuildKeep(); }
+    else if (id == 4) {shell::SetSetting(L"apps_sort_local",L"category");RebuildKeep();}
     else if (id == 3) { shell::SetSetting(L"launchpad_sem_sistema", semSis ? L"0" : L"1"); RebuildKeep(); }
     else if (id == 99) { shell::SetSetting(L"launchpad_ocultos", L""); RebuildKeep(); }
     else if (id >= 100 && id - 100 < (int)hid.size()) {
@@ -2585,14 +3252,77 @@ void AppsMenu(HWND h, LPARAM l) {
     }
 }
 
+void VerifyLocalResults(){
+ // Run the real result builder and layout in the actual interactive shell process.
+ // No synthetic keyboard input, action execution, screenshots, or user's search text is captured.
+ auto oldQuery=g_query;auto oldFiles=std::move(g_files);int oldMode=g_mode,oldChip=g_chip;
+ auto oldAll=g_selAll;auto oldMore=g_more;int oldSel=g_sel;float oldScroll=g_scroll;
+ g_mode=0;g_chip=0;g_selAll=false;g_more.clear();g_files.clear();
+ Metricas();
+ auto check=[&](const wchar_t* label,const wchar_t* query,Kind k,std::wstring expected=L""){
+  g_query=query;Rebuild();Layout();bool found=false;
+  for(auto& row:g_rows)if(row.res>=0&&row.res<(int)g_res.size()){auto& r=g_res[row.res];if(r.kind==k&&(expected.empty()||r.target==expected)&&row.r.bottom>row.r.top)found=true;}
+  Log(L"spotlight selftest: %ls %ls rows=%zu",label,found?L"PASS":L"FAIL",g_rows.size());
+ };
+ check(L"ordinary web fallback",L"zzspotlightfixture",K_WEB,L"zzspotlightfixture");
+ check(L"store fallback",L"zzspotlightfixture",K_LINK,L"ms-windows-store://search/?query=zzspotlightfixture");
+ check(L"dictionary",L"serendipity",K_DICT);
+ check(L"Arabic dictionary",L"\u0643\u062a\u0627\u0628",K_DICT);
+ check(L"conversion",L"12 km to mi",K_COPY,L"7.456454307");
+ check(L"implicit conversion",L"25\u00b0C",K_COPY,L"77");
+ check(L"calculator",L"2+3*4",K_CALC,L"14");
+ if(spotfx::Request fx{};spotfx::Parse(L"25 USD to EGP",fx)){std::wstring result,detail;if(spotfx::Result(fx,result,detail))check(L"currency cached result",L"25 USD to EGP",K_COPY,result);else Log(L"spotlight selftest: currency cached result unavailable");}
+ check(L"bare command remains search",L"store",K_WEB,L"store");
+ check(L"action catalog",L"quick note",K_ACTION,L"note");
+ g_mode=3;g_query=L"";Rebuild();Layout();auto actions=std::count_if(g_res.begin(),g_res.end(),[](auto& r){return r.kind==K_ACTION;});Log(L"spotlight selftest: Actions mode %ls count=%zu",actions>=12?L"PASS":L"FAIL",actions);g_mode=0;
+ check(L"application search",L"Calculator",K_APP);
+ check(L"parameterized timer",L"start timer 5 minutes",K_TIMER,L"300");
+ g_mode=4;g_clipboard.items.push_back({nullptr,L"fixture-id",L"Fixture clipboard text",L"Fixture clipboard text",L"Text"});
+ check(L"clipboard mode search",L"fixture",K_CLIP,L"fixture-id");
+ try{Log(L"spotlight selftest: Windows clipboard history setting %ls",spotclip::Clipboard::IsHistoryEnabled()?L"enabled":L"disabled");}catch(...){Log(L"spotlight selftest: Windows clipboard API unavailable");}
+ g_query=L"not-present";Rebuild();Log(L"spotlight selftest: clipboard isolation %ls",std::none_of(g_res.begin(),g_res.end(),[](auto& r){return r.kind==K_WEB||r.kind==K_CLIP;})?L"PASS":L"FAIL");
+ ClearClipboardView();g_mode=0;
+ g_query=L"/pdf";Rebuild();Log(L"spotlight selftest: file kind picker %ls",!g_res.empty()&&g_res.front().target==L"scope:pdf"?L"PASS":L"FAIL");
+ g_query=L"Calcul";Rebuild();Log(L"spotlight selftest: completion %ls",!Completion().empty()?L"PASS":L"FAIL");
+ g_showHistory=true;g_searchHistory.push_back(L"fixture search");g_query=L"";Rebuild();Log(L"spotlight selftest: recent search %ls",std::any_of(g_res.begin(),g_res.end(),[](auto& r){return r.kind==K_HISTORY&&r.target==L"fixture search";})?L"PASS":L"FAIL");g_searchHistory.pop_back();g_showHistory=false;
+ auto games=spotlocal::Games();if(!games.empty())check(L"Playnite search",games.front().name.c_str(),K_GAME,L"playnite://playnite/start/"+games.front().id);
+ else Log(L"spotlight selftest: Playnite catalog unavailable");
+ if(wcsstr(GetCommandLineW(),L"--spotlight-verify-wsm")){
+  // Only the explicitly created test fixture is queried. No personal folders.
+  const std::wstring q=L"WSMSpotlightAcceptance-6f3a";
+  const std::wstring guestPath=L"wsmfile:/Users/wsm/Public/WSMSpotlightAcceptance-6f3a/WSMSpotlightAcceptance-6f3a.txt";
+  auto guest=QueryGuest(g_gen,q,false);auto guest2=*guest;
+  auto has=[&](const std::wstring& target){return std::any_of(g_files.begin(),g_files.end(),[&](auto& r){return r.target==target;});};
+  const std::wstring hostPath=L"C:\\WSMSpotlightAcceptance-6f3a.txt";
+  std::vector<Result> host{{K_DOC,q+L".txt",hostPath,L"Windows fixture",100}};
+  auto host2=host;
+  g_files.clear();MergeFileProvider(g_files,*guest,true);MergeFileProvider(g_files,host,false);
+  bool reverse=has(hostPath)&&has(guestPath)&&has(L"wsmfile:scope");
+  g_files.clear();MergeFileProvider(g_files,host2,false);MergeFileProvider(g_files,guest2,true);
+  bool forward=has(hostPath)&&has(guestPath)&&has(L"wsmfile:scope");
+  g_query=q;g_mode=0;g_chip=0;Rebuild();Layout();
+  bool visibleGuest=false,visibleHost=false,visibleScope=false;
+  for(auto& row:g_rows)if(row.res>=0&&row.res<(int)g_res.size()&&row.r.bottom>row.r.top){
+   const auto& r=g_res[row.res];visibleGuest|=r.target==guestPath;visibleHost|=r.target==hostPath;visibleScope|=r.target==L"wsmfile:scope";
+  }
+  Log(L"spotlight WSM selftest: %ls merge_guest_first=%d merge_host_first=%d guest_row=%d host_row=%d scope_row=%d",
+    reverse&&forward&&visibleGuest&&visibleHost&&visibleScope?L"PASS":L"FAIL",reverse,forward,visibleGuest,visibleHost,visibleScope);
+ }
+ g_query=oldQuery;g_files=std::move(oldFiles);g_mode=oldMode;g_chip=oldChip;g_selAll=oldAll;g_more=oldMore;Metricas();Rebuild();g_sel=oldSel>=0&&oldSel<(int)g_rows.size()?oldSel:g_sel;g_scroll=oldScroll;
+ Log(L"spotlight selftest: COMPLETE");
+}
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if(m==localkeys::Message()){if(localkeys::Accept(2,(UINT)w,false,false))return Proc(h,WM_KEYDOWN,w,0x574d5031);return 0;}
     if (m == WM_INITMENUPOPUP || m == WM_DRAWITEM || m == WM_MEASUREITEM || m == WM_MENUCHAR) {  // submenus das extensões (Abrir com, Enviar para)
         LRESULT res = 0;
         if (ctxmenu::ForwardOwnerMsg(m, w, l, &res)) return res;
     }
     switch (m) {
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); Paint(); return 0; }
-    case WM_SP_APPS: if (g_open && (!g_query.empty() || ModePanel())) Refresh(); return 0;
+    case WM_SP_APPS:
+        if(g_open&&(!g_query.empty()||ModePanel())){
+            if(g_press>=0||g_dragging)g_deferredAppsRefresh=true;else Refresh();
+        }return 0;
     case WM_SP_ICON:  // ícones chegam aos montes (a grade de apps): um redesenho só para vários
         SetTimer(h, T_ICONS, 24, nullptr);
         return 0;
@@ -2601,19 +3331,35 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!Step()) ui::FrameClock(h, WM_SP_FRAME, false);
         Paint();
         return 0;
+    case WM_SP_GUEST:
     case WM_SP_FILES: {
         auto* v = (std::vector<Result>*)l;
         if ((int)w == g_gen && g_open) {
             // mantém o item escolhido se ele continuar na lista
             std::wstring keep = g_sel >= 0 && g_rows[g_sel].res >= 0 ? IconKey(g_res[g_rows[g_sel].res]) : L"";
             bool moved = g_sel >= 0 && g_rows[g_sel].res >= 0 && g_rows[g_sel].res != 0;
-            g_files = std::move(*v);
+            // Each provider owns only its results, so either completion order is valid.
+            const bool guest=m==WM_SP_GUEST;
+            if(guest&&!wsm_integration::active(wsm_integration::read(),true)){delete v;return 0;}
+            MergeFileProvider(g_files,*v,guest);
             Rebuild();
             if (moved) for (int i = 0; i < (int)g_rows.size(); i++) if (g_rows[i].res >= 0 && IconKey(g_res[g_rows[i].res]) == keep) { g_sel = i; break; }
             Animate();
             Paint();
         }
         delete v;
+        return 0;
+    }
+    case WM_CLIPBOARDUPDATE: if(g_open&&g_mode==4){SetTimer(h,T_CLIP_REFRESH,250,nullptr);}return 0;
+    case WM_SP_CLIP: {std::unique_ptr<spotclip::Snapshot> data((spotclip::Snapshot*)l);if(g_open&&g_mode==4&&w==g_clipGeneration){g_clipboard=std::move(*data);Refresh();}return 0;}
+    case WM_SP_LOCAL: if(g_open&&g_mode!=4&&!g_query.empty()){
+        std::wstring keep;if(g_keyNav&&g_sel>=0&&g_sel<(int)g_rows.size()&&g_rows[g_sel].res>=0)keep=IconKey(g_res[g_rows[g_sel].res]);
+        float scroll=g_scroll;Rebuild();
+        if(!keep.empty())for(int i=0;i<(int)g_rows.size();++i)if(g_rows[i].res>=0&&IconKey(g_res[g_rows[i].res])==keep){g_sel=i;g_scroll=scroll;break;}
+        Animate();Paint();}return 0;
+    case WM_SP_PROVIDER: {
+        std::unique_ptr<std::vector<Result>> v((std::vector<Result>*)l);
+        if((int)w==g_gen&&g_open){g_providerGen=(int)w;g_providerRows=std::move(*v);Refresh();}
         return 0;
     }
     case WM_SP_SUGG: {
@@ -2649,13 +3395,37 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_TIMER:
+        if(w==T_CLIP_REFRESH){KillTimer(h,T_CLIP_REFRESH);if(g_open&&g_mode==4){if(g_clipBusy){SetTimer(h,T_CLIP_REFRESH,250,nullptr);return 0;}g_clipRequested=false;RequestClipboard();}return 0;}
+        if(w==T_LOCAL_TIMER){if(g_timerDeadline&&g_open&&g_mode==3&&g_query.empty()){static ULONGLONG last=0;auto now=GetTickCount64();if(now-last>=1000){last=now;Refresh();}}if(g_timerDeadline&&GetTickCount64()>=g_timerDeadline){g_timerDeadline=0;KillTimer(h,T_LOCAL_TIMER);MessageBeep(MB_ICONEXCLAMATION);ilha::Notificacao(L"Spotlight",L"Timer finished",L"Time is up",{},{});}return 0;}
+        if(w==T_CLIP_PASTE){KillTimer(h,T_CLIP_PASTE);auto target=g_pasteTarget;g_pasteTarget=nullptr;if(target&&GetForegroundWindow()==target&&!g_open&&GetClipboardSequenceNumber()==g_pasteSequence&&GetAsyncKeyState(VK_CONTROL)>=0&&GetAsyncKeyState(VK_LWIN)>=0&&GetAsyncKeyState(VK_RWIN)>=0&&GetAsyncKeyState(VK_MENU)>=0&&GetAsyncKeyState(VK_SHIFT)>=0){INPUT in[4]{};for(auto& e:in)e.type=INPUT_KEYBOARD;in[0].ki.wVk=VK_CONTROL;in[1].ki.wVk='V';in[2].ki.wVk='V';in[2].ki.dwFlags=KEYEVENTF_KEYUP;in[3].ki.wVk=VK_CONTROL;in[3].ki.dwFlags=KEYEVENTF_KEYUP;SendInput(4,in,sizeof(INPUT));}return 0;}
+        if(w==T_VERIFY_LOCAL){static int attempts=0;if(g_open||spotlocal::catalogBusy||g_appsScanning){if(++attempts<12)return 0;KillTimer(h,T_VERIFY_LOCAL);Log(L"spotlight selftest: SKIP active panel or catalog not ready");return 0;}KillTimer(h,T_VERIFY_LOCAL);VerifyLocalResults();return 0;}
+        if(w==T_GUEST){
+            KillTimer(h,T_GUEST);
+            if(!g_open||(g_mode!=0&&g_mode!=2)||!g_folderScope.empty()||Fold(g_query).size()<2||!wsm_integration::active(wsm_integration::read(),true))return 0;
+            std::wstring calc;if(spotmath::Calculate(g_query,calc))return 0;
+            if(g_mode==0){std::vector<spottools::Action> a;auto natural=spotlocal::NaturalTranslation(g_query);
+                if(!spotlocal::LocalTranslation(g_query).empty()|| (spottools::Parse(natural.empty()?g_query:natural,a)&&!std::all_of(a.begin(),a.end(),[](auto& r){return r.type==spottools::Type::Info;})))return 0;}
+            bool idle=false;if(!g_guestBusy.compare_exchange_strong(idle,true)){SetTimer(h,T_GUEST,100,nullptr);return 0;}
+            auto q=g_query;int gen=g_gen;bool personal=shell::Setting(L"spotlight_wsm_personal",L"0")==L"1";
+            std::thread([gen,q,personal]{try{SearchGuest(gen,q,personal);}catch(...){}g_guestBusy=false;}).detach();return 0;
+        }
         if (w == T_SEARCH) {
-            KillTimer(h, T_SEARCH);
+            KillTimer(h, T_SEARCH);if(!g_open)return 0;
             std::wstring q = g_query;
             while (!q.empty() && q.back() == L' ') q.pop_back();
             int gen = g_gen;
-            std::thread(SearchFiles, gen, q).detach();
-            if (!q.empty() && shell::Setting(L"spotlight_google", L"1") == L"1") std::thread(FetchSuggestions, gen, q).detach();
+            std::vector<spottools::Action> actions;
+            spotfx::Request fx{};if((g_mode==0||g_mode==3)&&spotfx::Parse(q,fx)){bool idle=false;if(spotfx::Needs()&&spotfx::busy.compare_exchange_strong(idle,true))std::thread([]{spotfx::Load();if(g_wnd)PostMessageW(g_wnd,WM_SP_LOCAL,0,0);}).detach();return 0;}
+            auto natural=spotlocal::NaturalTranslation(q);
+            if((g_mode==0||g_mode==3)&&(!spotlocal::LocalTranslation(q).empty()||(spottools::Parse(natural.empty()?q:natural,actions)&&(g_mode==3||!std::all_of(actions.begin(),actions.end(),[](auto& a){return a.type==spottools::Type::Info;})))))return 0;
+            std::wstring calc;if(spotmath::Calculate(q,calc))return 0;
+            bool idle=false;if(!g_filesBusy.compare_exchange_strong(idle,true)){SetTimer(g_wnd,T_SEARCH,100,nullptr);return 0;}
+            auto scope=g_folderScope;std::thread([gen,q,scope]{try{SearchFiles(gen,q,scope);}catch(...){}g_filesBusy=false;}).detach();
+            if(g_mode==0)WarmLocal(true);
+        } else if(w==T_PROVIDER){
+            KillTimer(g_wnd,T_PROVIDER);if(!g_open||g_autoUrl.empty()||g_providerGen==g_gen||!spotlocal::LocalTranslation(g_query).empty())return 0;
+            bool idle=false;if(!g_providerBusy.compare_exchange_strong(idle,true)){SetTimer(g_wnd,T_PROVIDER,350,nullptr);return 0;}
+            int gen=g_gen;g_providerGen=gen;g_providerRows={{K_INFO,L"Looking up online...",L"",L"Online provider"}};Refresh();std::thread(FetchProvider,gen,g_autoUrl).detach();
         } else if (w == T_CARET) { g_caretOn = !g_caretOn; Paint(); }
         else if (w == T_VOZ) { if (!voz::Ouvindo()) KillTimer(h, T_VOZ); Paint(); }  // o microfone pulsando
         else if (w == T_REGRAB) { KillTimer(h, T_REGRAB); if (g_open) Grab(h); }
@@ -2683,38 +3453,54 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_KEYDOWN: {
-        bool ctrl = GetKeyState(VK_CONTROL) < 0;
+        bool ctrl = l==0x574d5031 || GetKeyState(VK_CONTROL) < 0;
         switch (w) {
         case VK_ESCAPE:
+            if(!g_actionParam.empty()||!g_quickAssign.empty()){g_actionParam.clear();g_quickAssign.clear();g_query.clear();QueryChanged();return 0;}
+            if((!g_folderScope.empty()||!g_kindScope.empty())&&g_query.empty()){g_folderScope.clear();g_kindScope.clear();QueryChanged();return 0;}
             if (g_edit) { EndEdit(); return 0; }
             if (!g_query.empty()) { g_query.clear(); g_selAll = false; QueryChanged(); }
-            else if (g_mode) { g_mode = 0; g_chip = 0; Refresh(); return 0; }  // Esc: sai do modo do círculo antes de fechar
+            else if (g_mode) { SwitchLocalMode(0); return 0; }  // Esc: sai do modo do círculo antes de fechar
 
             else Close(true);
             return 0;
-        case VK_RETURN: Open(g_sel, ctrl); return 0;
+        case VK_RETURN:
+            if(!g_quickAssign.empty()){
+                if(g_query.empty()||spotact::QuickKey(g_query)){auto key=Lower(g_query);bool conflict=false;for(auto& a:LOCAL_ACTIONS)if(!key.empty()&&a.id!=g_quickAssign&&Lower(shell::Setting((L"spotlight_quick_"+std::wstring(a.id)).c_str(),L""))==key)conflict=true;
+                    if(!conflict){shell::SetSetting((L"spotlight_quick_"+g_quickAssign).c_str(),key);g_quickAssign.clear();g_query.clear();QueryChanged();}else MessageBeep(MB_ICONWARNING);
+                }else MessageBeep(MB_ICONWARNING);return 0;}
+            Open(g_sel, ctrl); return 0;
+        case 'K':
+            if(ctrl&&g_sel>=0&&g_sel<(int)g_rows.size()&&g_rows[g_sel].res>=0){auto r=g_res[g_rows[g_sel].res];if(r.kind==K_ACTION){g_quickAssign=r.target;g_query.clear();g_selAll=false;QueryChanged();}return 0;}break;
         case '1': case '2': case '3': case '4':  // ⌘1–⌘4 do Mac: Aplicativos, Arquivos, Ações, Área de Transferência
             if (ctrl) {
-                if (w == '4') { Close(); INPUT in[4]{}; for (auto& x : in) x.type = INPUT_KEYBOARD;
-                    in[0].ki.wVk = VK_LWIN; in[1].ki.wVk = 'V'; in[2].ki.wVk = 'V'; in[2].ki.dwFlags = KEYEVENTF_KEYUP; in[3].ki.wVk = VK_LWIN; in[3].ki.dwFlags = KEYEVENTF_KEYUP;
-                    SendInput(4, in, sizeof(INPUT)); return 0; }
-                g_mode = (int)(w - '0'); g_chip = 0; g_scroll = 0; g_query.clear(); ModeChanged(); Refresh();
+                SwitchLocalMode((int)(w-'0'));
                 return 0;
             }
             break;
         case 'Y':  // ⌘Y do Mac: Quick Look do arquivo escolhido
             if (ctrl && g_sel >= 0 && g_sel < (int)g_rows.size() && g_rows[g_sel].res >= 0) {
                 const Result& r = g_res[g_rows[g_sel].res];
-                if (r.kind == K_DOC || r.kind == K_IMAGE || r.kind == K_MEDIA || r.kind == K_OTHER) quicklook::Toggle(r.target);
+                if (!GuestFile(r.target)&&(r.kind == K_DOC || r.kind == K_IMAGE || r.kind == K_MEDIA || r.kind == K_OTHER)) quicklook::Toggle(r.target);
                 return 0;
             }
             break;
-        case VK_UP: case VK_DOWN: {  // nas miniaturas, sobe/desce pula a fileira inteira
+        case VK_UP: case VK_DOWN: {
+            if(w==VK_UP&&g_query.empty()&&g_mode==0&&!g_showHistory){g_showHistory=true;Refresh();return 0;}  // nas miniaturas, sobe/desce pula a fileira inteira
             g_keyNav = true;
             int dir = w == VK_UP ? -1 : 1;
             if (g_sel >= 0 && g_rows[g_sel].type == R_APP) {  // grade de apps: a mesma coluna na fileira de cima/baixo
-                int i = g_sel + dir * 5;
-                if (i >= 0 && i < (int)g_rows.size() && g_rows[i].type == R_APP) { g_sel = i; Animate(); Paint(); }
+                Layout();
+                auto origin=g_rows[g_sel].r;float cx=(origin.left+origin.right)/2;
+                int next=-1;float bestY=1e9f,bestX=1e9f;
+                for(int i=0;i<(int)g_rows.size();i++){
+                    if(g_rows[i].type!=R_APP)continue;
+                    auto r=g_rows[i].r;float dy=dir*(r.top-origin.top);
+                    if(dy<.5f)continue;
+                    float dx=std::abs((r.left+r.right)/2-cx);
+                    if(dy<bestY-.5f||(std::abs(dy-bestY)<.5f&&dx<bestX)){next=i;bestY=dy;bestX=dx;}
+                }
+                if(next>=0){g_sel=next;Animate();Paint();}
                 return 0;
             }
             if (g_sel >= 0 && g_rows[g_sel].type == R_TILE) {
@@ -2725,10 +3511,15 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             Move(dir);
             return 0;
         }
+        case VK_TAB:
+            if(g_sel>=0&&g_sel<(int)g_rows.size()&&g_rows[g_sel].res>=0){auto r=g_res[g_rows[g_sel].res];if(r.kind==K_FOLDER&&!GuestFile(r.target)&&Lower(r.name)==Lower(g_query)){SwitchLocalMode(2);g_folderScope=r.target;QueryChanged();return 0;}}
+            if(auto c=Completion();!c.empty()){g_query=c;g_selAll=false;QueryChanged();}return 0;
         case VK_LEFT: case VK_RIGHT:  // entre as miniaturas
+            if(w==VK_RIGHT&&!ctrl){auto c=Completion();if(!c.empty()){g_query=c;g_selAll=false;QueryChanged();return 0;}}
             g_keyNav = true;
             if (g_sel >= 0 && (g_rows[g_sel].type == R_TILE || g_rows[g_sel].type == R_APP)) {
-                int i = g_sel + (w == VK_LEFT ? -1 : 1);
+                int step=w==VK_LEFT?-1:1,i=g_sel+step;
+                if(g_rows[g_sel].type==R_APP)while(i>=0&&i<(int)g_rows.size()&&g_rows[i].type==R_HEAD)i+=step;
                 if (i >= 0 && i < (int)g_rows.size() && g_rows[i].type == g_rows[g_sel].type) { g_sel = i; Animate(); Paint(); }
             }
             return 0;
@@ -2755,26 +3546,14 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK: {
+        if (g_open && (GetForegroundWindow() != h || GetFocus() != h)) Grab(h);
         if (Compact() && g_reveal) {  // Tahoe: os círculos ao lado da cápsula
             auto pt = Pt(l);
             for (int i = 0; i < 4; i++) {
                 auto c = CircleRect(i);
                 if (pt.x < c.left || pt.x >= c.right || pt.y >= FIELD_H) continue;
-                if (i == 0) { g_mode = 1; g_chip = 0; g_scroll = 0; ModeChanged(); Refresh(); return 0; }  // Aplicativos: a grade de apps
-                if (i == 3) {  // Área de Transferência: o histórico do Windows (Win+V)
-                    Close();
-                    INPUT in[4]{};
-                    for (auto& x : in) x.type = INPUT_KEYBOARD;
-                    in[0].ki.wVk = VK_LWIN; in[1].ki.wVk = 'V'; in[2].ki.wVk = 'V'; in[2].ki.dwFlags = KEYEVENTF_KEYUP;
-                    in[3].ki.wVk = VK_LWIN; in[3].ki.dwFlags = KEYEVENTF_KEYUP;
-                    SendInput(4, in, sizeof(INPUT));
-                    return 0;
-                }
-                g_mode = i == 1 ? 2 : 3;
-                g_chip = 0; g_scroll = 0;
-                ModeChanged();
-                Refresh();
-                return 0;
+                if (i == 0) { ResetChipRail();g_mode = 1; g_chip = 0; g_scroll = 0; ModeChanged(); Refresh(); return 0; }  // Aplicativos: a grade de apps
+                SwitchLocalMode(i+1);return 0;
             }
             if (pt.x >= PillW() && pt.y < FIELD_H) return 0;  // entre os círculos
         }
@@ -2790,6 +3569,18 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 return 0;
             }
             if (HasChips() && pt.y > FIELD_H && pt.y < ListTop()) {  // filtros
+                if(g_mode==1){
+                    if(InChipRect(pt,g_chipLeft)||InChipRect(pt,g_chipRight)){
+                        int dir=InChipRect(pt,g_chipLeft)?-1:1;
+                        g_chipOffset=chiprail::Clamp(g_chipOffset+dir*std::max(80.f,(g_chipRail.right-g_chipRail.left)*.65f),g_chipLimit);
+                        Animate();return 0;
+                    }
+                    if(InChipRect(pt,g_chipRail)){
+                        g_chipDown=true;g_chipDrag=false;g_chipPressed=ChipAt(pt);
+                        g_chipDownX=pt.x;g_chipDownOffset=g_chipNow;g_chipOffset=g_chipNow;SetCapture(h);
+                    }
+                    return 0;
+                }
                 for (int c = 0; c < (int)g_chipR.size(); c++)
                     if (in(g_chipR[c])) { g_chip = g_chip == c + 1 ? 0 : c + 1; g_scroll = 0; ModeChanged(); Refresh(); return 0; }
                 return 0;
@@ -2812,19 +3603,10 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (i < 0) { if (g_edit) EndEdit(); return 0; }  // clicar no vazio termina a edição
         if (g_rows[i].type == R_MODE) {  // macOS 27: a linha do modo entra nele (Área de Transferência: o Win+V)
             int k = g_rows[i].sect;
-            if (k == 3) {
-                Close();
-                INPUT in[4]{};
-                for (auto& x : in) x.type = INPUT_KEYBOARD;
-                in[0].ki.wVk = VK_LWIN; in[1].ki.wVk = 'V'; in[2].ki.wVk = 'V'; in[2].ki.dwFlags = KEYEVENTF_KEYUP;
-                in[3].ki.wVk = VK_LWIN; in[3].ki.dwFlags = KEYEVENTF_KEYUP;
-                SendInput(4, in, sizeof(INPUT));
-                return 0;
-            }
-            g_mode = k + 1; g_chip = 0; g_scroll = 0; ModeChanged(); Refresh();
-            return 0;
+            SwitchLocalMode(k+1);return 0;
         }
-        if (g_rows[i].type == R_APP && CanArrange()) {
+        if(g_mode==4&&g_rows[i].res>=0&&g_res[g_rows[i].res].kind==K_CLIP&&Pt(l).x>=g_rows[i].r.right-52){Open(i,true);return 0;}
+        if (Arrangable(g_rows[i]) && CanArrange()) {
             g_press = i; g_dragging = false; g_downPt = Pt(l); g_pressWasSel = i == g_sel;
             SetCapture(h);
             if (g_edit) return 0;  // o × é no soltar
@@ -2833,6 +3615,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (g_sel != i) { g_sel = i; Paint(); }
             return 0;
         }
+        if(g_edit&&g_rows[i].type==R_APP)return 0;
         if (!RowPath(i).empty()) {  // arquivo: segurar e arrastar leva para fora; o segundo clique abre ao soltar
             if (m == WM_LBUTTONDBLCLK) { Open(i, GetKeyState(VK_CONTROL) < 0); return 0; }
             g_fpress = i; g_downPt = Pt(l); g_pressWasSel = i == g_sel;
@@ -2845,6 +3628,12 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_MOUSEMOVE: {
+        if(g_chipDown){
+            if(!(w&MK_LBUTTON)){CancelChipDrag();return 0;}
+            auto pt=Pt(l);g_chipDrag|=chiprail::Dragged(g_chipDownX,pt.x);
+            if(g_chipDrag){g_chipNow=g_chipOffset=chiprail::DragOffset(g_chipDownOffset,g_chipDownX,pt.x,g_chipLimit);Paint();}
+            return 0;
+        }
         if (liquid::On() && g_open) {  // o brilho do círculo sob o ponteiro segue o mouse
             D2D1_POINT_2F np = Pt(l);
             bool was = g_spHover.y >= 0 && g_spHover.y < FIELD_H, now = np.y < FIELD_H;
@@ -2865,37 +3654,48 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (std::hypot(q.x - g_downPt.x, q.y - g_downPt.y) >= 6) StartFileDrag(h, g_fpress);
             return 0;
         }
-        if (g_press < 0 || !(w & MK_LBUTTON)) return 0;
+        if (g_press < 0) return 0;
+        if(!(w&MK_LBUTTON)||g_press>=(int)g_rows.size()||!Arrangable(g_rows[g_press])||!CanArrange()){
+            bool moved=g_dragging;ClearAppPress();
+            if(moved||g_deferredAppsRefresh)RebuildKeep();
+            return 0;
+        }
         auto p = Pt(l);
         if (!g_dragging && std::hypot(p.x - g_downPt.x, p.y - g_downPt.y) < 6) return 0;
+        g_dragPt=p;
         if (!g_dragging) {  // arrastar já entra na edição (como no Mac)
             g_dragging = true;
             KillTimer(h, T_HOLD);
             if (!g_edit) StartEdit();
         }
-        g_dragPt = p;
         float listH = PanelH() - ListTop();  // perto da borda de cima/baixo: rola
         if (p.y < ListTop() + 24) g_scroll = std::max(0.f, g_scroll - 14);
         else if (p.y > ListTop() + listH - 24) g_scroll = std::min(std::max(0.f, ListHeight() - listH), g_scroll + 14);
-        float y = p.y - ListTop() + g_scroll;
+        g_scrollNow=g_scroll; // keep hit-testing aligned with the visible drag scroll
+        float y = p.y - ListTop() + g_scrollNow;
         int t = -1; float best = 1e18f;
-        for (int k = 0; k < (int)g_rows.size(); k++) {
-            if (g_rows[k].type != R_APP) continue;
+        const int category=g_rows[g_press].appCategory;
+        auto sameGroup=[&](const Row& row){return Arrangable(row)&&row.appCategory==category;};
+        int first=g_press,last=g_press;
+        while(first>0&&sameGroup(g_rows[first-1]))--first;
+        while(last+1<(int)g_rows.size()&&sameGroup(g_rows[last+1]))++last;
+        for (int k=first;k<=last;k++) {
             float cx = (g_rows[k].r.left + g_rows[k].r.right) / 2, cy = (g_rows[k].r.top + g_rows[k].r.bottom) / 2;
             float d = (p.x - cx) * (p.x - cx) + (y - cy) * (y - cy);
             if (d < best) { best = d; t = k; }
         }
-        if (t >= 0 && t != g_press && g_press < (int)g_rows.size()) {
-            Row moved = g_rows[g_press];
-            g_rows.erase(g_rows.begin() + g_press);
-            g_rows.insert(g_rows.begin() + t, moved);
-            g_press = t;
-        }
-        Animate();
-        Paint();
+        if(apporder::Move(g_rows,g_press,t,sameGroup))g_press=t;
+        // Frame clock is already active in edit mode. Mouse events update state only.
+        ui::FrameClock(h,WM_SP_FRAME,true);
         return 0;
     }
     case WM_LBUTTONUP: {
+        if(g_chipDown){
+            int selected=ChipAt(Pt(l));bool click=!g_chipDrag&&selected>=0&&selected==g_chipPressed;
+            CancelChipDrag();
+            if(click){g_chip=g_chip==selected+1?0:selected+1;g_scroll=0;ModeChanged();Refresh();}
+            return 0;
+        }
         if (g_fpress >= 0) {
             int i = g_fpress; g_fpress = -1;
             if (GetCapture() == h) ReleaseCapture();
@@ -2903,21 +3703,20 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (g_press < 0) return 0;
-        KillTimer(h, T_HOLD);
-        if (GetCapture() == h) ReleaseCapture();
-        int i = g_press; g_press = -1;
-        if (g_dragging) {
-            g_dragging = false;
+        int i=g_press;bool moved=g_dragging;
+        ClearAppPress();
+        if(moved){
             SaveOrder();
-            Animate();
-            Paint();
+            if(g_deferredAppsRefresh)RebuildKeep();
+            else {Animate();Paint();}
             return 0;
         }
+        if(g_deferredAppsRefresh){RebuildKeep();return 0;}
         auto p = Pt(l);
         if (g_edit) {  // o ×: tira o app do painel
             if (i < (int)g_rows.size() && g_rows[i].res >= 0) {
                 float cx = (g_rows[i].r.left + g_rows[i].r.right) / 2;
-                float xx = cx - APP_ICON / 2 + 7, xy = g_rows[i].r.top + APP_ICON_TOP + 7, y = p.y - ListTop() + g_scroll;
+                float xx = cx - APP_ICON / 2 + 7, xy = g_rows[i].r.top + APP_ICON_TOP + 7, y = p.y - ListTop() + g_scrollNow;
                 if ((p.x - xx) * (p.x - xx) + (y - xy) * (y - xy) <= 14 * 14) HideApp(i);
             }
             return 0;
@@ -2925,12 +3724,44 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (RowAt(p) == i && g_pressWasSel) Open(i, GetKeyState(VK_CONTROL) < 0);  // o segundo clique abre
         return 0;
     }
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+        if(g_chipDown)CancelChipDrag();
+        if(g_press>=0||g_dragging){
+            bool moved=g_dragging;ClearAppPress();
+            if(moved||g_deferredAppsRefresh)RebuildKeep();
+        }
+        return 0;
     case WM_RBUTTONUP: {
         int i = RowAt(Pt(l));
         if ((i < 0 || g_rows[i].res < 0) && g_mode == 1 && Fold(g_query).empty()) { AppsMenu(h, l); return 0; }  // fundo do painel Apps
         if (i < 0 || g_rows[i].res < 0) return 0;
         g_sel = i; Animate(); Paint();
         const Result r = g_res[g_rows[i].res];
+        if(r.kind==K_INFO&&r.target==L"wsmfile:scope"){Open(i,false);return 0;}
+        if(GuestFile(r.target)){
+            POINT sp{(short)LOWORD(l),(short)HIWORD(l)};ClientToScreen(h,&sp);
+            g_fileDrag=true;int choice=ctxmenu::ShowItems(h,sp,{{L"Open in macOS",1},{L"Show in macOS Finder",2}});g_fileDrag=false;
+            if(g_open)Grab(h);
+            if(g_open&&(choice==1||choice==2))for(int j=0;j<(int)g_rows.size();++j)if(g_rows[j].res>=0&&g_res[g_rows[j].res].target==r.target){Open(j,choice==2);break;}
+            return 0;
+        }
+        if(r.kind==K_CLIP||r.kind==K_ACTION){
+            POINT sp{(short)LOWORD(l),(short)HIWORD(l)};ClientToScreen(h,&sp);
+            std::vector<ctxmenu::Item> menu;
+            if(r.kind==K_CLIP){menu.push_back({L"Paste",1});menu.push_back({L"Copy",2});menu.push_back({L"Remove from history",3});menu.push_back({L"Clear clipboard history...",4});}
+            else {menu.push_back({L"Run action",1});menu.push_back({L"Assign / remove quick key",5});}
+            g_fileDrag=true;int chosen=ctxmenu::ShowItems(h,sp,menu);g_fileDrag=false;
+            if(!g_open)return 0;
+            Grab(h);
+            // Nested menu can pump messages, so re-resolve the stable target, not the old index.
+            int current=-1;for(int j=0;j<(int)g_rows.size();++j)if(g_rows[j].res>=0&&g_res[g_rows[j].res].kind==r.kind&&g_res[g_rows[j].res].target==r.target){current=j;break;}
+            if(chosen==1||chosen==2){if(current>=0)Open(current,chosen==2);}
+            else if(chosen==5&&r.kind==K_ACTION){g_quickAssign=r.target;g_query.clear();g_selAll=false;QueryChanged();}
+            else if(chosen==3&&r.kind==K_CLIP){auto it=std::find_if(g_clipboard.items.begin(),g_clipboard.items.end(),[&](auto& item){return item.id==r.target;});if(it!=g_clipboard.items.end()){try{spotclip::Clipboard::DeleteItemFromHistory(it->item);}catch(...){MessageBeep(MB_ICONWARNING);}g_clipRequested=false;RequestClipboard();}}
+            else if(chosen==4&&r.kind==K_CLIP){g_fileDrag=true;int yes=MessageBoxW(h,L"Clear Windows clipboard history? This removes history items, except pinned items retained by Windows.",L"Spotlight Clipboard",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2);g_fileDrag=false;if(g_open)Grab(h);if(yes==IDYES){try{spotclip::Clipboard::ClearHistory();}catch(...){MessageBeep(MB_ICONWARNING);}g_clipRequested=false;RequestClipboard();}}
+            return 0;
+        }
         std::wstring folder, path;
         if (r.kind == K_APP) {
             if (r.target.find(L":\\") != std::wstring::npos) { path = r.target; folder = path.substr(0, path.find_last_of(L'\\')); }
@@ -2946,7 +3777,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         // "Mostrar no Finder" (abrir o local do arquivo), como no menu do Spotlight do Mac
         bool onDisk = path.find(L":\\") != std::wstring::npos;
         std::vector<ctxmenu::Item> extra;
-        if (onDisk) extra.push_back({ Tr(L"Mostrar no Finder"), 1, false, false, false, L"Ctrl+Enter", {}, 0xE838 });
+        if (onDisk) extra.push_back({ Tr(L"Mostrar no Finder"), 1, false, false, false, L"\u2318Return", {}, 0xE838 });
         if (r.kind == K_APP && g_mode == 1) extra.push_back({ Tr(L"Ocultar do Launchpad"), 2, false, false, false, L"", {}, 0xED1A });  // painel Apps
         if (!extra.empty()) ctxmenu::ExtraNext(extra);
         auto res = ctxmenu::Show(h, sp, folder, { path }, GetKeyState(VK_SHIFT) < 0);
@@ -2958,7 +3789,18 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_CONTEXTMENU: return 0;
+    case WM_MOUSEHWHEEL:
     case WM_MOUSEWHEEL: {
+        POINT pt{(short)LOWORD(l),(short)HIWORD(l)};ScreenToClient(h,&pt);
+        float sc=Sc();D2D1_POINT_2F dp{pt.x/sc,pt.y/sc};
+        bool horizontal=m==WM_MOUSEHWHEEL;
+        bool over=InChipRect(dp,g_chipRail)||InChipRect(dp,g_chipLeft)||InChipRect(dp,g_chipRight);
+        if(g_mode==1&&HasChips()&&g_chipLimit>0&&(horizontal||over||(GET_KEYSTATE_WPARAM(w)&MK_SHIFT))){
+            float delta=GET_WHEEL_DELTA_WPARAM(w)/120.f*(horizontal?1.f:-1.f)*96.f;
+            if(!g_chipDown){g_chipOffset=chiprail::Clamp(g_chipOffset+delta,g_chipLimit);Animate();}
+            return 0;
+        }
+        if(horizontal)return 0;
         float listH = PanelH() - ListTop();
         g_scroll = std::clamp(g_scroll - GET_WHEEL_DELTA_WPARAM(w) / 120.f * ROW_H * 2, 0.f, std::max(0.f, ListHeight() - listH));
         Animate();
@@ -3049,7 +3891,10 @@ bool spotlight::Create(HINSTANCE hi) {
         g_tfCell->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         g_tfCell->SetTrimming(&tr, nullptr);
     }
+    AddClipboardFormatListener(g_wnd);
     ScanApps();
+    WarmLocal(false);
+    if(wcsstr(GetCommandLineW(),L"--spotlight-verify-local"))SetTimer(g_wnd,T_VERIFY_LOCAL,3500,nullptr);
     return true;
 }
 
@@ -3059,6 +3904,31 @@ void spotlight::Rescan() { ScanApps(); }
 void spotlight::ClickedDesktop() { if (g_open && g_wnd) PostMessageW(g_wnd, WM_SP_FORA, 0, 0); }
 
 bool spotlight::IsOpen() { return g_open; }
+
+void spotlight::TrimIdleIcons() {
+    // Called only on the shell UI thread; never release a bitmap while painting.
+    if (g_open || g_visible || !g_closeAt || anim::Now() - g_closeAt < 60000) return;
+    std::lock_guard<std::mutex> lock(g_iconMu);
+    constexpr size_t maxEntries = 96;
+    constexpr size_t maxBytes = 24u * 1024u * 1024u;
+    auto bytes = [](const Icon& i) -> size_t {
+        return i.px.capacity() + (i.bmp ? size_t(i.w) * i.h * 4 : 0);
+    };
+    size_t total = 0;
+    for (const auto& [key, i] : g_icons) total += bytes(i);
+    while (g_icons.size() > maxEntries || total > maxBytes) {
+        auto victim = g_icons.end();
+        for (auto it = g_icons.begin(); it != g_icons.end(); ++it) {
+            if (it->second.loading) continue;
+            if (victim == g_icons.end() || it->second.lastUse < victim->second.lastUse)
+                victim = it;
+        }
+        if (victim == g_icons.end()) break;
+        total -= bytes(victim->second);
+        if (victim->second.bmp) victim->second.bmp->Release();
+        g_icons.erase(victim);
+    }
+}
 
 static void OpenWith(int mode);
 
@@ -3073,16 +3943,18 @@ void spotlight::OpenMode(int mode) {
     if (!g_open && GetTickCount() - g_closedAt < 300) return;  // o clique no Dock acabou de fechar (perdeu o foco)
     g_query.clear();
     g_chip = 0;
-    if (g_open) { g_mode = mode; g_scroll = 0; ModeChanged(); Refresh(); return; }
+    if (g_open) { SwitchLocalMode(mode);return; }
     OpenWith(mode);
 }
 
 static void OpenWith(int mode) {
+    ResetChipRail();
     g_open = true;
+    WarmLocal(true);
     menubar::SoundChanged(false);  // o ícone da barra ganha a cápsula do Tahoe
     if (g_appsAt && GetTickCount64() - g_appsAt > 5 * 60 * 1000) ScanApps();  // por garantia: o vigia (instalados.cpp) já avisa na hora
     if (mode >= 0) g_mode = mode;
-    else if (g_query.empty()) g_mode = 0;  // reabre na cápsula com os círculos
+    else {g_mode=0;g_chip=0;}  // reabre na cápsula com os círculos
     if (!g_visible) Metricas();  // tema (ou o modo Apps, mais largo) pode ter mudado desde a última vez
     g_scroll = 0;
     g_openAt = anim::Now();
@@ -3098,8 +3970,9 @@ static void OpenWith(int mode) {
     g_selAll = !g_query.empty();  // como no Mac: reabre com a última busca, toda selecionada
     Rebuild();
     if (!wasVisible) { g_pill = W; g_reveal = false; g_revealAt = -1e9; }  // nasce como a cápsula comprida (Tahoe), sem os círculos
+    PlaceRect();  // initialize g_maxPanelH against live Dock bounds before computing PanelH()
     if (mode >= 1 && ModePanel()) { Layout(); g_h = PanelH(); g_scrollNow = 0; g_pill = W; ModeChanged(); }  // painel de modo (Apps): já nasce do tamanho final
-    if (!g_query.empty() && Fold(g_query).size() >= 2) { ++g_gen; SetTimer(g_wnd, T_SEARCH, 10, nullptr); }
+    if(!g_query.empty())QueryChanged();
     Place();
     Animate();
     Paint();
@@ -3109,8 +3982,11 @@ static void OpenWith(int mode) {
         g_prevFg = fg && pid != GetCurrentProcessId() ? fg : nullptr;
     }
     g_regrabs = 0;
+    shell::LiberaFrente();
     ShowWindow(g_wnd, SW_SHOW);
     Grab(g_wnd);
+    if (GetForegroundWindow() != g_wnd || GetFocus() != g_wnd) SetTimer(g_wnd, T_REGRAB, 20, nullptr);
+    if(g_mode==4){RequestClipboard();Refresh();}
     g_caretOn = true;
     SetTimer(g_wnd, T_CARET, 530, nullptr);
 }

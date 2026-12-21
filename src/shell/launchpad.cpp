@@ -1,3 +1,4 @@
+#include "../comum/iconnorm.h"
 // Launchpad, como no macOS Sequoia (medido no vídeo de referência, tela de 1080): o papel de parede
 // desfocado cobre a tela (as janelas somem), campo de busca no topo, grade de 7 × 5 apps com o nome
 // embaixo, bolinhas de página e o Dock por cima. Tudo na GPU, animado no ritmo do monitor.
@@ -8,16 +9,21 @@
 // com mola e o sumir o DWM faz sozinho, na placa de vídeo. Ajuste: launchpad_motor=composicao (padrão)
 // ou antigo (quadro a quadro).
 #include "shell.h"
+#include "wsm-icon-style-local.h"
+#include "launchpad-categories-local.h"
 #include "../comum/composicao.h"  // teclados com composição (coreano, japonês, chinês)
 
 // Tahoe: o estilo dos ícones (Escuro, Transparente, Tingido) também no Launchpad, como no Dock
-static ID2D1Bitmap* StyledBitmap(ID2D1RenderTarget* rt, UINT w, UINT h, const std::vector<BYTE>& px) {
-    std::wstring st = ui::IconStyle();  // (StyleCheck, mais abaixo, solta os ícones quando o estilo ou a cor mudam)
-    std::vector<BYTE> c = px;
-    dock::Cela(w, h, c);  // issue #45: o quadrado cinza do macOS 26, como no Dock
-    if (st == L"padrao") return ui::Bitmap(rt, w, h, c);
-    ui::StyleIcon(w, h, c, st);
-    return ui::Bitmap(rt, w, h, c);
+static ID2D1Bitmap* StyledBitmap(ID2D1RenderTarget* rt,UINT w,UINT h,const std::vector<BYTE>& px,const std::wstring& name,const std::wstring& exe) {
+    const auto st=ui::IconStyle();
+    UINT vw=w,vh=h;std::vector<BYTE> c;
+    if(!wsm_icon::AppVariant(name,exe,st,vw,vh,c)){
+        if(!apps::HasCustomIcon(name,exe)&&wsm_icon::PhoneArt(exe,vw,vh,c)){}
+        else c=px;
+        wsm_icon::Style(vw,vh,c,st);
+    }
+    ui::Downscale(vw,vh,c,std::max(w,h));
+    return ui::Bitmap(rt,vw,vh,c);
 }
 #include "../comum/simbolos.h"
 #include <dcomp.h>
@@ -32,9 +38,16 @@ static ID2D1Bitmap* StyledBitmap(ID2D1RenderTarget* rt, UINT w, UINT h, const st
 #include <thread>
 #include "../comum/idioma.h"
 #include "../menu/context_menu.h"
+#include "installed_apps.h"
 
 namespace {
 
+static std::wstring IconIdentity(const std::wstring& parsing){
+    std::wstring p=parsing;for(auto& c:p)c=towlower(c);
+    if(p.ends_with(L".exe"))return parsing;
+    if(p.starts_with(L"wsm.app.")||p.find(L'!')!=std::wstring::npos)return L"aumid:"+p;
+    return L"";
+}
 struct LApp;
 std::wstring NomeDe(const LApp& a);  // o nome escolhido (Renomear…), mais abaixo
 struct LApp {
@@ -42,6 +55,7 @@ struct LApp {
     UINT w = 0, h = 0;
     std::vector<BYTE> px;
     bool mac = false;             // ícone do pacote do Sequoia
+    bool proprio = false;         // app nosso sem atalho no Menu Iniciar: parsing é o caminho do exe (issue #174)
     ID2D1Bitmap* bmp = nullptr;
 };
 std::wstring NomeDe(const LApp& a) {
@@ -193,6 +207,36 @@ void Loader() {
         }
         folder->Release();
     }
+    // issue #174: rodando direto do zip (sem o WacOSSetup) não há atalhos no Menu Iniciar e os nossos apps sumiam do
+    // Launchpad. Os que faltam entram pelo exe da pasta do Shell.
+    {
+        wchar_t me[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, me, MAX_PATH);
+        std::wstring dir = me;
+        dir = dir.substr(0, dir.find_last_of(L'\\') + 1);
+        static const wchar_t* nossos[][2] = {
+            { L"WacOSFinder", L"Finder" }, { L"WacOSSettings", L"System Settings" }, { L"WacOSActivityMonitor", L"Activity Monitor" },
+            { L"WacOSTerminal", L"Terminal" }, { L"WacOSCalculator", L"Calculator" }, { L"WacOSNotes", L"Notes" },
+            { L"WacOSScreenshot", L"Screenshot" }, { L"WacOSPreview", L"Preview" }, { L"WacOSReminders", L"Reminders" },
+            { L"WacOSCalendar", L"Calendar" }, { L"WacOSTextEdit", L"TextEdit" }, { L"WacOSClock", L"Clock" },
+            { L"WacOSWeather", L"Weather" }, { L"WacOSContacts", L"Contacts" }, { L"WacOSPhotos", L"Photos" },
+            { L"WacOSTimeMachine", L"Time Machine" }, { L"WacOSMusic", L"Music" }, { L"WacOSQuickTime", L"QuickTime Player" } };
+        for (auto& n : nossos) {
+            std::wstring exe = dir + n[0] + L".exe", low = std::wstring(n[0]) + L".exe";
+            for (auto& c : low) c = towlower(c);
+            if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            bool tem = false;
+            for (auto& a : found) {
+                std::wstring p = a.parsing;
+                for (auto& c : p) c = towlower(c);
+                if (p.size() >= low.size() && !p.compare(p.size() - low.size(), low.size(), low)) { tem = true; break; }
+            }
+            if (!tem) {  // o nome no idioma do WacOS (antes ficava o inglês da tabela em qualquer idioma)
+                LApp a; std::wstring nome = apps::OurName(exe);
+                a.name = nome.empty() ? n[1] : nome; a.parsing = exe; a.proprio = true; found.push_back(std::move(a));
+            }
+        }
+    }
     std::sort(found.begin(), found.end(), [](const LApp& a, const LApp& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0; });
     found.erase(std::unique(found.begin(), found.end(), [](const LApp& a, const LApp& b) { return !_wcsicmp(a.name.c_str(), b.name.c_str()); }), found.end());
     int px = 256;
@@ -215,17 +259,15 @@ void Loader() {
     }
     for (auto& a : found) {
         if (!a.px.empty()) continue;
-        std::wstring exe;
-        if (a.parsing.size() > 4 && !_wcsicmp(a.parsing.c_str() + a.parsing.size() - 4, L".exe")) exe = a.parsing;
-        std::wstring png = apps::PackIconByName(a.name, exe);
-        if (!png.empty() && ui::LoadPng(png, a.w, a.h, a.px)) { a.mac = true; ui::Downscale(a.w, a.h, a.px, keep); continue; }
-        if (ui::ShellImage(L"shell:AppsFolder\\" + a.parsing, px, a.w, a.h, a.px, false)) { ui::TrimToSquare(a.w, a.h, a.px); ui::Downscale(a.w, a.h, a.px, keep); }
+        std::wstring exe=IconIdentity(a.parsing);
+        std::wstring png=apps::PackIconByName(a.name,exe);
+        if (!png.empty() && ui::LoadPng(png, a.w, a.h, a.px)) { a.mac = true; if(!liquid::Leopard())iconnorm::Normalize(a.w,a.h,a.px,liquid::Golden()||ui::Dark(),true,keep); else ui::Downscale(a.w,a.h,a.px,keep); continue; }
+        if (ui::ShellImage(L"shell:AppsFolder\\" + a.parsing, px, a.w, a.h, a.px, false)) { if(!liquid::Leopard()&&iconnorm::Normalize(a.w,a.h,a.px,liquid::Golden()||ui::Dark(),false,keep))a.mac=true; else {ui::TrimToSquare(a.w, a.h, a.px); ui::Downscale(a.w, a.h, a.px, keep);} }
     }
     size_t n = found.size();
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (!reload) { g_all = std::move(found); g_ready = true; }
-        else { g_pending = std::move(found); g_hasPending = true; }  // a janela pode estar desenhando os bitmaps de g_all
+        {g_pending=std::move(found);g_hasPending=true;}  // a janela pode estar desenhando os bitmaps de g_all
     }
     g_scannedAt = GetTickCount64();
     Log(L"launchpad: %zu apps%ls", n, reload ? L" (lista atualizada)" : L"");
@@ -239,43 +281,27 @@ void Scan() {
     bool idle = false;
     if (!g_scanning.compare_exchange_strong(idle, true)) return;
     std::thread([] {
-        while (g_scanAgain.exchange(false)) Loader();
-        g_scanning = false;
+        for(;;){
+            while(g_scanAgain.exchange(false))Loader();
+            g_scanning=false;
+            if(!g_scanAgain.load())break;
+            bool idle=false;if(!g_scanning.compare_exchange_strong(idle,true))break;
+        }
     }).detach();
 }
 
 // ---- Tahoe ("Apps"): categorias, como os filtros do Apps do macOS 26. O Windows não diz a categoria
 // de um app; então ela sai do nome (palavras-chave), na ordem desta lista. 0 = todos.
-const wchar_t* const CATS[] = { L"Todos", L"Produtividade", L"Criatividade", L"Utilitários", L"Desenvolvimento", L"Entretenimento", L"Social", L"Jogos", L"Outros" };
-const int NCATS = 9;
+const wchar_t* const CATS[] = { L"Todos", L"Produtividade", L"Criatividade", L"Jogos", L"Social", L"Entretenimento", L"Engenharia", L"Desenvolvimento", L"Outros", L"Utilitários", L"Auxiliares" };
+const int NCATS = lpcat::Count;
+static_assert(_countof(CATS)==NCATS);
 int g_cat = 0;
-
-int CategoryOf(const std::wstring& name) {
-    std::wstring n = L" " + name + L" ";
-    for (auto& c : n) c = towlower(c);
-    static const std::vector<std::vector<const wchar_t*>> words = {
-        {},
-        { L"word", L"excel", L"powerpoint", L"outlook", L"onenote", L"office", L"teams", L"notion", L"notas", L"notes", L"calendário", L"calendar",
-          L"mail", L"acrobat", L"pdf", L"to do", L"todo", L"zoom", L"chrome", L"edge", L"firefox", L"opera", L"brave", L"vivaldi", L"navegador" },
-        { L"photoshop", L"illustrator", L"premiere", L"after effects", L"lightroom", L"blender", L"gimp", L"krita", L"paint", L"ableton", L" live ",
-          L"fl studio", L"audacity", L" obs", L"davinci", L"figma", L"canva", L"capcut", L"reaper", L"fotos", L"photos", L"câmera", L"camera",
-          L"clipchamp", L"cubase", L"studio one", L"inkscape", L"affinity", L"vegas", L"sony", L"izotope", L"native instruments", L"serum", L"splice" },
-        { L"terminal", L"powershell", L"prompt", L"calculadora", L"calculator", L"monitor", L"gerenciador", L"ajustes", L"settings", L"configura",
-          L"painel de controle", L"control panel", L"7-zip", L"winrar", L"finder", L"bloco de notas", L"notepad", L"ferrament", L"tool", L"captura",
-          L"snipping", L"relógio", L"clock", L"defender", L"segurança", L"update", L"driver", L"nvidia", L"amd ", L"intel", L"realtek", L"logitech",
-          L"bluetooth", L"disco", L"backup", L"onedrive", L"dropbox", L"google drive", L"vpn", L"utilit", L"mapa de caracteres", L"lupa", L"teclado" },
-        { L"visual studio", L"vs code", L" code", L"git", L"python", L"node", L"android studio", L"intellij", L"pycharm", L"docker", L"wsl",
-          L"ubuntu", L"claude", L"cursor", L"postman", L"sql", L"unity", L"unreal", L"godot", L"java", L"developer", L"sdk" },
-        { L"spotify", L"netflix", L"prime video", L"youtube", L"vlc", L"música", L"music", L" tv", L"filmes", L"movies", L"media player",
-          L"twitch", L"deezer", L"disney", L"plex", L"kindle", L"podcast" },
-        { L"discord", L"whatsapp", L"telegram", L"instagram", L"facebook", L"messenger", L"twitter", L" x ", L"signal", L"skype", L"slack", L"reddit" },
-        { L"steam", L"epic games", L"xbox", L"game", L"jogo", L"minecraft", L"roblox", L"battle.net", L"riot", L"valorant", L"league of",
-          L"ea app", L"ubisoft", L"gog", L"solitaire", L"paciência", L"fortnite" },
-    };
-    for (int k = 1; k < (int)words.size(); k++)
-        for (auto* w : words[k]) if (n.find(w) != std::wstring::npos) return k;
-    return NCATS - 1;  // Outros
+int CategoryOf(const std::wstring& name,const std::wstring& parsing=L""){
+    int cat=lpcat::Classify(name,parsing);
+    if(cat!=lpcat::Helpers&&launchpad::AppDoSistema(name,parsing))return lpcat::Utilities;
+    return cat;
 }
+int CatOf(const LApp& a){return CategoryOf(a.name,a.parsing);}
 
 void Filter() {
     g_view.clear();
@@ -283,7 +309,7 @@ void Filter() {
     for (auto& c : q) c = towlower(c);
     bool cats = liquid::On() && g_cat > 0;
     for (int i = 0; i < (int)g_all.size(); i++) {
-        if (cats && CategoryOf(g_all[i].name) != g_cat) continue;
+        if (cats && CatOf(g_all[i]) != g_cat) continue;
         if (launchpad::Escondido(g_all[i].name, g_all[i].parsing)) continue;  // tirado (modo tremendo, botão direito) ou do sistema
         if (!q.empty()) {
             std::wstring n = g_all[i].name;
@@ -291,6 +317,12 @@ void Filter() {
             if (n.find(q) == std::wstring::npos) continue;
         }
         g_view.push_back(i);
+    }
+    if(shell::Setting(L"apps_sort_local",L"category")!=L"name"&&!cats){
+        std::vector<std::vector<int>> groups(NCATS);
+        for(int i:g_view)groups[CatOf(g_all[i])].push_back(i);
+        g_view.clear();
+        for(int c=1;c<NCATS;c++)g_view.insert(g_view.end(),groups[c].begin(),groups[c].end());
     }
     int pages = std::max(1, (int)(g_view.size() + PER_PAGE - 1) / PER_PAGE);
     g_page = std::clamp(g_page, 0, pages - 1);
@@ -342,7 +374,7 @@ std::vector<D2D1_RECT_F> CatRects(const Geo& g) {
     std::vector<D2D1_RECT_F> r;
     float gap = 8 * g.k, h = 30 * g.k, y = 80 * g.k, total = -gap;
     std::vector<float> w;
-    for (int i = 0; i < NCATS; i++) { w.push_back(ui::TextWidth(g_tfSearch, Tr(CATS[i])) + 30 * g.k); total += w.back() + gap; }
+    for (int i = 0; i < NCATS; i++) { w.push_back(ui::TextWidth(g_tfSearch, launchpad::CategoryName(i)) + 30 * g.k); total += w.back() + gap; }
     float x = g.W / 2 - total / 2;
     for (int i = 0; i < NCATS; i++) { r.push_back({ x, y, x + w[i], y + h }); x += w[i] + gap; }
     return r;
@@ -436,13 +468,14 @@ std::vector<std::pair<std::wstring, std::vector<int>>> ApSections() {
     for (auto& a : apps::list) {
         if (!a.pinned || a.finder) continue;
         for (int i = 0; i < (int)g_all.size(); i++)
-            if (!_wcsicmp(g_all[i].name.c_str(), a.name.c_str())) { sugg.push_back(i); break; }
+            if (!_wcsicmp(g_all[i].name.c_str(), a.name.c_str()) &&
+                std::find(g_view.begin(),g_view.end(),i)!=g_view.end()&&lpcat::Primary(CatOf(g_all[i]))) { sugg.push_back(i); break; }
     }
     if (!sugg.empty()) out.push_back({ Tr(L"Sugestões"), sugg });
     for (int k = 1; k < NCATS; k++) {
         std::vector<int> v;
-        for (int i : g_view) if (CategoryOf(g_all[i].name) == k) v.push_back(i);
-        if (!v.empty()) out.push_back({ Tr(CATS[k]), v });
+        for (int i : g_view) if (CatOf(g_all[i]) == k) v.push_back(i);
+        if (!v.empty()) out.push_back({ launchpad::CategoryName(k), v });
     }
     return out;
 }
@@ -501,8 +534,9 @@ void PaintApps(ID2D1DeviceContext* dc, const Geo& g, float ease) {
     D2D1_RECT_F clip = D2D1::RectF(P.left, P.top + AP_HEAD + 1, P.right, P.bottom - 8);
     dc->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_ALIASED);
     float y = clip.top + 6 - g_apScroll, cell = (AP_W - 2 * AP_PAD) / AP_COLS;
-    auto secs = ApSections();
     std::lock_guard<std::mutex> lk(g_mu);
+    auto secs=ApSections();
+    StyleCheck();
     for (int si = 0; si < (int)secs.size(); si++) {
         auto& [title, list] = secs[si];
         if (si > 0) { br->SetColor(line); dc->FillRectangle(D2D1::RectF(P.left + AP_PAD, y - 0.5f, P.right - AP_PAD, y + 0.5f), br); }
@@ -521,12 +555,12 @@ void PaintApps(ID2D1DeviceContext* dc, const Geo& g, float ease) {
         int n = (more || !g_query.empty()) ? (int)list.size() : std::min<int>((int)list.size(), AP_COLS);
         for (int k = 0; k < n; k++) {
             if (k > 0 && k % AP_COLS == 0) y += AP_ROW;
+            if(y+AP_ROW<clip.top||y>clip.bottom)continue;
             LApp& a = g_all[list[k]];
             float cx = P.left + AP_PAD + cell * (k % AP_COLS + 0.5f);
             float art = a.mac ? AP_ICON : AP_ICON * 0.80f;
             D2D1_RECT_F ir = D2D1::RectF(cx - art / 2, y + 4 + (AP_ICON - art) / 2, cx + art / 2, y + 4 + (AP_ICON + art) / 2);
-            StyleCheck();
-            if (!a.bmp && !a.px.empty()) a.bmp = StyledBitmap(dc, a.w, a.h, a.px);
+            if (!a.bmp && !a.px.empty()) a.bmp = StyledBitmap(dc,a.w,a.h,a.px,a.name,IconIdentity(a.parsing));
             if (a.bmp && ir.bottom > clip.top && ir.top < clip.bottom) dc->DrawBitmap(a.bmp, ir, 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             if (list[k] == g_press) { br->SetColor(D2D1::ColorF(0, 0, 0, 0.25f)); dc->FillRoundedRectangle(D2D1::RoundedRect(ir, art * 0.22f, art * 0.22f), br); }
             br->SetColor(text);
@@ -593,9 +627,9 @@ void Paint() {
             if (i == g_cat) { br->SetColor(D2D1::ColorF(1, 1, 1, 0.30f)); dc->FillRoundedRectangle(D2D1::RoundedRect(cr[i], pr, pr), br); liquid::Rim(dc, cr[i], pr, true, 0.9f); }
             else liquid::Tile(dc, cr[i], pr, true, 0.6f);
             br->SetColor(D2D1::ColorF(1, 1, 1, i == g_cat ? 1.f : 0.85f));
-            float tw2 = ui::TextWidth(g_tfSearch, Tr(CATS[i]));
+            float tw2 = ui::TextWidth(g_tfSearch, launchpad::CategoryName(i));
             float cx = (cr[i].left + cr[i].right) / 2;
-            dc->DrawTextW(Tr(CATS[i]), (UINT32)wcslen(Tr(CATS[i])), g_tfSearch, D2D1::RectF(cx - tw2 / 2, cr[i].top, cx + tw2 / 2 + 4, cr[i].bottom), br);
+            dc->DrawTextW(launchpad::CategoryName(i), (UINT32)wcslen(launchpad::CategoryName(i)), g_tfSearch, D2D1::RectF(cx - tw2 / 2, cr[i].top, cx + tw2 / 2 + 4, cr[i].bottom), br);
         }
     } else if (liquid::Leopard() && g_query.empty()) {
         // Mac OS X (o Launchpad do Lion): sem campo de busca; digitar ainda filtra, e aí o campo aparece
@@ -620,6 +654,7 @@ void Paint() {
             br->SetColor(D2D1::ColorF(1, 1, 1, 0.6f));
             dc->DrawTextW(Tr(L"Carregando apps…"), (UINT32)wcslen(Tr(L"Carregando apps…")), g_tfLabel, D2D1::RectF(0, g.H / 2 - 20, g.W, g.H / 2 + 20), br);
         } else {
+            StyleCheck();
             float px = PageNow();
             D2D1_MATRIX_3X2_F base; dc->GetTransform(&base);
             int p0 = std::max(0, (int)std::floor(px)), p1 = std::min(Pages() - 1, (int)std::ceil(px));
@@ -633,8 +668,7 @@ void Paint() {
                 if (c.x < -g.step || c.x > g.W + g.step) continue;
                 float art = a.mac ? g.icon : g.icon * 0.80f;  // ícones do Windows: o tamanho do desenho dos do Mac
                 D2D1_RECT_F dr{ c.x - art / 2, c.y - art / 2, c.x + art / 2, c.y + art / 2 };
-                StyleCheck();
-                if (!a.bmp && !a.px.empty()) a.bmp = StyledBitmap(dc, a.w, a.h, a.px);
+                if (!a.bmp && !a.px.empty()) a.bmp = StyledBitmap(dc,a.w,a.h,a.px,a.name,IconIdentity(a.parsing));
                 if (g_jiggle) {  // balança uns 2 graus, cada um no seu ritmo, como no Mac
                     float tt = (float)((anim::Now() - g_jiggleAt) / 1000.0);
                     float ang = 2.0f * std::sin(tt * 6.2832f * 3.4f + k * 1.7f);
@@ -772,6 +806,12 @@ void Close() {
 
 void Launch(int i) {
     if (i < 0 || i >= (int)g_all.size()) return;
+    if (g_all[i].proprio) {  // app nosso sem atalho: o exe direto
+        ShellExecuteW(nullptr, L"open", g_all[i].parsing.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        Log(L"launchpad: abrindo %ls", g_all[i].name.c_str());
+        Close();
+        return;
+    }
     std::wstring target = L"shell:AppsFolder\\" + g_all[i].parsing;
     if (shell::OpenCalculator(target)) { Close(); return; }  // a Calculadora do Windows: abre a nossa
     if (apps::LaunchNoOcclusion(target)) { Close(); return; }  // Chrome, Discord...: miniatura viva no Mission Control
@@ -815,8 +855,8 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             for (auto& a : g_all) if (a.bmp) a.bmp->Release();
             g_all = std::move(g_pending);
             g_pending.clear();
-            g_hasPending = false;
-            g_press = -1;
+            g_hasPending = false;g_ready=true;
+            g_press = -1;KillTimer(h,T_LP_HOLD);
         }
         Filter();
     }
@@ -838,6 +878,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_LP_FRAME: {
+        ui::FrameAck(h,WM_LP_FRAME);
         double now = anim::Now();
         if (g_closing && now - g_closingAt >= ANIM_MS) {
             ui::FrameClock(h, WM_LP_FRAME, false);
@@ -849,6 +890,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         Paint();
         return 0;
     }
+    case WM_CAPTURECHANGED: if(g_press>=0){g_press=-1;KillTimer(h,T_LP_HOLD);Paint();}return 0;
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) { if (g_open && !g_closing) Log(L"launchpad: perdeu o foco, fechando"); Close(); } return 0;
     case WM_LBUTTONDOWN: {
         Geo g = Layout();
@@ -863,7 +905,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetCapture(h); Paint(); return 0;
     }
     case WM_LBUTTONUP: {
-        ReleaseCapture();
+        int held=g_press;g_press=-1;ReleaseCapture();g_press=held;
         Geo g = Layout();
         if (liquid::On()) {
             auto pt = Pt(l);
@@ -968,20 +1010,22 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         std::wstring path = L"shell:AppsFolder\\" + g_all[idx].parsing, name = g_all[idx].name, exe;
-        if (g_all[idx].parsing.size() > 4 && !_wcsicmp(g_all[idx].parsing.c_str() + g_all[idx].parsing.size() - 4, L".exe")) exe = g_all[idx].parsing;
+        exe=IconIdentity(g_all[idx].parsing);
         // ícone próprio (como o Obter Informações do Mac): escolher outro ou voltar ao original
         std::vector<ctxmenu::Item> extra{ { Tr(L"Ocultar do Launchpad"), 2, false, false, false, L"", {}, 0xED1A },
                                           { Tr(L"Alterar Ícone…"), 3, false, false, false, L"", {}, 0xEB9F } };
         if (apps::HasCustomIcon(name, exe)) extra.push_back({ Tr(L"Restaurar Ícone Original"), 4, false, false, false, L"", {}, 0xE7A7 });
         extra.push_back({ Tr(L"Renomear…"), 5, false, false, false, L"", {}, 0xE8AC });  // pedido no Discord
+        extra.push_back({ installed_apps::MenuLabel(), 6, false, false, false, L"", {}, 0xE74D });
         ctxmenu::ExtraNext(extra);
-        auto res = ctxmenu::Show(h, sp, L"shell:AppsFolder", { path }, GetKeyState(VK_SHIFT) < 0);
+        auto res = ctxmenu::Show(h, sp, L"shell:AppsFolder", { path }, GetKeyState(VK_SHIFT) < 0, true);
         ctxmenu::ExtraNext({});
         Log(L"launchpad: menu de %ls%ls", name.c_str(), res.chosen ? L" (comando escolhido)" : L"");
         if (res.extra == 2) { launchpad::Ocultar(name); { std::lock_guard<std::mutex> lk(g_mu); Filter(); } Paint(); return 0; }
         if (res.extra == 3) { Close(); apps::ChooseIcon(name, exe); return 0; }  // o Launchpad cobre a tela: fecha antes da janela de Abrir
         if (res.extra == 4) { apps::RestoreIcon(name, exe); return 0; }
         if (res.extra == 5) { Close(); apps::Renomear(name, exe); return 0; }
+        if (res.extra == 6 || res.verb == L"uninstall") { Close(); installed_apps::Open(name); return 0; }
         if (res.chosen) Close();
         return 0;
     }
@@ -1113,5 +1157,10 @@ void launchpad::Toggle() {
 }
 
 int launchpad::Category(const std::wstring& appName) { return CategoryOf(appName); }
+int launchpad::Category(const std::wstring& appName,const std::wstring& parsing){return CategoryOf(appName,parsing);}
 int launchpad::CategoryCount() { return NCATS; }
-const wchar_t* launchpad::CategoryName(int k) { return k >= 0 && k < NCATS ? Tr(CATS[k]) : L""; }
+const wchar_t* launchpad::CategoryName(int k) {
+    if(k==lpcat::Engineering)return TrPick(L"Engenharia",L"Engineering");
+    if(k==lpcat::Helpers)return TrPick(L"Auxiliares",L"Helpers");
+    return k>=0&&k<NCATS?Tr(CATS[k]):L"";
+}

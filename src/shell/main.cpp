@@ -1,9 +1,16 @@
-﻿// Shell.exe: barra de menus + Dock + bandeja no estilo do macOS Sequoia, por cima do Explorador.
+// Shell.exe: barra de menus + Dock + bandeja no estilo do macOS Sequoia, por cima do Explorador.
 // Enquanto roda, esconde a barra de tarefas do Windows e ajusta a área de trabalho; ao sair
 // (menu do logo → Sair do Shell, Ctrl+Alt+Shift+F12, ou erro), devolve tudo como estava.
 #include "shell.h"
+#include "display-policy-local.h"
+#include "../comum/mackeys-local.h"
+#include "../comum/graphics-recovery-local.h"
+#include <wtsapi32.h>
+#pragma comment(lib,"wtsapi32.lib")
 #include "../comum/simbolos.h"
 #include "../comum/ajustes_arquivo.h"
+#include "../comum/idioma.h"
+#include "../comum/nuvem.h"
 #include "../menu/context_menu.h"
 #include <shlobj.h>
 #include <propkey.h>
@@ -51,6 +58,56 @@ static RECT g_origWork;
 static std::vector<HWND> g_hiddenBars;
 static std::map<std::wstring, std::wstring> g_settings;
 static bool g_quitting;
+static std::mutex g_graphicsMx;
+static localgraphics::FaultWindow g_graphicsFaults;
+static ULONGLONG g_graphicsAttempt=0;
+void localgraphics::Report(HRESULT hr){
+    if(!Lost(hr))return;
+    std::lock_guard<std::mutex> lock(g_graphicsMx);
+    g_graphicsFaults.Note(hr,GetTickCount64());
+}
+static bool GraphicsSessionReady(){
+    if(bloqueio::Active())return false;
+    LPWSTR info=nullptr;DWORD bytes=0;
+    if(!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,WTS_CURRENT_SESSION,WTSConnectState,&info,&bytes))return false;
+    bool active=bytes>=sizeof(WTS_CONNECTSTATE_CLASS)&&*(WTS_CONNECTSTATE_CLASS*)info==WTSActive;
+    WTSFreeMemory(info);
+    if(!active)return false;
+    HDESK d=OpenInputDesktop(0,FALSE,DESKTOP_READOBJECTS);
+    if(!d)return false;
+    wchar_t name[64]{};DWORD needed=0;
+    bool normal=GetUserObjectInformationW(d,UOI_NAME,name,sizeof(name),&needed)&&!_wcsicmp(name,L"Default");
+    CloseDesktop(d);
+    if(!normal)return false;
+    bool busy=false;
+    EnumWindows([](HWND h,LPARAM param)->BOOL{
+        if(!IsWindowVisible(h))return TRUE;
+        wchar_t cls[80]{};GetClassNameW(h,cls,80);
+        if(!wcscmp(cls,L"OperationStatusWindow")||!wcscmp(cls,L"ShellProgresso")||
+           !wcscmp(cls,L"WacOSFileOperationProgress")||!wcscmp(cls,L"ShellAlerta")||!wcscmp(cls,L"#32770")){
+            *reinterpret_cast<bool*>(param)=true;return FALSE;
+        }
+        return TRUE;
+    },reinterpret_cast<LPARAM>(&busy));
+    return !busy;
+}
+static const wchar_t* GraphicsRecoveryKey=L"Software\\WacOS\\DeviceLocalRecovery";
+static std::wstring GraphicsRecoveryValue(){
+    DWORD session=0;ProcessIdToSessionId(GetCurrentProcessId(),&session);
+    return L"GraphicsRestartTick-"+std::to_wstring(session);
+}
+static bool GraphicsRecoveryDue(){
+    if(g_quitting||shell::nativo)return false;
+    ULONGLONG now=GetTickCount64();
+    {std::lock_guard<std::mutex> lock(g_graphicsMx);if(!g_graphicsFaults.Due(now))return false;}
+    if(localgraphics::Cooldown(g_graphicsAttempt,now))return false;
+    ULONGLONG prev=0;DWORD cb=sizeof(prev);
+    RegGetValueW(HKEY_CURRENT_USER,GraphicsRecoveryKey,GraphicsRecoveryValue().c_str(),RRF_RT_REG_QWORD,nullptr,&prev,&cb);
+    if(localgraphics::Cooldown(prev,now)||!GraphicsSessionReady())return false;
+    if(ctxmenu::IsOpen()){ctxmenu::Close();return false;}
+    g_graphicsAttempt=now;
+    return true;
+}
 static bool g_crashed, g_sessionEnding;  // Restore() sem abrir o Explorador (o vigia ou o logoff cuidam)
 
 // ---- tecla Windows: sozinha abre o Launchpad; com outra tecla (Win+E, Win+D, Win+L...) segue para o
@@ -82,10 +139,15 @@ static volatile bool g_macKeys = true;
 // issue #64: Win+H no Windows é a digitação por voz; com os atalhos do Mac ele ocultava o app (Cmd+H). atalho_win_h=voz
 // deixa o Win+H para o Windows (Ajustes > Teclado), mantendo Win+Q e Win+W.
 static volatile bool g_winHVoz = false;
+// issue #91: Ajustes > Teclado > "Alt+Tab: seletor de apps do Mac" (seletor_mac=0 deixa o Alt+Tab para o Windows)
+static volatile bool g_seletorMac = true;
 // issue #50: o atalho do Spotlight (ajuste atalho_spotlight): 0 Win+Espaço (o do Mac, Cmd+Espaço), 1 Alt+Espaço, 2 Ctrl+Espaço
 static volatile int g_spotAtalho = 0;
 static bool g_spotSegura;  // o Espaço do atalho apertado (a repetição e o soltar também são nossos)
 static int LeAtalhoSpot() { std::wstring v = shell::Setting(L"atalho_spotlight", L"win"); return v == L"alt" ? 1 : v == L"ctrl" ? 2 : 0; }
+static volatile bool g_macSpaceArrows=false;
+static DWORD g_spaceNavKey;
+const UINT WM_APP_SPACE_NAV=WM_APP+146;
 static DWORD g_macKeyVk;    // a tecla do atalho: soltar também é nosso (o app não vê uma letra solta)
 static DWORD g_capKey;      // tecla do atalho da Captura de Tela ainda segurada
 static bool g_fullHook = true;  // false: o gancho só existe para a tela de bloqueio (tecla Windows do Launchpad desligada)
@@ -146,7 +208,8 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM w, LPARAM l) {
         auto* k = (KBDLLHOOKSTRUCT*)l;
         bool alt = (k->flags & LLKHF_ALTDOWN) != 0, ctrl = GetAsyncKeyState(VK_CONTROL) < 0;
         DWORD vk = k->vkCode;
-        if (vk == VK_LWIN || vk == VK_RWIN || vk == VK_APPS) { g_winDown = false; return 1; }
+        if (vk == VK_LWIN || vk == VK_RWIN) { g_winDown = false; return CallNextHookEx(g_kbHook, code, w, l); }
+        if (vk == VK_APPS) return 1;
         if ((alt && (vk == VK_TAB || vk == VK_ESCAPE || vk == VK_F4 || vk == VK_SPACE)) || (ctrl && vk == VK_ESCAPE)) return 1;
         g_altTab = false;
         return CallNextHookEx(g_kbHook, code, w, l);
@@ -167,6 +230,15 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM w, LPARAM l) {
             if (g_altTab && k->vkCode != VK_LMENU && k->vkCode != VK_RMENU && k->vkCode != VK_MENU && GetAsyncKeyState(VK_MENU) >= 0) {
                 g_altTab = false;
                 PostMessageW(g_msg, WM_APP_SWITCH_END, 0, 0);
+            }
+            if(!down&&g_spaceNavKey==k->vkCode){g_spaceNavKey=0;return 1;}
+            if(down&&!g_winDown&&GetAsyncKeyState(VK_LWIN)>=0&&GetAsyncKeyState(VK_RWIN)>=0&&GetAsyncKeyState(VK_CONTROL)<0&&GetAsyncKeyState(VK_SHIFT)>=0&&GetAsyncKeyState(VK_MENU)>=0&&
+               (k->vkCode==VK_LEFT||k->vkCode==VK_RIGHT||k->vkCode==VK_UP||k->vkCode==VK_DOWN)&&g_macKeys&&!shell::nativo&&g_macSpaceArrows){
+                if(g_spaceNavKey!=k->vkCode)PostMessageW(g_msg,k->vkCode==VK_UP?WM_APP_MISSION:k->vkCode==VK_DOWN?WM_APP_EXPOSE:WM_APP_SPACE_NAV,k->vkCode,0);
+                g_spaceNavKey=k->vkCode;return 1;
+            }
+            if(!win&&g_winDown&&GetAsyncKeyState(VK_CONTROL)<0&&GetAsyncKeyState(VK_SHIFT)>=0&&GetAsyncKeyState(VK_MENU)>=0&&(k->vkCode==VK_LEFT||k->vkCode==VK_RIGHT)){
+                g_winCombo=true;g_winPassed=true;return CallNextHookEx(g_kbHook,code,w,l);
             }
             if (win) {
                 auto mods = [] { return GetAsyncKeyState(VK_CONTROL) < 0 || GetAsyncKeyState(VK_SHIFT) < 0 || GetAsyncKeyState(VK_MENU) < 0; };
@@ -205,7 +277,15 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM w, LPARAM l) {
                     return 1;
                 }
                 return CallNextHookEx(g_kbHook, code, w, l);
-            } else if (k->vkCode == VK_TAB && down && !g_winDown && GetAsyncKeyState(VK_MENU) < 0 && GetAsyncKeyState(VK_CONTROL) >= 0) {
+            } else if (g_macKeys && g_winDown && down && GetAsyncKeyState(VK_CONTROL)>=0 &&
+                       localkeys::Accept(localkeys::Scope(GetForegroundWindow()),k->vkCode,GetAsyncKeyState(VK_SHIFT)<0,GetAsyncKeyState(VK_MENU)<0)) {
+                if(g_macKeyVk!=k->vkCode)PostMessageW(GetForegroundWindow(),localkeys::Message(),k->vkCode,
+                    (GetAsyncKeyState(VK_SHIFT)<0?1:0)|(GetAsyncKeyState(VK_MENU)<0?2:0));
+                g_macKeyVk=k->vkCode;g_winCombo=g_winEaten=true;return 1;
+            } else if (k->vkCode == VK_F3 && down && !g_winDown && GetAsyncKeyState(VK_CONTROL)>=0 &&
+                       GetAsyncKeyState(VK_MENU)>=0 && GetAsyncKeyState(VK_SHIFT)>=0 && localkeys::Scope(GetForegroundWindow())==3) {
+                if(g_macKeyVk!=VK_F3)PostMessageW(g_msg,WM_APP_MISSION,0,0);g_macKeyVk=VK_F3;return 1;
+            } else if (g_seletorMac && k->vkCode == VK_TAB && down && !g_winDown && GetAsyncKeyState(VK_MENU) < 0 && GetAsyncKeyState(VK_CONTROL) >= 0) {
                 // Alt+Tab: o seletor de apps do Mac no lugar do Alternar Tarefas do Windows. A tecla "muda"
                 // (0xE8) evita que o app da frente veja um Alt sozinho ao soltar e abra o menu dele
                 if (!g_altTab) { Inject(0xE8, false); Inject(0xE8, true); }
@@ -260,13 +340,24 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM w, LPARAM l) {
                 g_winCombo = g_winEaten = true;
                 PostMessageW(g_msg, k->vkCode == VK_TAB ? WM_APP_MISSION : WM_APP_SETTINGS, 0, 0);
                 return 1;
+            } else if (!shell::nativo && g_winDown && down && (k->vkCode == 'A' || k->vkCode == 'N') &&
+                       GetAsyncKeyState(VK_SHIFT) >= 0 && GetAsyncKeyState(VK_CONTROL) >= 0 && GetAsyncKeyState(VK_MENU) >= 0) {
+                // issue #173: Win+A abre a nossa Central de Controle e Win+N a Central de Notificações (no lugar das
+                // Configurações Rápidas e da central do Windows 11). A repetição da tecla segurada também é engolida:
+                // com o "!g_winCombo" ela passava para o Windows e abria a central dele junto (achado no teste do Rust)
+                if (!g_winCombo) {
+                    static UINT openPanel2 = RegisterWindowMessageW(L"ShellAbrirPainel");
+                    PostMessageW(g_msg, openPanel2, k->vkCode == 'A' ? 9 : 10, 0);
+                }
+                g_winCombo = g_winEaten = true;
+                return 1;
             } else if (!shell::nativo && g_winDown && down && (k->vkCode == VK_LEFT || k->vkCode == VK_RIGHT) && GetAsyncKeyState(VK_CONTROL) >= 0 &&
                        GetAsyncKeyState(VK_SHIFT) >= 0 && GetAsyncKeyState(VK_MENU) >= 0) {
                 // Win+←/→: metade da tela (o encaixe do Windows fica desligado enquanto o Shell roda: encaixe.cpp)
                 if (!g_winCombo) g_winCombo = g_winEaten = true;
                 PostMessageW(g_msg, WM_APP_SNAP, k->vkCode, 0);
                 return 1;
-            } else if (g_winDown && down && !g_winCombo && (k->vkCode == VK_UP || k->vkCode == VK_DOWN) &&
+            } else if (g_winDown && down && !g_winCombo && GetAsyncKeyState(VK_CONTROL)>=0 && (k->vkCode == VK_UP || k->vkCode == VK_DOWN) &&
                        GetPropW(GetForegroundWindow(), L"MacJanela")) {
                 // Win+↑/↓ em janela com a barra do Mac: sem o botão de maximizar o Windows ignora; fazemos nós
                 g_winCombo = g_winEaten = true;
@@ -289,10 +380,19 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM w, LPARAM l) {
                 g_macKeyVk = 0;
                 return 1;
             } else if (g_macKeys && g_winDown && down && (!g_winCombo || g_winEaten) && (k->vkCode == 'Q' || (k->vkCode == 'H' && !g_winHVoz) || k->vkCode == 'W') &&
-                       GetAsyncKeyState(VK_CONTROL) >= 0 && GetAsyncKeyState(VK_SHIFT) >= 0 && GetAsyncKeyState(VK_MENU) >= 0) {
+                       GetAsyncKeyState(VK_CONTROL) >= 0 && GetAsyncKeyState(VK_SHIFT) >= 0 && GetAsyncKeyState(VK_MENU) >= 0 &&
+                       localkeys::Scope(GetForegroundWindow()) != 2) {
                 // Win+Q encerra o app da frente, Win+H oculta, Win+W fecha a janela (como Cmd no Mac). Segurando o
                 // Win, cada toque vale de novo; a repetição da tecla segurada não conta
                 if (g_macKeyVk != k->vkCode) PostMessageW(g_msg, WM_APP_MACKEY, k->vkCode, 0);
+                g_macKeyVk = k->vkCode;
+                g_winCombo = g_winEaten = true;
+                return 1;
+            } else if (g_macKeys && g_winDown && down && k->vkCode == 'F' && GetAsyncKeyState(VK_SHIFT) >= 0 && GetAsyncKeyState(VK_MENU) >= 0 &&
+                       [] { wchar_t c[32] = {}; HWND f = GetForegroundWindow(); return f && GetClassNameW(f, c, 32) && !wcscmp(c, L"QuickTimeJanela"); }()) {
+                // issue #155: Cmd+F e Ctrl+Cmd+F (Win+F e Ctrl+Win+F) põem o QuickTime em tela cheia; antes o Windows
+                // ficava com o Win+F (Hub de Comentários) e nada acontecia. O mesmo aviso que o botão de tela cheia manda.
+                if (g_macKeyVk != k->vkCode) PostMessageW(GetForegroundWindow(), WM_KEYDOWN, 'F', 1);
                 g_macKeyVk = k->vkCode;
                 g_winCombo = g_winEaten = true;
                 return 1;
@@ -423,20 +523,20 @@ static std::wstring SettingsPath() {
 // várias mudanças seguidas viram uma gravação só. Quem relê o arquivo (LoadSettings) e a saída do Shell esperam a fila.
 static std::mutex g_ajMx;
 static std::condition_variable g_ajCv;
-static std::map<std::wstring, std::wstring> g_ajMapa;  // os ajustes inteiros a gravar (os mais novos)
+// só as chaves mudadas (issue #258): a gravação relê o arquivo e aplica as mudanças por cima. Gravar o mapa inteiro da
+// memória apagava as linhas postas no arquivo depois de o Shell ler (à mão, por outro app ou por uma versão mais nova)
+static std::map<std::wstring, std::wstring> g_ajMapa;
 static bool g_ajTem = false, g_ajOcupado = false;
 static void EsperaAjustes() {
     std::unique_lock<std::mutex> l(g_ajMx);
     g_ajCv.wait_for(l, std::chrono::seconds(3), [] { return !g_ajTem && !g_ajOcupado; });
 }
 void shell::SetSetting(const wchar_t* key, const std::wstring& value) {
-    std::map<std::wstring, std::wstring> copia;
     AcquireSRWLockExclusive(&g_settingsLock);
     g_settings[key] = value;
-    copia = g_settings;
     ReleaseSRWLockExclusive(&g_settingsLock);
     // na thread de gravação, atômico (.tmp + troca): quem lê no meio não vê o arquivo vazio
-    { std::lock_guard<std::mutex> l(g_ajMx); g_ajMapa = std::move(copia); g_ajTem = true; }
+    { std::lock_guard<std::mutex> l(g_ajMx); g_ajMapa[key] = value; g_ajTem = true; }
     static std::once_flag umaVez;
     std::call_once(umaVez, [] {
         std::thread([] {
@@ -447,7 +547,10 @@ void shell::SetSetting(const wchar_t* key, const std::wstring& value) {
                     g_ajCv.wait(l, [] { return g_ajTem; });
                     m.swap(g_ajMapa); g_ajTem = false; g_ajOcupado = true;
                 }
-                ajarq::Gravar(SettingsPath(), m);
+                std::map<std::wstring, std::wstring> tudo;
+                if (!ajarq::Ler(SettingsPath(), tudo)) { AcquireSRWLockShared(&g_settingsLock); tudo = g_settings; ReleaseSRWLockShared(&g_settingsLock); }
+                for (auto& kv : m) tudo[kv.first] = kv.second;
+                ajarq::Gravar(SettingsPath(), tudo);
                 { std::lock_guard<std::mutex> l(g_ajMx); g_ajOcupado = false; }
                 g_ajCv.notify_all();
             }
@@ -484,6 +587,25 @@ void shell::OpenForceQuit(bool memory) {
     if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) { shell::OpenMonitor(); return; }
     AllowSetForegroundWindow(ASFW_ANY);  // aberta pela pressão de memória, sem clique: precisa vir para a frente
     shell::Abrir(L"open", exe.c_str(), memory ? L"--memoria" : nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+bool shell::PastaProtegida(const std::wstring& path0) {
+    std::wstring p = path0;
+    while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+    if (p.size() <= 3) return true;  // "C:\\", "C:" ou vazio
+    for (const KNOWNFOLDERID* id : { &FOLDERID_Profile, &FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads, &FOLDERID_Pictures,
+                                     &FOLDERID_Music, &FOLDERID_Videos, &FOLDERID_SkyDrive, &FOLDERID_Public, &FOLDERID_PublicDesktop,
+                                     &FOLDERID_PublicDocuments, &FOLDERID_PublicDownloads, &FOLDERID_RoamingAppData, &FOLDERID_LocalAppData,
+                                     &FOLDERID_Windows, &FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86, &FOLDERID_UserProfiles }) {
+        PWSTR k = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(*id, 0, nullptr, &k)) && k) {
+            bool igual = !_wcsicmp(k, p.c_str());
+            CoTaskMemFree(k);
+            if (igual) return true;
+        }
+    }
+    for (auto& c : nuvem::PastasOneDrive()) if (!_wcsicmp(c.caminho.c_str(), p.c_str())) return true;
+    return false;
 }
 
 void shell::Sound(const wchar_t* name) {
@@ -544,7 +666,67 @@ void shell::NaInterface(std::function<void()> f) {
     if (!g_msg || !PostMessageW(g_msg, WM_NA_INTERFACE, 0, (LPARAM)p)) delete p;
 }
 
-static void LoadSettings() {
+static void SyncWindhawkCornerRadius() {
+    const bool liquid = shell::Setting(L"liquid_glass", L"0") == L"1";
+    const bool golden = liquid && shell::Setting(L"golden_gate", L"0") == L"1";
+    const bool leopard = !liquid && shell::Setting(L"leopard", L"0") == L"1";
+
+    DWORD targetRadius = 12, targetSmall = 6;
+    const wchar_t* themeName = L"Sequoia";
+    if (liquid && !golden) { targetRadius = 26; targetSmall = 12; themeName = L"Tahoe"; }
+    else if (liquid && golden) { targetRadius = 16; targetSmall = 8; themeName = L"Golden Gate"; }
+    else if (leopard) { targetRadius = 4; targetSmall = 4; themeName = L"Leopard"; }
+
+    const wchar_t* modPath = L"SOFTWARE\\Windhawk\\Engine\\Mods\\custom-corner-radius";
+    const wchar_t* settingsPath = L"SOFTWARE\\Windhawk\\Engine\\Mods\\custom-corner-radius\\Settings";
+
+    HKEY hSettingsRead = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, settingsPath, 0, KEY_QUERY_VALUE, &hSettingsRead) != ERROR_SUCCESS)
+        return;  // Windhawk or custom-corner-radius mod not installed
+
+    DWORD curRadius = 0xFFFFFFFFu, curSmall = 0xFFFFFFFFu, sz = sizeof(DWORD), type = 0;
+    bool haveCur =
+        RegQueryValueExW(hSettingsRead, L"radius", nullptr, &type, (LPBYTE)&curRadius, &sz) == ERROR_SUCCESS && type == REG_DWORD;
+    sz = sizeof(DWORD);
+    bool haveSmall =
+        RegQueryValueExW(hSettingsRead, L"smallRadius", nullptr, &type, (LPBYTE)&curSmall, &sz) == ERROR_SUCCESS && type == REG_DWORD;
+    RegCloseKey(hSettingsRead);
+
+    if (haveCur && haveSmall && curRadius == targetRadius && curSmall == targetSmall)
+        return;
+
+    HKEY hSettings = nullptr;
+    LSTATUS st = RegOpenKeyExW(HKEY_LOCAL_MACHINE, settingsPath, 0, KEY_SET_VALUE, &hSettings);
+    if (st != ERROR_SUCCESS) {
+        static bool loggedDenied = false;
+        if (!loggedDenied) {
+            loggedDenied = true;
+            Log(L"windhawk: sem permissão para gravar custom-corner-radius (err=%ld); execute Enable-WindhawkThemeSync.ps1 como Admin", (long)st);
+        }
+        return;
+    }
+    RegSetValueExW(hSettings, L"radius", 0, REG_DWORD, (const BYTE*)&targetRadius, sizeof(targetRadius));
+    RegSetValueExW(hSettings, L"smallRadius", 0, REG_DWORD, (const BYTE*)&targetSmall, sizeof(targetSmall));
+    RegCloseKey(hSettings);
+
+    HKEY hMod = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, modPath, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hMod) == ERROR_SUCCESS) {
+        FILETIME ft{};
+        GetSystemTimeAsFileTime(&ft);
+        ULARGE_INTEGER uli{};
+        uli.LowPart = ft.dwLowDateTime;
+        uli.HighPart = ft.dwHighDateTime;
+        DWORD nowUnix = (DWORD)((uli.QuadPart - 116444736000000000ULL) / 10000000ULL);
+        DWORD prevTime = 0, psz = sizeof(prevTime), ptype = 0;
+        if (RegQueryValueExW(hMod, L"SettingsChangeTime", nullptr, &ptype, (LPBYTE)&prevTime, &psz) == ERROR_SUCCESS && ptype == REG_DWORD && nowUnix <= prevTime)
+            nowUnix = prevTime + 1;
+        RegSetValueExW(hMod, L"SettingsChangeTime", 0, REG_DWORD, (const BYTE*)&nowUnix, sizeof(nowUnix));
+        RegCloseKey(hMod);
+    }
+    Log(L"windhawk: custom-corner-radius -> %ls (radius=%lu, smallRadius=%lu)", themeName, (unsigned long)targetRadius, (unsigned long)targetSmall);
+}
+
+static void LoadSettings(bool apply=true) {
     EsperaAjustes();  // uma gravação nossa ainda na fila: ela vai antes (senão a releitura traria o valor antigo)
     PWSTR p = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p))) return;
@@ -558,7 +740,10 @@ static void LoadSettings() {
     AcquireSRWLockExclusive(&g_settingsLock);
     g_settings.swap(novo);
     ReleaseSRWLockExclusive(&g_settingsLock);
-    backdrop::Reload();  // Transparência e Efeitos (Liquid Glass, reduzir transparência, tinta)
+    if(apply) {
+        backdrop::Reload();  // Transparência e Efeitos (Liquid Glass, reduzir transparência, tinta)
+        SyncWindhawkCornerRadius();
+    }
     anim::reduceMotion = shell::Setting(L"reduzir_movimento", L"0") == L"1";
 }
 
@@ -687,6 +872,10 @@ std::vector<HWND> shell::AlheiasNoTopo() {
         if (cloak) continue;
         wchar_t c[64] = {}; GetClassNameW(w, c, 64);
         if (!wcscmp(c, L"tooltips_class32") || !wcscmp(c, L"#32768") || !wcscmp(c, L"Shell_TrayWnd") || !wcscmp(c, L"Shell_SecondaryTrayWnd")) continue;
+        if (!wcscmp(c, L"Windows.UI.Core.CoreWindow")) {
+            wchar_t t[128] = {}; GetWindowTextW(w, t, 128); _wcslwr_s(t);
+            if (wcsstr(t, L"notification") || wcsstr(t, L"notifica")) continue;
+        }
         RECT r; if (!GetWindowRect(w, &r) || r.right - r.left < 2 || r.bottom - r.top < 2) continue;
         v.push_back(w);
     }
@@ -715,12 +904,17 @@ RECT shell::WorkAreaFor(HMONITOR hm) {
 
 void shell::ApplyWorkArea() {
     if (g_quitting) return;
+    // Keep the work area stable during the short native desktop slide; the
+    // periodic shell tick reapplies it after the transition.
+    if(mesas::SwitchVisualPending()&&!bloqueio::Active())return;
+    static ULONGLONG lastTrayCheck=0;auto now=GetTickCount64();
+    if(!shell::nativo&&!mesa::Standalone()&&now-lastTrayCheck>=1000){lastTrayCheck=now;OcultarAutomaticoOff();}
     struct Ctx { HMONITOR dock; bool changed; } ctx{ dock::MonitorHandle(), false };
     EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM p) -> BOOL {
         auto* c = (Ctx*)p;
         MONITORINFO mi{ sizeof(mi) };
         if (!GetMonitorInfoW(hm, &mi)) return TRUE;
-        RECT want = shell::WorkAreaFor(hm), cur = mi.rcWork;
+        RECT want=displaypolicy::Work(mi.rcMonitor,shell::WorkAreaFor(hm)),cur=mi.rcWork;
         (void)c;
         if (EqualRect(&want, &cur)) return TRUE;
         static int times;
@@ -738,7 +932,8 @@ void shell::ApplyWorkArea() {
         wchar_t c[64]; GetClassNameW(h, c, 64);
         if (!wcscmp(c, L"Shell_TrayWnd") || !wcscmp(c, L"Shell_SecondaryTrayWnd") || mesa::IsDeskClass(c)) return TRUE;
         // estacionada pelo Organizador Visual: reencaixada, a maximizada voltaria para a tela
-        if (IsZoomed(h) && !palco::Estacionada(h)) SendMessageTimeoutW(h, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0, SMTO_ABORTIFHUNG, 200, nullptr);
+        DWORD cloak=0;DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloak,sizeof(cloak));
+        if (!cloak && IsZoomed(h) && !palco::Estacionada(h) && !mesas::Busy()) PostMessageW(h,WM_SETTINGCHANGE,SPI_SETWORKAREA,0);
         return TRUE;
     }, 0);
 }
@@ -802,6 +997,8 @@ static void SaiPorInteiro() {
 
 void shell::Quit(const wchar_t* why) {
     Log(L"pedido para sair: %ls", why);
+    mesas::EndSplit();
+    if(mesas::SplitInProgress()){Log(L"split: exit pending; shell quit deferred, retry after pair restoration");return;}
     if (wcscmp(why, L"reiniciar")) SaiPorInteiro();
     pastas::Stop();
     limites::Stop();
@@ -919,64 +1116,101 @@ static void PreloadApps() {
 }
 
 // App da frente cobrindo o monitor inteiro (vídeo, jogo, F11): Dock e barra de menus somem, como no Mac.
-static bool IsFullscreen(HWND fg) {
-    if (!fg || !IsWindowVisible(fg) || IsIconic(fg) || apps::IsShellWindow(fg)) return false;
-    // Trocadores de papel de parede com transição (YASB, Lively...) põem a janela da animação DENTRO da mesa do Windows
-    // (filha da WorkerW/Progman) e ela fica sendo a "janela da frente". Cobrindo o monitor, parecia um app em tela
-    // cheia: o Dock e a barra de menus sumiam e o vidro ficava sem fundo, e como o YASB mantém a janela viva depois da
-    // transição, ficava assim até reiniciar o WacOS (Reddit, 23/11/2026; reproduzido com o mesmo truque do YASB).
-    // Janela filha conta pela de topo dela: sendo a mesa, não é tela cheia.
-    if (HWND root = GetAncestor(fg, GA_ROOT); root && root != fg) {
-        wchar_t rc[64] = {}; GetClassNameW(root, rc, 64);
-        if (mesa::IsDeskClass(rc)) return false;
-        fg = root;
-        if (!IsWindowVisible(fg) || IsIconic(fg) || apps::IsShellWindow(fg)) return false;
-    }
-    wchar_t cls[64] = {}; GetClassNameW(fg, cls, 64);
-    if (mesa::IsDeskClass(cls) || !wcscmp(cls, L"Shell_TrayWnd")) return false;
-    if (IsZoomed(fg) && (GetWindowLongW(fg, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;  // só maximizada
-    MONITORINFO mi{ sizeof(mi) };
-    if (!GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi)) return false;
-    RECT r; if (!GetWindowRect(fg, &r)) return false;
-    return r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top && r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom;
+// Per-monitor Z-order, not global foreground focus. Ignore shell and nonactivating overlays.
+static bool FullCandidate(HWND h){
+    if(!h||!IsWindowVisible(h)||IsIconic(h)||GetAncestor(h,GA_ROOT)!=h)return false;
+    DWORD cloak=0;if(SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloak,sizeof(cloak)))&&cloak)return false;
+    auto ex=GetWindowLongPtrW(h,GWL_EXSTYLE);
+    return !(ex&(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW));
 }
-
+using FullMap=std::map<HMONITOR,HWND>;
+static FullMap ScanFullscreen(){
+    struct Monitor {HMONITOR id;RECT screen;bool decided=false;};
+    struct Scan {std::vector<Monitor> monitors;FullMap full;HWND fg;};
+    Scan c{};c.fg=GetAncestor(GetForegroundWindow(),GA_ROOT);
+    EnumDisplayMonitors(nullptr,nullptr,[](HMONITOR hm,HDC,LPRECT r,LPARAM l)->BOOL{
+        ((Scan*)l)->monitors.push_back({hm,*r,false});return TRUE;
+    },(LPARAM)&c);
+    EnumWindows([](HWND h,LPARAM l)->BOOL{
+        auto& c=*(Scan*)l;
+        if(!IsWindowVisible(h)||IsIconic(h))return TRUE;
+        wchar_t cls[64]{};GetClassNameW(h,cls,64);
+        if(!wcscmp(cls,L"Shell_TrayWnd")||!wcscmp(cls,L"Shell_SecondaryTrayWnd"))return TRUE;
+        bool desk=mesa::IsDeskClass(cls);
+        if(!desk&&(!FullCandidate(h)||shell::Nossa(h)||apps::IsShellWindow(h)))return TRUE;
+        RECT r{};if(!GetWindowRect(h,&r))return TRUE;
+        bool maximized=IsZoomed(h)||GetPropW(h,L"MacJanelaAmpliada")||GetPropW(h,L"WacOS.SpaceFrame.v1");
+        bool all=true;
+        for(auto& m:c.monitors){
+            if(m.decided)continue;
+            bool focusHere=h==c.fg&&MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST)==m.id;
+            auto state=displaypolicy::Classify(r,m.screen,desk,maximized,focusHere);
+            if(state==displaypolicy::State::Full)c.full.emplace(m.id,h);
+            if(state!=displaypolicy::State::Skip)m.decided=true;
+            if(!m.decided)all=false;
+        }
+        return all?FALSE:TRUE;
+    },(LPARAM)&c);
+    return c.full;
+}
 // Jogo/vídeo em tela cheia no monitor `mon` (ou o Windows em modo "não incomodar": Direct3D exclusivo,
 // apresentação): os banners de notificação não aparecem, só vão para a Central. Uma janela "sempre no topo" por cima
 // do jogo tirava ele da tela cheia (17/11/2026, Fortnite caindo a cada notificação).
+bool shell::DisplayFullscreen(HMONITOR mon){return mon&&(mesas::SplitFullscreen(mon)||ScanFullscreen().count(mon)!=0);}
 bool shell::NaoIncomodar(HMONITOR mon) {
     QUERY_USER_NOTIFICATION_STATE q{};
     if (SUCCEEDED(SHQueryUserNotificationState(&q)) && (q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE || q == QUNS_BUSY))
         return true;
-    HWND fg = GetForegroundWindow();
-    if (!IsFullscreen(fg)) return false;
-    return !mon || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == mon;
+    auto full=ScanFullscreen();return mon?full.count(mon)!=0:!full.empty();
 }
 
 // Com mais de um monitor, só some o que está no monitor do app em tela cheia (a barra daquele monitor; o Dock
 // se ele estiver lá). Tela travada: tudo some.
+// Maximize and green-button zoom are menu-bar presentation states, not
+// exclusive fullscreen: keep smart Dock and notification policy independent.
+static bool IsMenuMaximized(HWND h) {
+    if(!h||!IsWindowVisible(h)||IsIconic(h)||apps::IsShellWindow(h)||shell::Nossa(h))return false;
+    wchar_t cls[64]={};GetClassNameW(h,cls,64);
+    if(mesa::IsDeskClass(cls)||!wcscmp(cls,L"Shell_TrayWnd")||!wcscmp(cls,L"Shell_SecondaryTrayWnd"))return false;
+    DWORD cloak=0;if(SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloak,sizeof(cloak)))&&cloak)return false;
+    if(GetWindowLongPtrW(h,GWL_EXSTYLE)&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE))return false;
+    return IsZoomed(h)||GetPropW(h,L"MacJanelaAmpliada")||GetPropW(h,L"WSM.WacOS.Fullscreen.v1")||GetPropW(h,L"WacOS.SpaceFrame.v1");
+}
 static void CheckFullscreen() {
-    HWND fg = GetForegroundWindow();
-    bool locked = bloqueio::Active();
-    bool fs = !locked && IsFullscreen(fg);
-    HMONITOR fm = fs ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) : nullptr;
-    {   // registro: quem fez o Dock e a barra de menus sumirem (uma vez por janela)
-        static HWND visto;
-        if (fs && fg != visto) {
-            wchar_t c[80] = {}, t[80] = {}; GetClassNameW(fg, c, 80); GetWindowTextW(fg, t, 80);
-            DWORD pid = 0; GetWindowThreadProcessId(fg, &pid);
-            Log(L"tela cheia: janela %p classe '%ls' título '%ls' pid %lu estilo %08lX ex %08lX", fg, c, t, pid, GetWindowLongW(fg, GWL_STYLE), GetWindowLongW(fg, GWL_EXSTYLE));
-        }
-        visto = fs ? fg : nullptr;
-    }
-    dock::SetFullscreen(locked || (fs && fm == dock::MonitorHandle()));
-    menubar::SetFullscreen(locked || fs, fm);
-    ilha::SetFullscreen(locked);  // a ilha confere sozinha a tela cheia do monitor principal (jogo, vídeo, app)
+    HWND fg=GetForegroundWindow();
+    bool locked=bloqueio::Active();
+    if(!locked&&mesas::SwitchVisualPending())return;
+    static HWND lastFull=nullptr,lastFocus=nullptr;
+    static ULONGLONG lastScan=0;static FullMap scanned;
+    auto now=GetTickCount64();
+    if(locked){scanned.clear();lastScan=0;}
+    else if(fg!=lastFocus||now-lastScan>=200){scanned=ScanFullscreen();lastScan=now;}
+    auto full=scanned;
+    lastFocus=fg;
+    if(!locked)if(auto hm=mesas::SplitMonitor())if(auto h=mesas::SplitFullscreen(hm))full[hm]=h;
+    wchar_t cls[64]{};GetClassNameW(fg,cls,64);
+    bool transient=!wcscmp(cls,L"ShellBarraDeMenus")||!wcscmp(cls,L"MenuTahoePopup")||!wcscmp(cls,L"MenuTestePopup")||!wcscmp(cls,L"ShellMenuMac");
+    if(transient&&lastFull&&IsWindow(lastFull))fg=lastFull;
+    if(shell::Nossa(fg)||apps::IsShellWindow(fg)||!fg)if(auto app=mesas::CurrentApp())fg=app;
+    HMONITOR fm=fg?MonitorFromWindow(fg,MONITOR_DEFAULTTONEAREST):nullptr;
+    const bool wsmFullscreen=fg&&GetPropW(fg,L"WSM.WacOS.Fullscreen.v1");
+    // WSM keeps its fullscreen state while the visible top edge is being moved.
+    if(wsmFullscreen&&full.count(fm)&&full.at(fm)==fg)full.erase(fm);
+    bool fs=!locked&&full.count(fm)!=0;
+    if(fs)fg=full.at(fm);
+    bool maxbar=!locked&&!fs&&IsMenuMaximized(fg)&&shell::Setting(L"barra_tela_cheia",L"1")==L"1";
+    lastFull=maxbar?fg:nullptr;
+    if(!maxbar)fm=nullptr;
+    std::vector<std::pair<HMONITOR,HWND>> monitors;for(auto& [hm,h]:full)monitors.emplace_back(hm,h);
+    dock::SetFullscreen(locked||full.count(dock::MonitorHandle())!=0||
+                        (wsmFullscreen&&fm==dock::MonitorHandle()));
+    menubar::SetFullscreenMonitors(locked||maxbar,fm,fg,monitors);
+    ilha::SetFullscreen(locked);
 }
 
 static void CALLBACK OnWinEvent(HWINEVENTHOOK, DWORD ev, HWND h, LONG obj, LONG, DWORD, DWORD) {
     // maximizada por cima da barra/do Dock (issue #24): qualquer janela de topo (a conferência é barata e sai cedo)
-    if (ev == EVENT_OBJECT_LOCATIONCHANGE && obj == OBJID_WINDOW && !shell::nativo && h && GetAncestor(h, GA_ROOT) == h) limites::Maximizada(h);
+    if (ev == EVENT_OBJECT_LOCATIONCHANGE && obj == OBJID_WINDOW && !mesas::Busy() && !shell::nativo && h && GetAncestor(h, GA_ROOT) == h) limites::Maximizada(h);
     if (ev == EVENT_OBJECT_LOCATIONCHANGE && (obj != OBJID_WINDOW || h != GetForegroundWindow())) return;
     if (ev == EVENT_SYSTEM_FOREGROUND) { revelar::Foreground(h); jogo::Foreground(h); }
     CheckFullscreen();
@@ -1024,13 +1258,20 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     static UINT openCC = RegisterWindowMessageW(L"ShellAbrirCentral");  // abre/fecha a Central de Controle de fora
     static UINT restart = RegisterWindowMessageW(L"ShellReiniciar");    // reiniciar: sai sem abrir o Explorador e abre o Shell de novo
     if (m == restart && restart) {
+        if(g_quitting||shell::nativo)return 0;
+        const bool graphicsRecovery=w==0x47505552;
         // o Shell novo abre já (no mesmo caminho: depois de compilar, é a versão nova) e espera este sair
         wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::wstring dir = exe; dir = dir.substr(0, dir.find_last_of(L'\\'));
         std::wstring cmd = std::wstring(L"\"") + exe + L"\" --depois-de " + std::to_wstring(GetCurrentProcessId());
         STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
         if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
-        else Log(L"reiniciar: não abriu o Shell novo (%lu)", GetLastError());
+        else {Log(L"reiniciar: não abriu o Shell novo (%lu)", GetLastError());return 0;}
+        if(graphicsRecovery){
+            ULONGLONG now=GetTickCount64();
+            RegSetKeyValueW(HKEY_CURRENT_USER,GraphicsRecoveryKey,GraphicsRecoveryValue().c_str(),REG_QWORD,&now,sizeof(now));
+            Log(L"graphics recovery: restarting shell after sustained device/target loss");
+        }
         mesa::NoExplorerOnExit();
         tray::SemAvisoAoSair();
         janelas::ManterAoReiniciar();  // as janelas ficam com a barra do Mac (o Shell novo assume; ver janelas::Stop)
@@ -1086,8 +1327,9 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!cd->lpData || cd->cbData < sizeof(wchar_t) || cd->cbData > 4096) return FALSE;
         std::wstring p((const wchar_t*)cd->lpData, cd->cbData / sizeof(wchar_t));
         while (!p.empty() && !p.back()) p.pop_back();
-        mesa::WallpaperNow(p);
-        return TRUE;
+        bool perSpace = shell::Setting(L"wallpaper_all_spaces", L"0") != L"1";
+        bool ok = mesas::SetWallpaperForCurrent(p);
+        return (perSpace && ok) ? 2 : TRUE;
     }
     if (m == WM_COPYDATA && l && ((COPYDATASTRUCT*)l)->dwData == 0x514C4F4B /*'QLOK'*/) {  // Finder: Quick Look (vazio = fechar)
         auto* cd = (COPYDATASTRUCT*)l;
@@ -1129,8 +1371,11 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         // A animação usa uma foto da janela de verdade, com a barra e os botões do Windows: por meio segundo as
         // bolinhas sumiam e apareciam os botões antigos (vídeo do usuário de 12/11/2026). Sem animação: muda na hora.
         if (shell::nativo && (mm->flags & 8)) return FALSE;
+        if(mesas::Busy()||mesas::Managed((HWND)(UINT_PTR)mm->hwnd))return FALSE;
         return ampliar::Start((HWND)(UINT_PTR)mm->hwnd, mm->from, mm->to, mm->flags, mm->cap) ? TRUE : FALSE;
     }
+    static UINT spaceZoom=RegisterWindowMessageW(L"WacOSSpaceZoomLocal");
+    if(m==spaceZoom&&spaceZoom)return mesas::QueueZoom((HWND)w)?1:0;
     static UINT ampFoto = RegisterWindowMessageW(L"ShellAmpliarFoto");  // MacJanela.dll: a janela já mudou de tamanho
     if (m == ampFoto && ampFoto) { ampliar::SecondPhoto((HWND)w); return 0; }
     static UINT iconeMudou = RegisterWindowMessageW(L"ShellIconeMudou");  // ícone próprio de um app escolhido/restaurado (apps.cpp)
@@ -1158,8 +1403,8 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
     }
     if (m == reload && reload) {  // o Ajustes do Sistema gravou ajustes.txt
-        g_macKeys = !shell::SoDock() && shell::Setting(L"atalhos_mac", L"1") == L"1"; g_winHVoz = shell::Setting(L"atalho_win_h", L"ocultar") == L"voz";
-        g_spotAtalho = LeAtalhoSpot();
+        g_macKeys = !shell::SoDock() && shell::Setting(L"atalhos_mac", L"1") == L"1"; g_winHVoz = shell::Setting(L"atalho_win_h", L"ocultar") == L"voz"; g_seletorMac = shell::Setting(L"seletor_mac", L"1") != L"0";
+        g_spotAtalho = LeAtalhoSpot(); g_macSpaceArrows = shell::Setting(L"spaces_mac_arrows_local",L"0")==L"1";
         static int lastLiquid = -1;
         if (lastLiquid < 0) lastLiquid = liquid::Leopard() ? 3 : liquid::Golden() ? 2 : liquid::On();
         static int lastTheme = -1;  // 0 Sequoia, 1 Tahoe, 2 Golden Gate, 3 Leopard
@@ -1184,6 +1429,10 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             std::wstring ocultar = shell::Setting(L"barra_ocultar", L"0");
             if (lastOcultar != L"?" && ocultar != lastOcultar) { menubar::Displays(); dock::ReloadSettings(); }
             lastOcultar = ocultar;
+            static std::wstring lastLogo = L"?";  // logo da barra (issue #150): maçã ou Windows
+            std::wstring logo = shell::Setting(L"logo_barra", L"apple");
+            if (lastLogo != L"?" && logo != lastLogo) menubar::Displays();
+            lastLogo = logo;
         }
         static int lastLang = -1;
         if (lastLang < 0) lastLang = idioma::Current();
@@ -1229,7 +1478,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_SHELLHOOK && WM_SHELLHOOK) {
         switch (w & 0x7FFF) {
         case HSHELL_WINDOWCREATED: case HSHELL_WINDOWDESTROYED: case HSHELL_WINDOWACTIVATED: case HSHELL_REDRAW:
-            Changed();
+            if(!g_quitting){static ULONGLONG last=0;auto now=GetTickCount64();if(now-last>=80){last=now;Changed();}else SetTimer(g_msg,8,100,nullptr);}
             if ((w & 0x7FFF) == HSHELL_REDRAW && (w & 0x8000)) {  // HSHELL_FLASH: app pedindo atenção
                 apps::Refresh();
                 if (App* a = apps::OfWindow((HWND)l)) { a->attentionAt = GetTickCount(); dock::Update(); }
@@ -1248,13 +1497,15 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     switch (m) {
     case WM_TIMER:
+        if(w==8){KillTimer(g_msg,8);Changed();return 0;}
         if (w == 7) { KillTimer(g_msg, 7); Changed(); return 0; }
         if (w == 1) {
+            if(GraphicsRecoveryDue()){PostMessageW(h,restart,0x47505552,0);return 0;}
             static int ticks;
             if (ticks++ % 60 == 0) AutoAppearance();
             Changed(); CheckFullscreen(); HideTaskbars(); shell::ApplyWorkArea(); if (shell::Setting(L"finder_reserva", L"1") == L"1") EnsureReserve(); EnsureScreenshot();
         }
-        if (w == 2) tray::Keepalive();
+        if (w == 2) {tray::Keepalive();mesas::Pulse();dock::DisplayPulse();dock::PreviewPulse();static bool verified=false;if(!verified&&wcsstr(GetCommandLineW(),L"--spaces-verify-local")){verified=true;mesas::Verify();}}
         if (w == 9) {  // extensões do menu de contexto carregadas cedo: o 1º botão direito na mesa/Spotlight/Launchpad sai rápido
             KillTimer(g_msg, 9);
             wchar_t* p = nullptr; std::wstring desk;
@@ -1281,15 +1532,25 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         // o "ampliar" do Mac (MacJanela.dll): ocupa a área de trabalho e mantém cantos e sombra
         static UINT zoom = RegisterWindowMessageW(L"MacJanelaAmpliar");
-        bool ampliada = GetPropW(fg, L"MacJanelaAmpliada") != nullptr;
-        if (w == VK_UP) { if (!ampliada) PostMessageW(fg, zoom, 0, 0); }
-        else if (ampliada) PostMessageW(fg, zoom, 0, 0);
-        else ShowWindowAsync(fg, SW_MINIMIZE);
+        HWND root=GetAncestor(fg,GA_ROOT);
+        if(!root||apps::IsShellWindow(root))return 0;
+        bool ampliada = GetPropW(root, L"MacJanelaAmpliada") != nullptr;
+        bool nativeMax=IsZoomed(root)!=FALSE;
+        bool decorated=GetPropW(root,L"MacJanela")!=nullptr;
+        if(w==VK_UP){
+            if(!ampliada&&!nativeMax){
+                if(mesas::QueueZoom(root))return 0;
+                if(decorated)PostMessageW(root,zoom,0,0);
+                else if(GetWindowLongW(root,GWL_STYLE)&WS_MAXIMIZEBOX)ShowWindowAsync(root,SW_MAXIMIZE);
+            }
+        }else if(ampliada)PostMessageW(root,zoom,0,0);
+        else if(nativeMax){if(!mesas::QueueZoom(root))ShowWindowAsync(root,SW_RESTORE);}
+        else {genio::PrepareMinimize(root);ShowWindowAsync(root,SW_MINIMIZE);}
         return 0;
     }
+    case WM_APP_SPACE_NAV: { int dir=(w==VK_LEFT?-1:1); if(missioncontrol::IsOpen())missioncontrol::StepSpace(dir); else mesas::Step(dir); return 0; }
     case WM_APP_MISSION:
         if (launchpad::IsOpen()) launchpad::Toggle();
-        shell::LiberaFrente();  // permite ao Mission Control vir para a frente
         missioncontrol::Toggle();
         return 0;
     case WM_APP_EXPOSE: {
@@ -1299,7 +1560,6 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         App* a = root && !apps::IsShellWindow(root) ? apps::OfWindow(root) : nullptr;
         if (!a) { Log(L"Exposé do app: a janela da frente não é de um app do Dock"); return 0; }
         if (launchpad::IsOpen()) launchpad::Toggle();
-        shell::LiberaFrente();  // permite ao Exposé vir para a frente
         missioncontrol::ToggleApp(a->id, a->name);
         return 0;
     }
@@ -1331,6 +1591,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         bloqueio::Lock();  // o bloqueio do Windows (a tela do WacOS saiu)
         return 0;
     case WM_APP_MONITOR:
+        apps::EsperaAbrir();  // a tecla foi engolida pelo gancho: o app aberto não ganhava a frente (issue #268)
         if (w == 1) shell::OpenForceQuit(false); else shell::OpenMonitor();
         return 0;
     case WM_APP_SWITCH: seletor::Step((int)(INT_PTR)w); return 0;
@@ -1375,6 +1636,32 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 int AjudanteRodar(const wchar_t* cmd);  // ajudante.cpp: --sair, --aplicar-cursor... (para os scripts do instalador)
 
+// On a fresh Explorer-backed logon, wait before creating any composition surfaces or hooks.
+static void WaitForExplorerGraphics(){
+    wchar_t configured[512]{};DWORD cb=sizeof(configured);
+    if(RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",L"Shell",RRF_RT_REG_SZ,nullptr,configured,&cb)==ERROR_SUCCESS
+        &&_wcsicmp(configured,L"explorer.exe")&&_wcsicmp(configured,L"explorer"))return;
+    if(shell::Setting(L"explorer",L"fundo")==L"0")return;
+    auto age=[](DWORD pid)->ULONGLONG{
+        FILETIME c{},e{},k{},u{},now{};HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+        if(!p)return 0;BOOL ok=GetProcessTimes(p,&c,&e,&k,&u);CloseHandle(p);if(!ok)return 0;
+        GetSystemTimeAsFileTime(&now);ULARGE_INTEGER a{},b{};a.LowPart=c.dwLowDateTime;a.HighPart=c.dwHighDateTime;b.LowPart=now.dwLowDateTime;b.HighPart=now.dwHighDateTime;
+        return b.QuadPart>a.QuadPart?(b.QuadPart-a.QuadPart)/10000000:0;
+    };
+    auto start=GetTickCount64();DWORD previous=0;RECT prev{};int stable=0;
+    while(GetTickCount64()-start<45000){
+        HWND desk=GetShellWindow();DWORD pid=0;GetWindowThreadProcessId(desk,&pid);
+        HWND tray=FindWindowW(L"Shell_TrayWnd",nullptr);DWORD tp=0;GetWindowThreadProcessId(tray,&tp);
+        BOOL comp=FALSE;MONITORINFO mi{sizeof(mi)};
+        bool ready=desk&&pid&&pid==tp&&age(pid)>=30&&SUCCEEDED(DwmIsCompositionEnabled(&comp))&&comp&&
+          GetMonitorInfoW(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY),&mi)&&mi.rcMonitor.right>mi.rcMonitor.left;
+        if(ready&&pid==previous&&EqualRect(&prev,&mi.rcMonitor))++stable;else stable=0;
+        previous=pid;prev=mi.rcMonitor;
+        if(stable>=2){Log(L"startup: Explorer and display stable after %llu ms",GetTickCount64()-start);return;}
+        Sleep(500);
+    }
+    Log(L"startup: readiness timeout; starting with bounded fallback");
+}
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (int r = AjudanteRodar(GetCommandLineW()); r >= 0) return r;
     if (migrar::TrocarPeloNovo()) return 0;  // nome velho (SequoiaShell.exe): o WacOSShell.exe ao lado assume
@@ -1397,7 +1684,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (wcsstr(GetCommandLineW(), L"--testar-bloqueio")) {  // a tela de bloqueio por ~3,5 s, sem conferir senha
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(nullptr);
-        return ui::Init() ? bloqueio::Preview(hi) : 1;
+        LoadSettings(false);
+        if (!ui::Init()) return 1;
+        LoadSettings();
+        return bloqueio::Preview(hi);
     }
     if (wcsstr(GetCommandLineW(), L"--testar-boot")) { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); return boot::Preview(hi); }
     HANDLE single = CreateMutexW(nullptr, TRUE, L"ShellProprioUmaInstancia");
@@ -1415,6 +1705,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     MoveFileExW((shell::dir + L"\\shell.log").c_str(), (shell::dir + L"\\shell-anterior.log").c_str(), MOVEFILE_REPLACE_EXISTING);
     g_log = _wfsopen((shell::dir + L"\\shell.log").c_str(), L"w, ccs=UTF-8", _SH_DENYNO);
     Log(L"Shell iniciando");
+    LoadSettings(false);
+    WaitForExplorerGraphics();
     OleInitialize(nullptr);
     ctxmenu::Init(hi, nullptr);  // sem log: o menu gravava e esperava o disco na thread da interface (mesma trava do arquivo do Log)
     if (!ui::Init()) { Log(L"erro: Direct2D/DirectWrite"); return 1; }
@@ -1462,7 +1754,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     palco::Recupera();  // o Shell caiu com janelas estacionadas: voltam antes de tudo
     if (!soDock) palco::Sync();  // Organizador Visual (Stage Manager), se ligado
     if (!soDock) widgets::Create(hi);  // widgets na mesa (abaixo de todas as janelas)
-    // a tela de bloqueio do WacOS saiu (21/11/2026): bloquear usa o do Windows (bloqueio::Lock)
+    if (!soDock) bloqueio::Create(hi); // optional custom lock; native Win+L remains untouched
     notificacoes::Create(hi);  // Central de Notificações (clique no relógio da barra de menus)
     ilha::Create(hi);  // Ilha Dinâmica (ajuste ilha=1)
     if (!soDock) notarapida::Create(hi);  // canto inferior direito: Nota Rápida
@@ -1476,7 +1768,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     mesa::Start(hi, g_msg);  // ajuste explorer=0: a mesa é nossa e o explorer.exe sai (só Dock: a do Windows, mas o vigia fica)
     menus::Start();
     if (!soDock) dialogs::Start();
-    if (!soDock) janelas::Start();
+    if (!soDock && GetFileAttributesW(L"C:\\Users\\Public\\MacInjecao-desligada.txt")==INVALID_FILE_ATTRIBUTES) janelas::Start();
+    if (!soDock) barras::Start();  // Full Shell also needs external fallback for custom title bars.
     if (!soDock) encaixe::Start();  // arrastar até a borda: metade, quarto, preencher (com a prévia)
     if (!soDock) memoria::Start();  // pressão de memória, soneca de apps (App Nap), memória descartável
     if (!soDock) pastas::Start();  // janelas de pasta do Explorador viram o Finder
@@ -1492,8 +1785,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     RegisterHotKey(g_msg, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12);  // era Q: fácil de apertar sem querer
     // só Dock: a tecla Windows, o Alt+Tab e a captura de tela ficam com o Windows (o gancho só deixa passar)
     g_fullHook = !soDock && shell::Setting(L"tecla_windows_launchpad", L"1") == L"1";
-    g_macKeys = !soDock && shell::Setting(L"atalhos_mac", L"1") == L"1"; g_winHVoz = shell::Setting(L"atalho_win_h", L"ocultar") == L"voz";
-    g_spotAtalho = LeAtalhoSpot();
+    g_macKeys = !soDock && shell::Setting(L"atalhos_mac", L"1") == L"1"; g_winHVoz = shell::Setting(L"atalho_win_h", L"ocultar") == L"voz"; g_seletorMac = shell::Setting(L"seletor_mac", L"1") != L"0";
+    g_spotAtalho = LeAtalhoSpot(); g_macSpaceArrows = shell::Setting(L"spaces_mac_arrows_local",L"0")==L"1";
     g_capturaExe = !soDock && GetFileAttributesW((shell::dir + L"\\" EXE_SCREENSHOT).c_str()) != INVALID_FILE_ATTRIBUTES;
     if (!soDock) EnsureScreenshot();
     g_volumeKeys = shell::Setting(L"volume_mac", L"1") == L"1";
@@ -1589,7 +1882,7 @@ int shell::RodarNativo(HINSTANCE hi, const std::wstring& dirBin, const std::wstr
     WM_SHELLHOOK = RegisterWindowMessageW(L"SHELLHOOK");
     RegisterShellHookWindow(g_msg);
     g_fullHook = shell::Setting(L"tecla_windows_launchpad", L"1") == L"1";
-    g_macKeys = shell::Setting(L"atalhos_mac", L"1") == L"1"; g_winHVoz = shell::Setting(L"atalho_win_h", L"ocultar") == L"voz";
+    g_macKeys = shell::Setting(L"atalhos_mac", L"1") == L"1"; g_winHVoz = shell::Setting(L"atalho_win_h", L"ocultar") == L"voz"; g_seletorMac = shell::Setting(L"seletor_mac", L"1") != L"0";
     g_capturaExe = GetFileAttributesW((shell::dir + L"\\" EXE_SCREENSHOT).c_str()) != INVALID_FILE_ATTRIBUTES;
     EnsureScreenshot();
     g_volumeKeys = shell::Setting(L"volume_mac", L"1") == L"1";

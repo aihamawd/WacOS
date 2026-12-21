@@ -161,11 +161,82 @@ inline void DrawMac27(ID2D1RenderTarget* rt, int k, D2D1_POINT_2F c, float r, fl
     }
 }
 
-// Chame logo depois de pintar o círculo do botão (FillEllipse), com o mesmo pincel: pinta por cima o degradê e o aro
-// do Golden Gate, escolhidos pela cor que está no pincel (vermelho, amarelo, verde; cinza/apagado fica com um degradê
-// leve da própria cor). Não mexe na cor do pincel. Fora do Golden Gate não faz nada.
+inline void DrawLiquidGlass(ID2D1RenderTarget* rt, D2D1_POINT_2F c, float r, D2D1_COLOR_F base, bool golden) {
+    auto mix = [](D2D1_COLOR_F a, float k, float t) {
+        return D2D1::ColorF(a.r + (k - a.r) * t, a.g + (k - a.g) * t, a.b + (k - a.b) * t, a.a);
+    };
+    bool solid = base.a >= 0.9f;
+    float mx = (std::max)(base.r, (std::max)(base.g, base.b));
+    float mn = (std::min)(base.r, (std::min)(base.g, base.b));
+    bool lit = solid && (mx - mn) > 0.18f && mx > 0.40f;
+    D2D1_ELLIPSE disc = D2D1::Ellipse(c, r, r);
+
+    if (lit) {
+        D2D1_COLOR_F topC = mix(base, 1.f, golden ? 0.16f : 0.12f);
+        D2D1_COLOR_F midC = base;
+        D2D1_COLOR_F lowC = mix(base, 0.f, 0.08f);
+        D2D1_COLOR_F botC = mix(base, 1.f, golden ? 0.24f : 0.18f);
+        D2D1_GRADIENT_STOP st[4] = { { 0.0f, topC }, { 0.28f, midC }, { 0.78f, lowC }, { 1.0f, botC } };
+        ID2D1GradientStopCollection* gs = nullptr;
+        ID2D1LinearGradientBrush* lb = nullptr;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(st, 4, &gs)) &&
+            SUCCEEDED(rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ c.x, c.y - r }, { c.x, c.y + r }), gs, &lb)))
+            rt->FillEllipse(disc, lb);
+        if (lb) lb->Release();
+        if (gs) gs->Release();
+
+        D2D1_GRADIENT_STOP cs[2] = { { 0.0f, D2D1::ColorF(1, 1, 1, golden ? 0.20f : 0.15f) }, { 1.0f, D2D1::ColorF(1, 1, 1, 0.0f) } };
+        ID2D1GradientStopCollection* cgs = nullptr;
+        ID2D1RadialGradientBrush* crb = nullptr;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(cs, 2, &cgs)) &&
+            SUCCEEDED(rt->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties({ c.x, c.y + r * 0.45f }, { 0, 0 }, r * 0.85f, r * 0.75f), cgs, &crb)))
+            rt->FillEllipse(disc, crb);
+        if (crb) crb->Release();
+        if (cgs) cgs->Release();
+    } else {
+        D2D1_COLOR_F topC = mix(base, 1.f, 0.06f);
+        D2D1_COLOR_F botC = mix(base, 0.f, 0.06f);
+        D2D1_GRADIENT_STOP st[2] = { { 0.0f, topC }, { 1.0f, botC } };
+        ID2D1GradientStopCollection* gs = nullptr;
+        ID2D1LinearGradientBrush* lb = nullptr;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(st, 2, &gs)) &&
+            SUCCEEDED(rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ c.x, c.y - r }, { c.x, c.y + r }), gs, &lb)))
+            rt->FillEllipse(disc, lb);
+        if (lb) lb->Release();
+        if (gs) gs->Release();
+    }
+
+    float topA = lit ? (golden ? 0.90f : 0.86f) : 0.34f;
+    float shA  = lit ? (golden ? 0.42f : 0.38f) : 0.14f;
+    float botA = lit ? (golden ? 0.64f : 0.56f) : 0.24f;
+    float lowA = lit ? (golden ? 0.24f : 0.20f) : 0.08f;
+    D2D1_GRADIENT_STOP rs[6] = {
+        { 0.00f, D2D1::ColorF(1, 1, 1, topA) },
+        { 0.18f, D2D1::ColorF(1, 1, 1, shA)  },
+        { 0.38f, D2D1::ColorF(1, 1, 1, 0.0f) },
+        { 0.66f, D2D1::ColorF(1, 1, 1, 0.0f) },
+        { 0.86f, D2D1::ColorF(1, 1, 1, lowA) },
+        { 1.00f, D2D1::ColorF(1, 1, 1, botA) }
+    };
+    ID2D1GradientStopCollection* rgs = nullptr;
+    ID2D1LinearGradientBrush* rlb = nullptr;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(rs, 6, &rgs)) &&
+        SUCCEEDED(rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ c.x - r * 0.14f, c.y - r }, { c.x + r * 0.14f, c.y + r }), rgs, &rlb)))
+        rt->DrawEllipse(D2D1::Ellipse(c, r - 0.55f, r - 0.55f), rlb, 1.05f);
+    if (rlb) rlb->Release();
+    if (rgs) rgs->Release();
+
+    ID2D1SolidColorBrush* ob = nullptr;
+    if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, lit ? 0.22f : 0.14f), &ob))) {
+        rt->DrawEllipse(D2D1::Ellipse(c, r - 0.15f, r - 0.15f), ob, 0.5f);
+        ob->Release();
+    }
+}
+
+// Chame logo depois de pintar o círculo do botão (FillEllipse), com o mesmo pincel: aplica Liquid Glass especular
+// em Tahoe e Golden Gate, ou o gel Aqua no Leopard. Não mexe na cor do pincel.
 inline void Gloss(ID2D1RenderTarget* rt, D2D1_POINT_2F c, float r, ID2D1SolidColorBrush* fillBrush) {
-    if (!rt || !fillBrush || !(Aqua() || Leopard())) return;
+    if (!rt || !fillBrush || !(Liquid() || Leopard())) return;
     D2D1_COLOR_F base = fillBrush->GetColor();
     if (Leopard()) {  // Leopard: o gel do Aqua, pela cor do pincel (vermelho, amarelo, verde; o resto fica cinza)
         bool solid = base.a >= 0.9f;
@@ -179,6 +250,8 @@ inline void Gloss(ID2D1RenderTarget* rt, D2D1_POINT_2F c, float r, ID2D1SolidCol
         DrawGel(rt, 3, c, r, 0);
         return;
     }
+    DrawLiquidGlass(rt, c, r, base, Aqua());
+    return;
     auto C = [](int R, int G, int B, float a = 1) { return D2D1::ColorF(R / 255.f, G / 255.f, B / 255.f, a); };
     D2D1_COLOR_F top, bot, rim;
     bool solid = base.a >= 0.9f;
@@ -264,7 +337,7 @@ inline void Gloss(ID2D1RenderTarget* rt, D2D1_POINT_2F c, float r, ID2D1SolidCol
 inline const D2D1_COLOR_F* Pick(const D2D1_COLOR_F* normal, Kind k) {
     // Golden Gate: o aro é o do Gloss (escuro só dos lados); o contorno claro antigo some
     static const D2D1_COLOR_F none[3] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
-    if (k == RING && (Aqua() || Leopard())) return none;  // Leopard: o aro é o do gel
+    if (k == RING && (Liquid() || Leopard())) return none;  // Liquid Glass e Leopard desenham o próprio aro
     if (!Grafite()) return normal;
     static const D2D1_COLOR_F fill[3] = { { 0.58f, 0.58f, 0.59f, 1 }, { 0.58f, 0.58f, 0.59f, 1 }, { 0.58f, 0.58f, 0.59f, 1 } };
     static const D2D1_COLOR_F ring[3] = { { 0.47f, 0.47f, 0.48f, 1 }, { 0.47f, 0.47f, 0.48f, 1 }, { 0.47f, 0.47f, 0.48f, 1 } };

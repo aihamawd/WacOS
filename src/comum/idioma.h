@@ -1,7 +1,7 @@
 #pragma once
 // Idioma da interface (Ajustes do Sistema > Geral > Idioma): `idioma=<código>` em %APPDATA%\Shell\ajustes.txt.
 // Códigos: pt (português do Brasil), en (inglês, o padrão desde 16/11/2026), es, fr, de, it, ja, zh (chinês
-// simplificado), ko, ru, pl, tr. O texto fica escrito em português no código e passa por Tr():
+// simplificado), ko, ru, pl, tr, vi. O texto fica escrito em português no código e passa por Tr():
 //   Tr(L"Abrir")                 -> L"Open" com idioma=en, L"Abrir" com idioma=pt, L"Ouvrir" com idioma=fr
 //   swprintf(buf, Tr(L"%d itens"), n)  -> o formato traduzido tem os mesmos %d/%ls, na mesma ordem
 // Os dicionários pt -> <código> ficam em idioma_<código>.inc (compilados junto). O que faltar no dicionário
@@ -19,7 +19,7 @@
 namespace idioma {
 
 // A ordem importa: PT = 0 e EN = 1, como o antigo Set(bool en).
-enum Lang { PT, EN, ES, FR, DE, IT, JA, ZH, KO, RU, PL, TR, COUNT };
+enum Lang { PT, EN, ES, FR, DE, IT, JA, ZH, KO, RU, PL, TR, AR, VI, COUNT };
 
 struct Info { const wchar_t* code; const wchar_t* locale; const wchar_t* native; };
 // O nome de cada idioma na própria língua (lista em Ajustes > Geral > Idioma).
@@ -28,10 +28,10 @@ inline constexpr Info kInfo[COUNT] = {
     { L"es", L"es-ES", L"Español" }, { L"fr", L"fr-FR", L"Français" }, { L"de", L"de-DE", L"Deutsch" },
     { L"it", L"it-IT", L"Italiano" }, { L"ja", L"ja-JP", L"日本語" }, { L"zh", L"zh-CN", L"简体中文" },
     { L"ko", L"ko-KR", L"한국어" }, { L"ru", L"ru-RU", L"Русский" }, { L"pl", L"pl-PL", L"Polski" },
-    { L"tr", L"tr-TR", L"Türkçe" },
+    { L"tr", L"tr-TR", L"Türkçe" }, { L"ar", L"ar-EG", L"العربية" }, { L"vi", L"vi-VN", L"Tiếng Việt" },
 };
 // Ordem da lista no Ajustes (inglês primeiro, depois as línguas europeias e as asiáticas).
-inline constexpr int kMenuOrder[COUNT] = { EN, PT, ES, FR, DE, IT, PL, RU, TR, JA, KO, ZH };
+inline constexpr int kMenuOrder[COUNT] = { EN, PT, ES, FR, DE, IT, PL, RU, TR, JA, KO, ZH, AR, VI };
 
 inline int g_lang = -1;  // -1 = ainda não leu o ajustes.txt
 
@@ -67,6 +67,7 @@ inline int Current() {
 inline const wchar_t* Code() { return kInfo[Current()].code; }      // "pt", "en", "fr"...
 inline const wchar_t* Locale() { return kInfo[Current()].locale; }  // "pt-BR", "en-US", "fr-FR"... (datas, DirectWrite, APIs)
 inline bool En() { return Current() == EN; }
+inline bool Rtl() { return Current() == AR; }
 inline bool Pt() { return Current() == PT; }
 inline void Set(int lang) { g_lang = lang >= 0 && lang < COUNT ? lang : EN; }  // Set(true) = inglês, Set(false) = português
 inline void SetCode(std::wstring_view code) { g_lang = FromCode(code); }
@@ -115,6 +116,12 @@ inline const Dict& MapPl() { static const Pair t[] = {
 inline const Dict& MapTr() { static const Pair t[] = {
 #include "idioma_tr.inc"
 }; IDIOMA_TABELA(t); }
+inline const Dict& MapAr() { static const Pair t[] = {
+#include "idioma_ar.inc"
+}; IDIOMA_TABELA(t); }
+inline const Dict& MapVi() { static const Pair t[] = {
+#include "idioma_vi.inc"
+}; IDIOMA_TABELA(t); }
 #undef IDIOMA_TABELA
 
 inline const Dict* MapFor(int lang) {
@@ -130,6 +137,8 @@ inline const Dict* MapFor(int lang) {
     case RU: return &MapRu();
     case PL: return &MapPl();
     case TR: return &MapTr();
+    case AR: return &MapAr();
+    case VI: return &MapVi();
     default: return nullptr;  // português: o texto do código
     }
 }
@@ -172,6 +181,10 @@ inline const wchar_t* DatePattern(int kind) {
         /* ru */ { L"dddd, d MMMM", L"ddd, d MMM", L"d MMMM yyyy 'г.'", L"MMMM yyyy", L"d MMM yyyy 'г.'" },
         /* pl */ { L"dddd, d MMMM", L"ddd, d MMM", L"d MMMM yyyy", L"MMMM yyyy", L"d MMM yyyy" },
         /* tr */ { L"d MMMM dddd", L"d MMM ddd", L"d MMMM yyyy", L"MMMM yyyy", L"d MMM yyyy" },
+        /* ar */ { L"dddd، d MMMM", L"ddd d MMM", L"d MMMM yyyy", L"MMMM yyyy", L"d MMM yyyy" },
+        // vi: como o macOS em vietnamita ("Thứ Sáu, 20 tháng 11", "T6 20 thg 11", "tháng 11 năm 2026"): o mês em
+        // número, não o nome do Windows ("Tháng Mười Một")
+        /* vi */ { L"dddd, d 'tháng' M", L"ddd d 'thg' M", L"d 'tháng' M, yyyy", L"'tháng' M 'năm' yyyy", L"d 'thg' M, yyyy" },
     };
     return P[Current()][kind >= 0 && kind < D_COUNT ? kind : D_LONG];
 }
@@ -192,6 +205,7 @@ inline std::wstring MonthName(int m, bool abrev = false) {
     m = ((m - 1) % 12 + 12) % 12;
     if (Current() == ZH || Current() == JA) return std::to_wstring(m + 1) + L"月";  // como no macOS ("11月", não "十一月")
     if (Current() == KO) return std::to_wstring(m + 1) + L"월";
+    if (Current() == VI) return (abrev ? L"thg " : L"tháng ") + std::to_wstring(m + 1);  // macOS: "tháng 11", não "Tháng Mười Một"
     wchar_t b[80] = {};
     GetLocaleInfoEx(Locale(), (abrev ? LOCALE_SABBREVMONTHNAME1 : LOCALE_SMONTHNAME1) + m, b, 80);
     return b;
@@ -200,6 +214,8 @@ inline std::wstring MonthName(int m, bool abrev = false) {
 inline std::wstring DayName(int d, int forma = 0) {
     d = ((d % 7) + 7) % 7;
     int i = (d + 6) % 7;  // o Windows começa na segunda-feira
+    // vi: o mais curto do Windows é ambíguo ("C, H, B, T, N, S, B": duas "B"); o macOS usa "CN, T2...T7"
+    if (forma == 2 && Current() == VI) forma = 1;
     LCTYPE base = forma == 0 ? LOCALE_SDAYNAME1 : forma == 1 ? LOCALE_SABBREVDAYNAME1 : LOCALE_SSHORTESTDAYNAME1;
     wchar_t b[80] = {};
     GetLocaleInfoEx(Locale(), base + i, b, 80);
@@ -207,14 +223,15 @@ inline std::wstring DayName(int d, int forma = 0) {
 }
 // Vírgula decimal (pt, es, fr, de, it, ru, pl, tr) ou ponto (en, ja, zh, ko).
 inline bool DecimalComma() {
-    switch (Current()) { case EN: case JA: case ZH: case KO: return false; default: return true; }
+    switch (Current()) { case EN: case JA: case ZH: case KO: case AR: return false; default: return true; }
 }
 // Pontos cardeais da bússola: 0 N, 1 L/E, 2 S, 3 O/W.
 inline const wchar_t* Compass(int k) {
     static const wchar_t* const C[COUNT][4] = {
         { L"N", L"L", L"S", L"O" }, { L"N", L"E", L"S", L"W" }, { L"N", L"E", L"S", L"O" }, { L"N", L"E", L"S", L"O" },
         { L"N", L"O", L"S", L"W" }, { L"N", L"E", L"S", L"O" }, { L"北", L"東", L"南", L"西" }, { L"北", L"东", L"南", L"西" },
-        { L"북", L"동", L"남", L"서" }, { L"С", L"В", L"Ю", L"З" }, { L"N", L"E", L"S", L"W" }, { L"K", L"D", L"G", L"B" },
+        { L"북", L"동", L"남", L"서" }, { L"С", L"В", L"Ю", L"З" }, { L"N", L"E", L"S", L"W" }, { L"K", L"D", L"G", L"B" }, { L"ش", L"ق", L"ج", L"غ" },
+        { L"B", L"Đ", L"N", L"T" },
     };
     return C[Current()][k & 3];
 }

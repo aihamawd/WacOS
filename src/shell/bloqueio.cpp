@@ -13,11 +13,13 @@
 //  - desbloquear o Windows de verdade (Ctrl⁠+⁠Alt⁠+⁠Del → Bloquear, PIN/Windows Hello) também tira esta tela;
 //  - se o Shell sair ou cair com a tela travada, o Windows é bloqueado (LockWorkStation), também por um
 //    vigia em outro processo (Shell.exe --vigia), então matar o Shell não abre a sessão;
-//  - erros do LogonUserW que não são "senha errada" aceitam e ficam no shell.log;
+//  - erros do LogonUserW que não são "senha errada" NÃO destravam (issue #78): a tela fica travada, mostra o erro e
+//    oferece o Windows Hello; ficam no shell.log;
 //  - depois de 3 erros a tela espera antes de tentar de novo, para não disparar o bloqueio de conta do Windows.
 #include "shell.h"
 #include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <d2d1effects.h>
+#include <dwrite_3.h>
 #include <wincodec.h>
 #include <sddl.h>
 #include <lm.h>
@@ -52,6 +54,7 @@ struct Mon {
     RECT r{};
     bool primary = false;
     ID2D1Bitmap1* bg = nullptr;   // papel de parede no tamanho do monitor (px)
+    ID2D1Bitmap1* frost = nullptr; // cached wallpaper blur for the input capsule
     ID2D1Bitmap1* vib = nullptr;  // desfocado e clareado: tinta do relógio (só o principal)
 };
 
@@ -71,7 +74,10 @@ double g_shakeAt = -1e9, g_caretAt;
 ULONGLONG g_waitUntil;
 std::wstring g_msg;               // texto embaixo do campo (erro / espera)
 std::atomic<bool> g_helloOk{ false }, g_helloBusy{ false };
+std::atomic<unsigned long long> g_passwordResult{0};
+std::atomic<int> g_consentResult{0};
 HANDLE g_endEvent, g_lockedEvent;  // para o vigia: o Shell saiu direito / a tela está travada
+bool g_watchdogReady;
 bool g_policySet;                  // fomos nós que ligamos o DisableLockWorkstation (desligar ao sair)
 
 // O Windows trata o Win+L antes de qualquer gancho de teclado. Para o Win+L chegar ao Shell, a política do
@@ -88,15 +94,14 @@ void PolicyOff() {
     if (!vals && !subs) RegDeleteKeyW(HKEY_CURRENT_USER, POL_KEY);  // a chave não existia antes: não deixa rastro
 }
 void LockWindows() {  // bloqueio de verdade: a política precisa estar desligada, senão o LockWorkStation falha
-    PolicyOff();
-    g_policySet = false;
+    if (g_policySet) { PolicyOff(); g_policySet = false; }
     // com a política ligada pelo administrador (o Shell não consegue apagar), o LockWorkStation falha:
     // desconectar a sessão leva à tela de login do Windows do mesmo jeito (volta com o PIN, tudo aberto)
     if (!LockWorkStation()) WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, FALSE);
 }
 D2D1_RECT_F g_powerRc{}, g_menuRc{};
 
-bool Enabled() { return shell::Setting(L"bloqueio", L"1") != L"0"; }
+bool Enabled() { return g_preview || shell::Setting(L"bloqueio", L"1") != L"0"; }
 
 void Wipe(std::wstring& s) { if (!s.empty()) SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t)); s.clear(); }
 
@@ -169,6 +174,8 @@ void LoadUser() {
         if (ui2->usri2_full_name && *ui2->usri2_full_name) g_display = ui2->usri2_full_name;
         NetApiBufferFree(ui2);
     }
+    const auto displayOverride=shell::Setting(L"bloqueio_nome_exibicao",L"");
+    if(!displayOverride.empty())g_display=displayOverride;
     HANDLE tok = nullptr;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
         BYTE buf[256]; DWORD got = 0;
@@ -205,6 +212,48 @@ IDWriteTextLayout* Lay(const std::wstring& s, const wchar_t* fam, float size, DW
     return l;
 }
 
+// Private, file-backed variable font. Never install globally or redistribute.
+int g_numericIndex=2;
+float g_numericWidth=97.5f,g_numericWeight=620.f,g_numericSoft=45.f,g_numericGrade=450.f;
+IDWriteTextLayout* ClockLay(const std::wstring& s,float size,float boxW){
+    static IDWriteFontCollection2* fonts=nullptr;
+    static IDWriteFactory6* f=nullptr;
+    static std::wstring family;
+    static bool attempted=false;
+    const DWRITE_FONT_AXIS_VALUE axes[]={
+        {DWRITE_FONT_AXIS_TAG_WIDTH,g_numericWidth},{DWRITE_FONT_AXIS_TAG_WEIGHT,g_numericWeight},
+        {(DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('S','O','F','T'),g_numericSoft},
+        {(DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('G','R','A','D'),g_numericGrade},
+        {(DWRITE_FONT_AXIS_TAG)DWRITE_MAKE_OPENTYPE_TAG('H','G','H','T'),100.f}};
+    if(!attempted){
+        attempted=true;
+        IDWriteFontFile* file=nullptr;IDWriteFontFaceReference1* face=nullptr;
+        IDWriteFontSetBuilder2* builder=nullptr;IDWriteFontSet* set=nullptr;
+        const wchar_t* path=L"F:\\AIHAM\\Downloads\\Fonts\\ADTNumeric.ttc";
+        if(SUCCEEDED(ui::dw->QueryInterface(__uuidof(IDWriteFactory6),(void**)&f))&&
+           SUCCEEDED(f->CreateFontFileReference(path,nullptr,&file))&&
+           SUCCEEDED(f->CreateFontFaceReference(file,g_numericIndex,DWRITE_FONT_SIMULATIONS_NONE,axes,_countof(axes),&face))&&
+           SUCCEEDED(f->CreateFontSetBuilder(&builder))&&
+           SUCCEEDED(builder->AddFontFaceReference(face))&&SUCCEEDED(builder->CreateFontSet(&set))&&
+           SUCCEEDED(f->CreateFontCollectionFromFontSet(set,DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC,&fonts))){
+            IDWriteFontFamily* ff=nullptr;IDWriteLocalizedStrings* names=nullptr;
+            if(SUCCEEDED(static_cast<IDWriteFontCollection*>(fonts)->GetFontFamily(0,&ff))&&SUCCEEDED(ff->GetFamilyNames(&names))){
+                UINT32 n=0;if(SUCCEEDED(names->GetStringLength(0,&n))){std::vector<wchar_t> v(n+1);if(SUCCEEDED(names->GetString(0,v.data(),n+1)))family=v.data();}
+            }
+            if(names)names->Release();if(ff)ff->Release();
+            Log(L"lock numeric: file ADTNumeric.ttc face=%d family=%ls width=%.1f weight=%.1f soft=%.1f grade=%.1f",g_numericIndex,family.c_str(),g_numericWidth,g_numericWeight,g_numericSoft,g_numericGrade);
+        }
+        if(set)set->Release();if(builder)builder->Release();if(face)face->Release();if(file)file->Release();
+        if(family.empty())Log(L"lock numeric: original font unavailable; fallback");
+    }
+    if(!fonts||!f||family.empty())return Lay(s,L"SF Pro Display",size,DWRITE_FONT_WEIGHT_BOLD,boxW);
+    IDWriteTextFormat3* tf=nullptr;
+    if(FAILED(f->CreateTextFormat(family.c_str(),fonts,axes,_countof(axes),size,L"en-us",&tf)))return Lay(s,L"SF Pro Display",size,DWRITE_FONT_WEIGHT_BOLD,boxW);
+    tf->SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_NONE);
+    tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    IDWriteTextLayout* l=nullptr;ui::dw->CreateTextLayout(s.c_str(),(UINT32)s.size(),tf,boxW,2000,&l);tf->Release();
+    return l;
+}
 // desenha centrado em cx com a primeira linha de base em `base`
 void DrawAt(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx, float base, ID2D1Brush* br) {
     if (!l) return;
@@ -215,17 +264,22 @@ void DrawAt(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx, float base, 
 }
 
 bool TahoeLock();
+bool g_referenceClockFixture=false;
+std::wstring g_fixtureWallpaper;
+DWRITE_FONT_WEIGHT g_fixtureWeight=DWRITE_FONT_WEIGHT_HEAVY;
 std::wstring DateText() {
+    if(g_referenceClockFixture) return L"Sun 6 Dec";
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t d[128] = {};
     if (TahoeLock()) {  // macOS 26: data abreviada ("Thu Jun 19" / "qua. 11 de nov.")
-        GetDateFormatEx(idioma::Locale(), 0, &st, idioma::DatePattern(idioma::D_WEEKDAY_SHORT), d, 128, nullptr);
+        GetDateFormatEx(idioma::Locale(), 0, &st, L"ddd d MMM", d, 128, nullptr);
         return idioma::Cap(d);
     }
     GetDateFormatEx(idioma::Locale(), 0, &st, idioma::DatePattern(idioma::D_WEEKDAY_LONG), d, 128, nullptr);  // "sexta-feira, 20 de novembro"
     return d;
 }
 std::wstring TimeText() {
+    if(g_referenceClockFixture) return L"2:44";
     SYSTEMTIME st; GetLocalTime(&st);
     std::wstring hora = shell::Hora(st, false, false);  // 12 ou 24 horas (issue #43); o relógio grande sem AM/PM, como no Mac
     const wchar_t* t = hora.c_str();
@@ -291,19 +345,23 @@ void BuildBitmaps(Mon& m, float sc) {
         std::wstring own = shell::Setting(L"bloqueio_fundo", L"");
         if (!own.empty() && GetFileAttributesW(own.c_str()) != INVALID_FILE_ATTRIBUTES) wcsncpy_s(path, own.c_str(), _TRUNCATE);
     }
+    if(g_referenceClockFixture&&!g_fixtureWallpaper.empty())wcsncpy_s(path,g_fixtureWallpaper.c_str(),_TRUNCATE);
     UINT sw = 0, sh = 0; std::vector<BYTE> px;
     ID2D1Bitmap* src = path[0] && ui::LoadPng(path, sw, sh, px) ? ui::Bitmap(dc, sw, sh, px) : nullptr;
     bool blur = shell::Setting(L"bloqueio_desfoque", L"0") == L"1";
     if ((m.bg = MakeTarget(w, h, sc)))
-        Paint(dc, m.bg, src, sw, sh, w, h, blur ? 40 * sc : 0, D2D1::ColorF(0, 0, 0, blur ? 0.18f : 0.04f));
+        Paint(dc, m.bg, src, sw, sh, w, h, blur ? 40 * sc : 0, D2D1::ColorF(0, 0, 0, blur ? 0.22f : 0.18f));
     if (m.primary && (m.vib = MakeTarget(w, h, sc)))
-        Paint(dc, m.vib, src, sw, sh, w, h, 28 * sc, D2D1::ColorF(1, 1, 1, 0.66f));
+        Paint(dc, m.vib, src, sw, sh, w, h, 16.0f * sc, D2D1::ColorF(0, 0, 0, 0.18f));
+    if (m.primary && (m.frost = MakeTarget(w, h, sc)))
+        Paint(dc, m.frost, src, sw, sh, w, h, 28 * sc, D2D1::ColorF(0, 0, 0, 0.18f));
     if (src) src->Release();
 }
 
 void FreeMon(Mon& m) {
     if (m.bg) m.bg->Release();
     if (m.vib) m.vib->Release();
+    if (m.frost) m.frost->Release();
     ui::GpuFree(m.s);
     if (m.h) DestroyWindow(m.h);
     m = Mon{};
@@ -324,7 +382,99 @@ void Glyph(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const wchar_t* g, f
 // parede aparece através deles, clareado), com um fio de luz na borda de cada algarismo e uma sombra suave
 // embaixo; a data, menor, em cima. O texto vira uma "lista de comandos" (máscara) e os efeitos do D2D fazem a
 // borda (máscara menos ela mesma encolhida 2 px) e a sombra.
-bool TahoeLock() { return liquid::On() || shell::Setting(L"liquid_glass", L"0") == L"1"; }
+bool TahoeLock() { return true; }
+// Refraction derived from the glyph alpha field, rather than moving the
+// whole wallpaper by a fixed offset. A blurred height field supplies two
+// signed surface slopes, encoded in the R/G channels of a displacement map.
+// All effects and coordinates are on the same D2D device as the wallpaper.
+// Test-only bypass used by the existing offscreen PNG renderer; never set by the live lock screen.
+bool g_fixtureNoGlyphWarp = false;
+bool RefractGlyphs(ID2D1DeviceContext* dc, ID2D1Image* mask, ID2D1BitmapBrush1* wallpaper, float opacity, bool capsule=false) {
+    if (g_fixtureNoGlyphWarp || !mask || !wallpaper) return false;
+    ID2D1Bitmap* bg = nullptr;
+    wallpaper->GetBitmap(&bg);
+    if (!bg) return false;
+    ID2D1Effect *height = nullptr, *smooth = nullptr, *dx = nullptr, *dy = nullptr,
+        *red = nullptr, *green = nullptr, *map = nullptr, *warp = nullptr, *clip = nullptr, *sat = nullptr, *body = nullptr;
+    bool ok = SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur, &smooth)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1ColorMatrix, &height)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1ConvolveMatrix, &dx)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1ConvolveMatrix, &dy)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1ColorMatrix, &red)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1ColorMatrix, &green)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &map)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1Saturation, &sat)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1DisplacementMap, &warp)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &clip)) &&
+        SUCCEEDED(dc->CreateEffect(CLSID_D2D1ColorMatrix, &body));
+    if (ok) {
+        smooth->SetInput(0, mask);
+        smooth->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, capsule ? 2.5f : 3.2f);
+        // Alpha becomes grayscale, with opaque alpha for signed convolution.
+        D2D1_MATRIX_5X4_F h{};
+        h._41 = h._42 = h._43 = h._54 = 1.f;
+        height->SetInputEffect(0, smooth);
+        height->SetValue(D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT);
+        height->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, h);
+        const float kx[9] = { -.25f,0,.25f, -.50f,0,.50f, -.25f,0,.25f };
+        const float ky[9] = { -.25f,-.50f,-.25f, 0,0,0, .25f,.50f,.25f };
+        ID2D1Effect* conv[2] = {dx,dy};
+        const float* kernels[2] = {kx,ky};
+        for (int i=0;i<2;++i) {
+            auto* c=conv[i];
+            c->SetInputEffect(0,height);
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_X, 3u));
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_Y, 3u));
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_MATRIX, D2D1_PROPERTY_TYPE_BLOB, reinterpret_cast<const BYTE*>(kernels[i]), sizeof(kx)));
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_DIVISOR, 1.f));
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_BIAS, .5f));
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_PRESERVE_ALPHA, TRUE));
+            ok = ok && SUCCEEDED(c->SetValue(D2D1_CONVOLVEMATRIX_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD));
+        }
+        D2D1_MATRIX_5X4_F r{}, g{};
+        r._11 = g._22 = 1.f;
+        r._44 = g._44 = 1.f; // preserve neutral R/G = 0.5 in the combined opaque map
+        red->SetInputEffect(0,dx); green->SetInputEffect(0,dy);
+        red->SetValue(D2D1_COLORMATRIX_PROP_ALPHA_MODE,D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT);
+        green->SetValue(D2D1_COLORMATRIX_PROP_ALPHA_MODE,D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT);
+        red->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX,r);
+        green->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX,g);
+        map->SetInputEffect(0,red); map->SetInputEffect(1,green);
+        map->SetValue(D2D1_COMPOSITE_PROP_MODE,D2D1_COMPOSITE_MODE_PLUS);
+        sat->SetInput(0,bg);
+        sat->SetValue(D2D1_SATURATION_PROP_SATURATION,capsule ? .92f : .88f);
+        warp->SetInputEffect(0,sat); warp->SetInputEffect(1,map);
+        const float strength = std::clamp((float)_wtof(shell::Setting(L"liquid_refracao",L"0.6").c_str()),0.f,1.f);
+        warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_SCALE, capsule ? 2.f+4.f*strength : 8.f+12.f*strength);
+        warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT,D2D1_CHANNEL_SELECTOR_R);
+        warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT,D2D1_CHANNEL_SELECTOR_G);
+        // Frosted body: lift the wallpaper light level with a gentle colour
+        // transfer instead of adding a uniform white veil. Preserve its hue.
+        D2D1_MATRIX_5X4_F tone{};
+        tone._11=tone._22=tone._33=.90f; tone._44=1.f;
+        tone._51=.259f; tone._52=.302f; tone._53=.331f;
+        if(capsule){
+            // Frosted capsule: a neutral lift of a background sample,
+            // instead of a fixed-colour translucent overlay.
+            tone._11=tone._22=tone._33=.48f;
+            tone._51=.32f; tone._52=.34f; tone._53=.32f;
+        }
+        body->SetInputEffect(0,warp);
+        ok=ok&&SUCCEEDED(body->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX,tone));
+        body->SetValue(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,TRUE);
+        clip->SetInput(0,mask); clip->SetInputEffect(1,body);
+        clip->SetValue(D2D1_COMPOSITE_PROP_MODE,D2D1_COMPOSITE_MODE_SOURCE_IN);
+        if (ok) {
+            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(),nullptr,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,D2D1::IdentityMatrix(),opacity),nullptr);
+            dc->DrawImage(clip);
+            dc->PopLayer();
+        }
+    }
+    for (auto* e : {height,smooth,dx,dy,red,green,map,warp,clip,sat,body}) if(e) e->Release();
+    bg->Release();
+    return ok;
+}
+
 void GlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx, float base, ID2D1BitmapBrush1* vib, float a) {
     if (!l) return;
     ID2D1SolidColorBrush* white = nullptr;
@@ -332,58 +482,190 @@ void GlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx, float bas
     if (!white) return;
     D2D1_MATRIX_3X2_F tr; dc->GetTransform(&tr);
     // máscara: o texto em branco, nas coordenadas da tela (já com a transformação da animação)
-    ID2D1CommandList* mask = nullptr;
+    ID2D1CommandList* rawMask = nullptr;
     ID2D1Image* old = nullptr;
-    dc->CreateCommandList(&mask);
-    if (mask) {
+    dc->CreateCommandList(&rawMask);
+    if (rawMask) {
         dc->GetTarget(&old);
-        dc->SetTarget(mask);
+        dc->SetTarget(rawMask);
         DrawAt(dc, l, cx, base, white);
         dc->SetTarget(old);
-        mask->Close();
+        rawMask->Close();
     }
+    ID2D1Image* mask=rawMask;
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
-    ID2D1Effect *shadow = nullptr, *erode = nullptr, *ring = nullptr;
+    ID2D1Effect *shadow = nullptr, *erode = nullptr, *ring = nullptr, *soft = nullptr, *bevel = nullptr;
     if (mask) {
         dc->CreateEffect(CLSID_D2D1Shadow, &shadow);
         dc->CreateEffect(CLSID_D2D1Morphology, &erode);
         dc->CreateEffect(CLSID_D2D1Composite, &ring);
+        dc->CreateEffect(CLSID_D2D1GaussianBlur, &soft);
+        dc->CreateEffect(CLSID_D2D1Composite, &bevel);
     }
     if (shadow) {  // sombra suave embaixo (o vidro "flutua" sobre o papel de parede)
         shadow->SetInput(0, mask);
-        shadow->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, 7.f);
-        shadow->SetValue(D2D1_SHADOW_PROP_COLOR, D2D1::Vector4F(0, 0, 0, 0.16f * a));
-        dc->DrawImage(shadow, D2D1::Point2F(0, 3));
+        shadow->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, 4.f);
+        shadow->SetValue(D2D1_SHADOW_PROP_COLOR, D2D1::Vector4F(0, 0, 0, 0.09f * a));
+        dc->DrawImage(shadow, D2D1::Point2F(0, 1));
     }
+    const bool refracted = RefractGlyphs(dc, mask, vib, .94f * a);
     dc->SetTransform(tr);
     // corpo: o papel de parede (desfocado e clareado) através do algarismo, mais um véu branco leve
-    if (vib) { vib->SetOpacity(0.55f * a); DrawAt(dc, l, cx, base, vib); }
-    white->SetOpacity((vib ? 0.30f : 0.62f) * a);
-    DrawAt(dc, l, cx, base, white);
+    if (vib && !refracted) { vib->SetOpacity(.94f * a); DrawAt(dc, l, cx, base, vib); }
+    white->SetColor(D2D1::ColorF(0.82f,0.94f,1.f));
+    if(!refracted){white->SetOpacity((vib ? 0.39f : 0.53f) * a);
+        DrawAt(dc, l, cx, base, white);}
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
     if (erode && ring) {  // o fio de luz: a máscara menos ela mesma encolhida
         erode->SetInput(0, mask);
         erode->SetValue(D2D1_MORPHOLOGY_PROP_MODE, D2D1_MORPHOLOGY_MODE_ERODE);
-        erode->SetValue(D2D1_MORPHOLOGY_PROP_WIDTH, 3u);
-        erode->SetValue(D2D1_MORPHOLOGY_PROP_HEIGHT, 3u);
+        erode->SetValue(D2D1_MORPHOLOGY_PROP_WIDTH, 5u);
+        erode->SetValue(D2D1_MORPHOLOGY_PROP_HEIGHT, 5u);
         ring->SetInput(0, mask);
         ring->SetInputEffect(1, erode);
         ring->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_DESTINATION_OUT);
-        dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.72f * a), nullptr);
+        // Soft interior bevel clipped to the original glyph silhouette.
+        if (soft && bevel) {
+            soft->SetInputEffect(0, ring);
+            soft->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 0.9f);
+            bevel->SetInput(0, mask);
+            bevel->SetInputEffect(1, soft);
+            bevel->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_IN);
+            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.065f * a), nullptr);
+            dc->DrawImage(bevel);
+            dc->PopLayer();
+        }
+        // Narrow specular edge above the wider translucent bevel.
+        erode->SetValue(D2D1_MORPHOLOGY_PROP_WIDTH, 3u);
+        erode->SetValue(D2D1_MORPHOLOGY_PROP_HEIGHT, 3u);
+        dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.045f * a), nullptr);
         dc->DrawImage(ring);
         dc->PopLayer();
     }
+    // Optical glints: top and bottom edges receive different strengths.
+    // Subtract a subpixel-shifted glyph mask, not a uniform white outline.
+    if (mask) {
+        ID2D1Effect *shift = nullptr, *edge = nullptr;
+        if (SUCCEEDED(dc->CreateEffect(CLSID_D2D12DAffineTransform,&shift)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite,&edge))) {
+            shift->SetInput(0,mask);
+            edge->SetInput(0,mask); edge->SetInputEffect(1,shift);
+            edge->SetValue(D2D1_COMPOSITE_PROP_MODE,D2D1_COMPOSITE_MODE_DESTINATION_OUT);
+            for (int side=0;side<2;++side) {
+                shift->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
+                    D2D1::Matrix3x2F::Translation(side ? -.25f : .25f,side ? -1.1f : 1.1f));
+                dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(),nullptr,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,D2D1::IdentityMatrix(),(side ? .035f : .115f)*a),nullptr);
+                dc->DrawImage(edge);
+                dc->PopLayer();
+            }
+        }
+        if(edge) edge->Release();
+        if(shift) shift->Release();
+    }
     dc->SetTransform(tr);
-    for (ID2D1Effect* e : { shadow, erode, ring }) if (e) e->Release();
-    if (mask) mask->Release();
+    for (ID2D1Effect* e : { shadow, erode, ring, soft, bevel }) if (e) e->Release();
+    if(rawMask)rawMask->Release();
     if (old) old->Release();
     white->Release();
 }
 
+// Preview-only optical capsule. Its text is deliberately not a password
+// prompt; native Windows sign-in is the only credential entry surface.
+void GlassCapsule(ID2D1DeviceContext* dc,ID2D1SolidColorBrush* br,ID2D1Bitmap1* frost,D2D1_RECT_F r,float alpha){
+    const float rad=(r.bottom-r.top)*.5f;
+    const auto rr=D2D1::RoundedRect(r,rad,rad);
+    D2D1_MATRIX_3X2_F tr{};dc->GetTransform(&tr);
+    ID2D1Image* old=nullptr;ID2D1CommandList* mask=nullptr;ID2D1BitmapBrush1* sample=nullptr;
+    if(frost)dc->CreateBitmapBrush(frost,D2D1::BitmapBrushProperties1(),D2D1::BrushProperties(),&sample);
+    br->SetOpacity(1);br->SetColor(D2D1::ColorF(1,1,1));
+    if(SUCCEEDED(dc->CreateCommandList(&mask))&&mask){
+        dc->GetTarget(&old);dc->SetTarget(mask);dc->FillRoundedRectangle(rr,br);
+        dc->SetTarget(old);mask->Close();
+    }
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    if(mask){
+        ID2D1Effect* sh=nullptr;
+        if(SUCCEEDED(dc->CreateEffect(CLSID_D2D1Shadow,&sh))){
+            sh->SetInput(0,mask);sh->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION,2.6f);
+            sh->SetValue(D2D1_SHADOW_PROP_COLOR,D2D1::Vector4F(0,0,0,.035f*alpha));
+            dc->DrawImage(sh,D2D1::Point2F(0,1.4f));sh->Release();
+        }
+    }
+    bool optical=RefractGlyphs(dc,mask,sample,.94f*alpha,true);
+    dc->SetTransform(tr);
+    if(!optical){
+        if(sample){auto inv=D2D1::Matrix3x2F(tr._11,tr._12,tr._21,tr._22,tr._31,tr._32);inv.Invert();sample->SetTransform(inv);sample->SetOpacity(.94f*alpha);dc->FillRoundedRectangle(rr,sample);}
+        br->SetColor(D2D1::ColorF(.83f,.88f,.87f,.28f*alpha));dc->FillRoundedRectangle(rr,br);
+    }
+    // A shallow vertical highlight is clipped by the capsule geometry.
+    const D2D1_GRADIENT_STOP stops[]={
+        {0.f,D2D1::ColorF(1,1,1,.025f*alpha)},
+        {.38f,D2D1::ColorF(1,1,1,.006f*alpha)},
+        {1.f,D2D1::ColorF(0,0,0,.008f*alpha)}};
+    ID2D1GradientStopCollection* sc=nullptr;ID2D1LinearGradientBrush* gb=nullptr;
+    if(SUCCEEDED(dc->CreateGradientStopCollection(stops,3,&sc))&&
+       SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({r.left,r.top},{r.left,r.bottom}),sc,&gb))){
+        dc->FillRoundedRectangle(rr,gb);gb->Release();
+    }
+    if(sc)sc->Release();
+    // Reference field has a diffuse silhouette without an outlined rim.
+    if(old)old->Release();if(mask)mask->Release();if(sample)sample->Release();
+}
+
 // geometria do bloco de baixo (DIPs)
 struct Geo { float W, H, cx, avatarCy, nameBase, fieldTop; };
-Geo GeoOf(float W, float H) { return { W, H, W / 2, H - 164, H - 115, H - 100.5f }; }
+Geo GeoOf(float W, float H) { return { W, H, W / 2, H*.8627f, H*.916f, H*.9352f }; }
 const float FIELD_W = 120, FIELD_H = 20.5f, AVATAR = 53;
+// Explicitly labeled, synthetic-account design demonstration. Only a sample
+// dot count exists; no typed characters, credentials, or sign-in requests.
+int g_demoUsers=0,g_demoSelected=-1,g_demoFocus=0,g_demoDots=0;
+bool g_demoHelp=false,g_demoSubmitted=false;
+const wchar_t* DemoName(int i){
+    static const wchar_t* names[]={L"Demo One",L"Demo Two",L"Demo Three",L"Demo Four",L"Demo Five",L"Demo Six",L"Demo Seven",L"Demo Eight",L"Demo Nine",L"Demo Ten",L"Demo Eleven",L"Demo Twelve"};
+    return names[std::clamp(i,0,11)];
+}
+struct DemoCell { int row,col; D2D1_RECT_F rc; };
+std::vector<DemoCell> DemoCells(float W,float H){
+    std::vector<DemoCell> cells;
+    int n=std::clamp(g_demoUsers,1,12), rows=n<=2?n:n<=4?2:3, cols=(n+rows-1)/rows;
+    float pitchX=std::min(H*.23f,(W-24.f)/cols),pitchY=H*.064f;
+    float left=W*.5f-cols*pitchX*.5f, top=H*.763f-(rows-1)*pitchY*.5f;
+    // Stable first two columns: 11,21,12,22,31,32.
+    // Remaining columns fill downwards, never more than three rows.
+    for(int i=0;i<n;++i){
+        int r,c;
+        if(i<4){r=i%2;c=i/2;}
+        else if(i<6){r=2;c=i-4;}
+        else{r=(i-6)%3;c=2+(i-6)/3;}
+        if(n==1){r=c=0;}
+        float x=left+c*pitchX,y=top+r*pitchY;
+        cells.push_back({r,c,D2D1::RectF(x,y-pitchY*.46f,x+pitchX-5.f,y+pitchY*.46f)});
+    }
+    return cells;
+}
+void DemoAvatar(ID2D1DeviceContext* dc,ID2D1SolidColorBrush* br,int idx,float x,float y,float d,float a){
+    static const D2D1_COLOR_F colors[]={D2D1::ColorF(.28f,.52f,.75f),D2D1::ColorF(.42f,.66f,.48f),D2D1::ColorF(.68f,.45f,.73f),D2D1::ColorF(.70f,.52f,.30f)};
+    auto c=colors[idx%4];c.a=a;br->SetColor(c);dc->FillEllipse(D2D1::Ellipse({x,y},d*.5f,d*.5f),br);
+    br->SetColor(D2D1::ColorF(1,1,1,.86f*a));
+    std::wstring mark=std::to_wstring(idx+1);
+    if(auto* l=Lay(mark,L"SF Pro Text",d*.43f,DWRITE_FONT_WEIGHT_SEMI_BOLD,d*2)){
+        DrawAt(dc,l,x,y+d*.15f,br);l->Release();
+    }
+}
+void DemoChooser(ID2D1DeviceContext* dc,ID2D1SolidColorBrush* br,float W,float H,float a){
+    auto cells=DemoCells(W,H);float d=H*.050f;
+    for(int i=0;i<(int)cells.size();++i){
+        auto r=cells[i].rc;float cy=(r.top+r.bottom)*.5f;
+        if(i==g_demoFocus){br->SetColor(D2D1::ColorF(1,1,1,.12f*a));dc->FillRoundedRectangle(D2D1::RoundedRect(r,7,7),br);}
+        DemoAvatar(dc,br,i,r.left+d*.5f+5,cy,d,a);
+        br->SetColor(D2D1::ColorF(1,1,1,.95f*a));
+        if(auto* l=Lay(DemoName(i),L"SF Pro Text",H*.0135f,DWRITE_FONT_WEIGHT_SEMI_BOLD,std::max(20.f,r.right-r.left-d-14))){
+            l->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);DWRITE_TEXT_METRICS tm{};l->GetMetrics(&tm);
+            dc->DrawTextLayout({r.left+d+11,cy-tm.height*.5f},l,br);l->Release();
+        }
+    }
+}
+
 
 void Draw(ID2D1DeviceContext* dc, Mon& m, float W, float H, double now) {
     int ph = g_phase;
@@ -416,58 +698,94 @@ void Draw(ID2D1DeviceContext* dc, Mon& m, float W, float H, double now) {
     dc->SetTransform(M);
     ID2D1Brush* ink = vib ? (ID2D1Brush*)vib : (ID2D1Brush*)br;
     if (vib) vib->SetTransform(inv);
-    if (TahoeLock()) {  // macOS 26: data menor e branca; relógio fino de vidro (medidas do vídeo, 1080p)
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f * topA));
-        if (auto* l = Lay(DateText(), L"SF Pro Display", 25, DWRITE_FONT_WEIGHT_SEMI_BOLD, W)) { DrawAt(dc, l, W / 2, 122, br); l->Release(); }
-        if (auto* l = Lay(TimeText(), L"SF Pro Display", 124, DWRITE_FONT_WEIGHT_NORMAL, W)) { GlassText(dc, l, W / 2, 238, vib, topA); l->Release(); }
-    } else {
-    if (auto* l = Lay(DateText(), L"SF Pro Display", 28, DWRITE_FONT_WEIGHT_SEMI_BOLD, W)) {
-        ink->SetOpacity(0.92f * topA); if (!vib) br->SetColor(D2D1::ColorF(1, 1, 1, 0.75f * topA));
-        DrawAt(dc, l, W / 2, 125, ink); l->Release();
+    // Match the reference ink bounds, independent of DPI and font line metrics.
+    // A fixed reference string calibrates size; the live clock does not pulse
+    // or resize when individual digits change.
+    auto inkBounds=[](IDWriteTextLayout* l, float& width,float& height,float& fromBase){
+        DWRITE_OVERHANG_METRICS o{}; DWRITE_LINE_METRICS lm[4]{}; UINT32 n=0;
+        if(FAILED(l->GetOverhangMetrics(&o))||FAILED(l->GetLineMetrics(lm,4,&n))||!n)return false;
+        width=l->GetMaxWidth()+o.left+o.right;
+        height=l->GetMaxHeight()+o.top+o.bottom;
+        fromBase=lm[0].baseline+o.top;
+        return width>1&&height>1&&fromBase>0;
+    };
+    // Uniform optical scale. Screen-height calibration preserves the native
+    // outline ratio on both 16:10 and 16:9 instead of independently stretching
+    // the X and Y axes to percentages measured on a different viewport.
+    float size=100.f,w0=0,h0=0,up0=0;
+    if(auto* probe=ClockLay(L"2:44",size,W)){
+        if(inkBounds(probe,w0,h0,up0))size*=H*.105f/h0;
+        else size=H*.14f;
+        probe->Release();
     }
-    if (auto* l = Lay(TimeText(), L"SF Pro Display", 133, DWRITE_FONT_WEIGHT_SEMI_BOLD, W)) {
-        ink->SetOpacity(0.97f * topA); if (!vib) br->SetColor(D2D1::ColorF(1, 1, 1, 0.80f * topA));
-        DrawAt(dc, l, W / 2, 248, ink); l->Release();
+    const float dateSize=H*.0275f;
+    if(auto* l=Lay(DateText(),L"SF Pro Display",dateSize,DWRITE_FONT_WEIGHT_SEMI_BOLD,W)){
+        float iw=0,ih=0,up=0;
+        const float base=inkBounds(l,iw,ih,up)?H*.100f+up:H*.121f;
+        if(vib){
+            vib->SetOpacity(.34f*topA);DrawAt(dc,l,W/2,base,vib);
+            br->SetColor(D2D1::ColorF(.80f,.94f,1.f,.84f*topA));
+        }else br->SetColor(D2D1::ColorF(.80f,.94f,1.f,.90f*topA));
+        DrawAt(dc,l,W/2,base,br);l->Release();
     }
+    if(auto* l=ClockLay(TimeText(),size,W)){
+        float iw=0,ih=0,up=0;
+        const float base=inkBounds(l,iw,ih,up)?H*.143f+up:H*.249f;
+        const auto clockTransform=M;
+        auto clockInverse=clockTransform;clockInverse.Invert();
+        dc->SetTransform(clockTransform);
+        if(vib)vib->SetTransform(clockInverse);
+        GlassText(dc,l,W/2,base,vib,topA);l->Release();
+        if(vib)vib->SetTransform(inv);
+        dc->SetTransform(M);
     }
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
     br->SetOpacity(1);
 
-    // canto de cima: fonte de entrada, bateria (se houver), energia
+    // Reference: compact, borderless input-source and power cluster.
+    // Rendered as vector strokes, independent of Windows symbol-font metrics.
     {
-        float y = 10, x = W - 25;
-        br->SetColor(D2D1::ColorF(1, 1, 1, (g_menuOpen ? 1.f : 0.92f) * topA));
-        Glyph(dc, br, L"\xE7E8", 13, { x, y + 1 });
-        g_powerRc = D2D1::RectF(x - 11, 0, x + 11, 22);
-        x -= 28;
-        SYSTEM_POWER_STATUS ps{};
-        if (GetSystemPowerStatus(&ps) && ps.BatteryFlag != 128 && ps.BatteryFlag != 255 && ps.BatteryLifePercent <= 100) {
-            D2D1_RECT_F b = D2D1::RectF(x - 11, y - 5, x + 9, y + 5);
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.55f * topA));
-            dc->DrawRoundedRectangle(D2D1::RoundedRect(b, 2.5f, 2.5f), br, 1);
-            dc->FillRectangle(D2D1::RectF(b.right + 1.2f, y - 1.8f, b.right + 2.4f, y + 1.8f), br);
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.95f * topA));
-            float f = ps.BatteryLifePercent / 100.f;
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(b.left + 1.5f, b.top + 1.5f, b.left + 1.5f + (b.right - b.left - 3) * f, b.bottom - 1.5f), 1.2f, 1.2f), br);
-            x -= 32;
+        const float u=std::clamp(H/889.f,.65f,2.f);
+        const float y=12.f*u, powerX=W-21.f*u, keyX=powerX-37.f*u;
+        br->SetColor(D2D1::ColorF(.94f,.98f,1.f,.94f*topA));
+        const float r=6.f*u, pen=1.05f*u;
+        // Open circle, with a vertical power stroke.
+        for(int j=0;j<28;++j){
+            const float a0=-.94f+5.02f*j/28.f, a1=-.94f+5.02f*(j+1)/28.f;
+            dc->DrawLine({powerX+r*std::cos(a0),y+r*std::sin(a0)},
+                         {powerX+r*std::cos(a1),y+r*std::sin(a1)},br,pen);
         }
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f * topA));
-        Glyph(dc, br, L"\xE765", 14, { x, y + 1 });
-        if (auto* l = Lay(InputName(), L"SF Pro Text", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200)) {
-            DWRITE_TEXT_METRICS tm{}; l->GetMetrics(&tm);
-            DrawAt(dc, l, x - 14 - tm.width / 2, 14, br); l->Release();
+        dc->DrawLine({powerX,y-7.4f*u},{powerX,y-.9f*u},br,pen);
+        g_powerRc=D2D1::RectF(powerX-11*u,0,W,28*u);
+        const auto k=D2D1::RectF(keyX-8*u,y-4.6f*u,keyX+8*u,y+4.6f*u);
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(k,1.35f*u,1.35f*u),br,.9f*u);
+        for(int row=0;row<2;++row)for(int col=0;col<6;++col){
+            const float x=keyX-5.7f*u+col*2.25f*u, yy=y-2.6f*u+row*2.05f*u;
+            dc->FillRectangle(D2D1::RectF(x,yy,x+1.25f*u,yy+1.05f*u),br);
+        }
+        dc->DrawLine({keyX-3.7f*u,y+2.5f*u},{keyX+3.7f*u,y+2.5f*u},br,.8f*u);
+        const std::wstring input=g_referenceClockFixture?L"ABC":InputName();
+        if(auto* l=Lay(input,L"SF Pro Text",11.f*u,DWRITE_FONT_WEIGHT_SEMI_BOLD,200*u)){
+            DWRITE_TEXT_METRICS tm{};l->GetMetrics(&tm);
+            DrawAt(dc,l,k.left-6*u-tm.width/2,y+4.3f*u,br);l->Release();
         }
     }
 
     // bloco de baixo: foto, nome, campo, dica
     Geo g = GeoOf(W, H);
-    dc->SetTransform(D2D1::Matrix3x2F::Translation(0, botDy));
-    D2D1_ELLIPSE av = D2D1::Ellipse({ g.cx, g.avatarCy }, AVATAR / 2, AVATAR / 2);
+    const float lowerDy=botDy-H*.015f;
+    dc->SetTransform(D2D1::Matrix3x2F::Translation(0, lowerDy));
+    if(g_demoUsers>1&&g_demoSelected<0){
+        DemoChooser(dc,br,W,H,botA);
+    }else{
+    const float avatarSize=std::clamp(H*.0522f,38.f,80.f);
+    D2D1_ELLIPSE av = D2D1::Ellipse({ g.cx, g.avatarCy }, avatarSize / 2, avatarSize / 2);
     if (!g_avatar && !g_apx.empty()) g_avatar = ui::Bitmap(dc, g_aw, g_ah, g_apx);
-    if (g_avatar) {
+    if(g_demoUsers>0){DemoAvatar(dc,br,std::max(0,g_demoSelected),g.cx,g.avatarCy,avatarSize,botA);}
+    else if (g_avatar) {
         ID2D1BitmapBrush* ab = nullptr;
         dc->CreateBitmapBrush(g_avatar, D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR), &ab);
-        float s = AVATAR / std::min(g_aw, g_ah);
+        float s = avatarSize / std::min(g_aw, g_ah);
         ab->SetTransform(D2D1::Matrix3x2F::Scale(s, s) * D2D1::Matrix3x2F::Translation(g.cx - g_aw * s / 2, g.avatarCy - g_ah * s / 2));
         ab->SetOpacity(botA);
         dc->FillEllipse(av, ab);
@@ -482,58 +800,74 @@ void Draw(ID2D1DeviceContext* dc, Mon& m, float W, float H, double now) {
         if (auto* l = Lay(ini, L"SF Pro Rounded", 22, DWRITE_FONT_WEIGHT_MEDIUM, 100)) { DrawAt(dc, l, g.cx, g.avatarCy + 8, br); l->Release(); }
     }
     br->SetColor(D2D1::ColorF(1, 1, 1, botA));
-    if (auto* l = Lay(g_display, L"SF Pro Text", 13, DWRITE_FONT_WEIGHT_BOLD, 400)) { DrawAt(dc, l, g.cx, g.nameBase, br); l->Release(); }
+    if (auto* l = Lay(g_demoUsers>0?DemoName(std::max(0,g_demoSelected)):g_display, L"SF Pro Text", std::clamp(H*.0142f,10.f,24.f), DWRITE_FONT_WEIGHT_BOLD, 400)) {
+        float iw=0,ih=0,up=0;
+        const float base=inkBounds(l,iw,ih,up)?H*.9062f+up:g.nameBase;
+        DrawAt(dc,l,g.cx,base,br);l->Release();
+    }
 
-    // campo da senha (chacoalha quando erra)
-    float st = (float)(now - g_shakeAt) / (float)SHAKE_MS, sx = 0;
-    if (st >= 0 && st < 1) sx = 15 * std::sin(st * 2 * 3.14159265f * 3.5f) * std::pow(1 - st, 1.6f);
-    D2D1_RECT_F f = D2D1::RectF(g.cx - FIELD_W / 2 + sx, g.fieldTop, g.cx + FIELD_W / 2 + sx, g.fieldTop + FIELD_H);
-    bool waiting = GetTickCount64() < g_waitUntil;
-    br->SetColor(D2D1::ColorF(1, 1, 1, (waiting ? 0.22f : 0.36f) * botA));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(f, FIELD_H / 2, FIELD_H / 2), br);
-    float cy = (f.top + f.bottom) / 2;
-    if (!g_pw.empty()) {  // bolinhas
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.95f * botA));
-        float x = f.left + 11;
-        for (size_t i = 0; i < g_pw.size() && x < f.right - 26; i++, x += 7.2f) dc->FillEllipse(D2D1::Ellipse({ x, cy }, 2.6f, 2.6f), br);
-        if (!g_checking && std::fmod(now - g_caretAt, 1060.0) < 530) dc->FillRectangle(D2D1::RectF(x - 1.5f, cy - 6, x - 0.5f, cy + 6), br);
-    } else if (auto* l = Lay(waiting ? Tr(L"Aguarde…") : Tr(L"Digite a Senha"), L"SF Pro Text", 11, DWRITE_FONT_WEIGHT_SEMI_BOLD, 300)) {
-        DWRITE_TEXT_METRICS tm{}; l->GetMetrics(&tm);
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.55f * botA));
-        DrawAt(dc, l, f.left + 10 + tm.width / 2, cy + 4, br); l->Release();
-        if (!g_checking && !waiting && std::fmod(now - g_caretAt, 1060.0) < 530) {
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.9f * botA));
-            dc->FillRectangle(D2D1::RectF(f.left + 9, cy - 6, f.left + 10, cy + 6), br);
+    const float fw=std::clamp(H*.1547f,96.f,240.f),fh=std::clamp(H*.0271f,17.f,42.f);
+    const auto f=D2D1::RectF(g.cx-fw/2,g.fieldTop,g.cx+fw/2,g.fieldTop+fh);
+    GlassCapsule(dc,br,m.frost,f,botA);
+    const float labelSize=std::clamp(H*.0133f,10.f,20.f);
+    if(g_demoUsers>0&&g_demoDots>0){
+        // Draw a fixed sample count, never a password or typed characters.
+        float cy=(f.top+f.bottom)*.5f, x=f.left+fw*.082f, r=fh*.22f, ax=f.right-fh*.48f;
+        br->SetColor(D2D1::ColorF(1,1,1,.91f*botA));
+        for(int i=0;i<g_demoDots&&x+i*fh*.27f<ax-r-4;++i)
+            dc->FillEllipse(D2D1::Ellipse({x+i*fh*.27f,cy},fh*.077f,fh*.077f),br);
+        dc->DrawEllipse(D2D1::Ellipse({ax,cy},r,r),br,1.05f);
+        dc->DrawLine({ax-r*.52f,cy},{ax+r*.48f,cy},br,1.05f);
+        dc->DrawLine({ax+r*.1f,cy-r*.36f},{ax+r*.48f,cy},br,1.05f);
+        dc->DrawLine({ax+r*.1f,cy+r*.36f},{ax+r*.48f,cy},br,1.05f);
+    }else if(auto* l=Lay(L"Enter Password",L"SF Pro Text",labelSize,DWRITE_FONT_WEIGHT_MEDIUM,fw-20)){
+        l->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        l->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        DWRITE_OVERHANG_METRICS om{};l->GetOverhangMetrics(&om);
+        const float inkH=l->GetMaxHeight()+om.top+om.bottom;
+        const float cy=(f.top+f.bottom)*.5f;
+        const float caretX=f.left+fw*.082f;
+        // Static specimen only: no focus, blinking timer, edit widget, or input.
+        br->SetColor(D2D1::ColorF(.98f,1.f,.99f,.93f*botA));
+        const float caretH=fh*.57f;
+        dc->FillRectangle(D2D1::RectF(caretX,cy-caretH*.5f,caretX+std::max(1.4f,H*.0019f),cy+caretH*.5f),br);
+        br->SetColor(D2D1::ColorF(.96f,1.f,.98f,.55f*botA));
+        dc->DrawTextLayout({caretX+H*.0020f,cy-inkH*.5f+om.top},l,br);l->Release();
+    }
+    if(g_demoUsers>0&&g_demoDots>0){
+        float cy=(f.top+f.bottom)*.5f,hx=f.right+fh*.65f,r=fh*.25f;
+        br->SetColor(D2D1::ColorF(1,1,1,.86f*botA));
+        dc->DrawEllipse(D2D1::Ellipse({hx,cy},r,r),br,1.1f);
+        if(auto* l=Lay(L"?",L"SF Pro Text",fh*.46f,DWRITE_FONT_WEIGHT_SEMI_BOLD,fh*2)){
+            DrawAt(dc,l,hx,cy+fh*.16f,br);l->Release();
         }
     }
-    if (GetKeyState(VK_CAPITAL) & 1) {  // Caps Lock ligado, como no Mac
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.8f * botA));
-        if (auto* l = Lay(L"⇪", L"SF Pro Text", 11, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30)) { DrawAt(dc, l, f.right - (g_pw.empty() ? 11 : 27), cy + 4, br); l->Release(); }
+    // Anchor the actual last glyph bottom to the content edge, excluding
+    // the reference viewer's white border. No inherited viewer padding.
+    const float helpSize=std::clamp(H*.0120f,9.f,18.f);
+    br->SetColor(D2D1::ColorF(.97f,1.f,.98f,.90f*botA));
+    if(auto* l=Lay(g_demoHelp?L"Sample help icon":g_demoSubmitted?L"Sample submitted - no sign-in":L"Your password is required to",L"SF Pro Text",helpSize,DWRITE_FONT_WEIGHT_MEDIUM,fw+60)){
+        float iw=0,ih=0,up=0;
+        const float base=inkBounds(l,iw,ih,up)?H*.9729f+up:H*.982f;
+        DrawAt(dc,l,g.cx,base,br);l->Release();
     }
-    if (g_checking) {  // girando enquanto confere
-        D2D1_POINT_2F c{ f.right - 11, cy };
-        float a0 = (float)std::fmod(now / 1000.0 * 6.283, 6.283);  // uma volta por segundo
-        for (int i = 0; i < 8; i++) {
-            float a = a0 + i * 0.785f;
-            br->SetColor(D2D1::ColorF(1, 1, 1, (0.2f + 0.8f * i / 7) * botA));
-            dc->DrawLine({ c.x + 3 * std::cos(a), c.y + 3 * std::sin(a) }, { c.x + 6 * std::cos(a), c.y + 6 * std::sin(a) }, br, 1.3f);
-        }
-    } else if (!g_pw.empty()) {  // botão de entrar (seta no círculo)
-        D2D1_POINT_2F c{ f.right - 11, cy };
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.38f * botA));
-        dc->FillEllipse(D2D1::Ellipse(c, 7.5f, 7.5f), br);
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.95f * botA));
-        dc->DrawLine({ c.x - 3.5f, c.y }, { c.x + 3.5f, c.y }, br, 1.4f);
-        dc->DrawLine({ c.x + 0.5f, c.y - 3 }, { c.x + 3.6f, c.y }, br, 1.4f);
-        dc->DrawLine({ c.x + 0.5f, c.y + 3 }, { c.x + 3.6f, c.y }, br, 1.4f);
+    if(auto* l=Lay(g_demoHelp?L"No actual password hint":g_demoSubmitted?L"Space adds sample dots":L"log in",L"SF Pro Text",helpSize,DWRITE_FONT_WEIGHT_MEDIUM,fw+60)){
+        float iw=0,ih=0,up=0;
+        const float base=inkBounds(l,iw,ih,up)?H*.9995f-ih+up:H*.997f;
+        DrawAt(dc,l,g.cx,base,br);l->Release();
     }
-    std::wstring hint = g_msg;
-    if (hint.empty() && g_helloOk && g_pw.empty()) hint = Tr(L"Pressione Enter para usar o Windows Hello");
-    if (!hint.empty()) if (auto* l = Lay(hint, L"SF Pro Text", 10, DWRITE_FONT_WEIGHT_SEMI_BOLD, 190, true)) {
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.80f * botA));
-        DrawAt(dc, l, g.cx, f.bottom + 15, br); l->Release();
     }
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    const wchar_t* notice=g_demoUsers>0?L"DESIGN DEMO - synthetic accounts - no password entry":L"Design preview - no password entry";
+    if(auto* l=Lay(notice,L"SF Pro Text",std::clamp(H*.012f,10.f,18.f),DWRITE_FONT_WEIGHT_MEDIUM,600)){
+        l->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        br->SetColor(D2D1::ColorF(1,1,1,.98f*topA));dc->DrawTextLayout({12,8},l,br);l->Release();
+    }
+    if(g_demoUsers>0){
+        if(auto* l=Lay(L"Tab / Enter: select   Space: sample dot   Backspace: remove   Esc: back   F12: exit",L"SF Pro Text",std::clamp(H*.012f,10.f,18.f),DWRITE_FONT_WEIGHT_MEDIUM,W-24)){
+            l->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);dc->DrawTextLayout({12,24},l,br);l->Release();
+        }
+    }
 
     // menu de energia
     if (g_menuOpen && ph == LOCKED) {
@@ -620,7 +954,7 @@ void Fail() {
 
 // Windows Hello (o "Touch ID" daqui): rosto, digital ou o PIN, na janela do próprio Windows
 void StartHello(HWND h) {
-    if (!g_helloOk || g_helloBusy) return;
+    if (g_preview || !g_helloOk || g_helloBusy) return;
     g_helloBusy = true;
     std::thread([h] {
         bool ok = false;
@@ -634,7 +968,8 @@ void StartHello(HWND h) {
                 winrt::guid_of<decltype(op)>(), winrt::put_abi(op)));
             ok = op.get() == cui::UserConsentVerificationResult::Verified;
         } catch (...) {}
-        PostMessageW(h, WM_BQ_HELLO, ok, 0);
+        g_consentResult.store(ok ? 2 : 1);
+        PostMessageW(h, WM_BQ_HELLO, 0, 0);
     }).detach();
 }
 
@@ -673,12 +1008,15 @@ void Submit(HWND h) {
         // Windows Hello confere o PIN (em vez de "senha incorreta", que era o que acontecia)
         bool pinLike = pw.size() >= 4 && pw.size() <= 32 && std::all_of(pw.begin(), pw.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
         Wipe(pw);
-        PostMessageW(h, WM_BQ_RESULT, ok ? 1 : 0, (LPARAM)err | (hadText ? 0x80000000 : 0) | (pinLike ? 0x40000000 : 0));
+        unsigned long long result = (unsigned long long)err | (hadText ? 0x80000000ULL : 0) | (pinLike ? 0x40000000ULL : 0);
+        g_passwordResult.store(result | (ok ? (1ULL << 32) : 0) | (1ULL << 33));
+        PostMessageW(h, WM_BQ_RESULT, 0, 0);
     }).detach();
 }
 
 void Power(int i) {
     g_menuOpen = false;
+    if (g_preview) return;
     if (i == 0) { Log(L"bloqueio: suspender"); SetSuspendState(FALSE, FALSE, FALSE); return; }
     HANDLE tok;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
@@ -715,9 +1053,12 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == 2 && g_waitUntil && GetTickCount64() >= g_waitUntil) { g_waitUntil = 0; g_msg.clear(); }
         return 0;
     case WM_BQ_RESULT: {
+        if (!g_checking || g_preview || g_phase != LOCKED) return 0;
+        const auto result = g_passwordResult.exchange(0);
+        if (!(result & (1ULL << 33))) return 0;
         g_checking = false;
-        DWORD err = (DWORD)l & 0x3FFFFFFF; bool hadText = (l & 0x80000000) != 0, pinLike = (l & 0x40000000) != 0;
-        if (w) { Unlock(L"senha"); return 0; }
+        DWORD err = (DWORD)result & 0x3FFFFFFF; bool hadText = (result & 0x80000000) != 0, pinLike = (result & 0x40000000) != 0;
+        if (result & (1ULL << 32)) { Unlock(L"senha"); return 0; }
         if (err == ERROR_LOGON_FAILURE && pinLike && g_helloOk && !g_helloBusy) {
             Log(L"bloqueio: não era a senha e parece um PIN: Windows Hello");
             g_msg = Tr(L"Para usar o PIN, confirme no Windows Hello.");
@@ -732,15 +1073,30 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_msg = Tr(L"O Windows travou a conta por tentativas. Use Ctrl⁠+⁠Alt⁠+⁠Del → Bloquear e o PIN.");
             return 0;
         }
-        Log(L"bloqueio: LogonUserW falhou com %lu (não é senha errada): aceito para não travar", err);
-        Unlock(L"erro do LogonUserW aceito");
+        // issue #78 (segurança): qualquer outro erro do LogonUserW (sem servidor de logon, conta desativada, tipo de logon
+        // não permitido...) destravava "para não travar": a tela abria sem o Windows confirmar a senha. Agora fica travada
+        // (falha fechada): o campo treme e mostra o erro; o Windows Hello continua valendo, e Ctrl+Alt+Del → Bloquear é a
+        // saída do Windows. Não conta para a espera das senhas erradas.
+        Log(L"bloqueio: LogonUserW falhou com %lu (não é senha errada): continua travado", err);
+        g_shakeAt = anim::Now();
+        {
+            wchar_t m[200];
+            swprintf_s(m, Tr(L"O Windows não confirmou a senha (erro %lu). Tente de novo ou use Ctrl⁠+⁠Alt⁠+⁠Del → Bloquear."), err);
+            g_msg = m;
+        }
+        if (g_helloOk && !g_helloBusy) StartHello(h);
+        PaintAll();
         return 0;
     }
-    case WM_BQ_HELLO:
+    case WM_BQ_HELLO: {
+        if (!g_helloBusy || g_preview) return 0;
+        const int result = g_consentResult.exchange(0);
+        if (!result) return 0;
         g_helloBusy = false;
-        if (w) Unlock(L"Windows Hello");
+        if (result == 2) Unlock(L"Windows Hello");
         else Assert(true);
         return 0;
+    }
     case WM_CLOSE: return 0;
     case WM_SYSCOMMAND: if ((w & 0xFFF0) == SC_CLOSE || (w & 0xFFF0) == SC_KEYMENU) return 0; break;
     case WM_SETCURSOR: SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return TRUE;
@@ -750,6 +1106,25 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (hv != g_menuHover) { g_menuHover = hv; PaintAll(); }
     } return 0;
     case WM_LBUTTONDOWN: {
+        if(g_preview){
+            if(g_demoUsers>0&&me&&me->primary&&g_phase==LOCKED){
+                float sc=ui::Scale(h);RECT rc{};GetClientRect(h,&rc);
+                float W=rc.right/sc,H=rc.bottom/sc;
+                D2D1_POINT_2F pt{(short)LOWORD(l)/sc,(short)HIWORD(l)/sc};
+                if(g_demoUsers>1&&g_demoSelected<0){
+                    auto cells=DemoCells(W,H);
+                    for(int i=0;i<(int)cells.size();++i){auto r=cells[i].rc;r.top-=H*.015f;r.bottom-=H*.015f;if(pt.x>=r.left&&pt.x<=r.right&&pt.y>=r.top&&pt.y<=r.bottom){g_demoSelected=i;g_demoFocus=i;break;}}
+                }else if(g_demoDots>0){
+                    float fw=std::clamp(H*.1547f,96.f,240.f),fh=std::clamp(H*.0271f,17.f,42.f),x=W*.5f+fw*.5f,y=H*(.9352f-.015f)+fh*.5f;
+                    if(std::fabs(pt.y-y)<fh*.5f){
+                        if(std::fabs(pt.x-(x-fh*.48f))<fh*.45f){g_demoDots=0;g_demoSubmitted=true;g_demoHelp=false;}
+                        else if(std::fabs(pt.x-(x+fh*.65f))<fh*.4f){g_demoHelp=!g_demoHelp;g_demoSubmitted=false;}
+                    }
+                }
+                PaintAll();
+            }
+            return 0;
+        }
         Mon* p = Primary();
         if (!me || !me->primary) { if (p) SetForegroundWindow(p->h); return 0; }
         float sc = ui::Scale(h);
@@ -762,6 +1137,24 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
+        if(g_preview){
+            if(g_demoUsers>0&&g_phase==LOCKED){
+                if(w==VK_F12){Unlock(L"demo exit");return 0;}
+                if(g_demoUsers>1&&g_demoSelected<0){
+                    if(w==VK_TAB||w==VK_DOWN||w==VK_RIGHT)g_demoFocus=(g_demoFocus+1)%g_demoUsers;
+                    if(w==VK_UP||w==VK_LEFT)g_demoFocus=(g_demoFocus+g_demoUsers-1)%g_demoUsers;
+                    if(w==VK_RETURN)g_demoSelected=g_demoFocus;
+                    if(w==VK_ESCAPE){Unlock(L"demo exit");return 0;}
+                }else{
+                    if(w==VK_SPACE){g_demoDots=std::min(8,g_demoDots+1);g_demoSubmitted=g_demoHelp=false;}
+                    else if(w==VK_BACK){g_demoDots=std::max(0,g_demoDots-1);g_demoSubmitted=g_demoHelp=false;}
+                    else if(w==VK_RETURN&&g_demoDots){g_demoDots=0;g_demoSubmitted=true;g_demoHelp=false;}
+                    else if(w==VK_ESCAPE){g_demoDots=0;g_demoSubmitted=g_demoHelp=false;if(g_demoUsers>1)g_demoSelected=-1;else{Unlock(L"demo exit");return 0;}}
+                }
+                PaintAll();
+            }
+            return 0;
+        }
         if (g_phase != LOCKED && g_phase != LOCKING) return 0;
         if (g_menuOpen && w == VK_ESCAPE) { g_menuOpen = false; PaintAll(); return 0; }
         if (w == VK_ESCAPE) { Wipe(g_pw); PaintAll(); }
@@ -770,7 +1163,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_CHAR:
         if (g_phase != LOCKED && g_phase != LOCKING) return 0;
-        if (g_checking || GetTickCount64() < g_waitUntil) return 0;
+        if (g_preview || g_checking || GetTickCount64() < g_waitUntil) return 0;
         if (w == 8) { if (!g_pw.empty()) { g_pw.back() = 0; g_pw.pop_back(); } }
         else if (w >= 32 && g_pw.size() < 256) g_pw += (wchar_t)w;
         else return 0;
@@ -787,9 +1180,9 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 LRESULT CALLBACK CtlProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     static UINT lockMsg = RegisterWindowMessageW(L"ShellBloquearTela");
     if (m == lockMsg && lockMsg) {
-        if (w == 9) { if (g_phase == LOCKED) { g_demo = true; Unlock(L"teste"); } }      // fecha o teste
-        else if (w == 8) { if (g_phase == LOCKED) { g_shakeAt = anim::Now(); g_fails++; g_msg = g_fails >= 2 ? Tr(L"Senha incorreta. Esqueceu? Ctrl⁠+⁠Alt⁠+⁠Del → Bloquear usa o PIN do Windows.") : L""; } }  // teste do chacoalho, sem senha
-        else bloqueio::Lock();
+        if (w == 9) { if (g_preview && g_phase == LOCKED) { g_demo = true; Unlock(L"teste"); } }      // fecha o teste
+        else if (w == 8) { if (g_preview && g_phase == LOCKED) { g_shakeAt = anim::Now(); g_fails++; g_msg = g_fails >= 2 ? Tr(L"Senha incorreta. Esqueceu? Ctrl⁠+⁠Alt⁠+⁠Del → Bloquear usa o PIN do Windows.") : L""; } }  // teste do chacoalho, sem senha
+        else if (!g_preview) bloqueio::Lock();
         return 0;
     }
     switch (m) {
@@ -800,11 +1193,11 @@ LRESULT CALLBACK CtlProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == PBT_POWERSETTINGCHANGE) {
             auto* ps = (POWERBROADCAST_SETTING*)l;
             if (ps && ps->PowerSetting == GUID_CONSOLE_DISPLAY_STATE && ps->DataLength >= 4 && *(DWORD*)ps->Data == 0 &&
-                shell::Setting(L"bloqueio_ao_apagar", L"1") == L"1" && Enabled() && g_phase == HIDDEN) {
+                shell::Setting(L"bloqueio_ao_apagar", L"0") == L"1" && Enabled() && g_phase == HIDDEN) {
                 Log(L"bloqueio: tela apagou");
                 bloqueio::Lock();
             }
-        } else if (w == PBT_APMSUSPEND && shell::Setting(L"bloqueio_ao_apagar", L"1") == L"1" && Enabled() && g_phase == HIDDEN) {
+        } else if (w == PBT_APMSUSPEND && shell::Setting(L"bloqueio_ao_apagar", L"0") == L"1" && Enabled() && g_phase == HIDDEN) {
             Log(L"bloqueio: suspendendo");
             bloqueio::Lock();
         }
@@ -825,7 +1218,8 @@ void StartWatchdog() {
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     wchar_t cmd[MAX_PATH + 64]; swprintf_s(cmd, L"\"%ls\" --vigia %lu %d", exe, GetCurrentProcessId(), g_policySet ? 1 : 0);
     STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
-    if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    if (g_endEvent && g_lockedEvent && CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        g_watchdogReady = true;
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
 }
@@ -869,9 +1263,9 @@ void bloqueio::Create(HINSTANCE hi) {
     WNDCLASSW cc{}; cc.lpfnWndProc = CtlProc; cc.hInstance = hi; cc.lpszClassName = L"ShellBloqueioControle";
     RegisterClassW(&cc);
     g_ctl = CreateWindowExW(WS_EX_TOOLWINDOW, cc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hi, nullptr);
-    if (!g_ctl) return;
+    if (!g_ctl) { g_hi = nullptr; return; }
     apps::ours.push_back(g_ctl);
-    ChangeWindowMessageFilterEx(g_ctl, RegisterWindowMessageW(L"ShellBloquearTela"), MSGFLT_ALLOW, nullptr);
+    // No UIPI exception for the legacy demo message.
     WTSRegisterSessionNotification(g_ctl, NOTIFY_FOR_THIS_SESSION);
     RegisterPowerSettingNotification(g_ctl, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     std::thread([] {  // Windows Hello disponível? (PIN, rosto ou digital configurados)
@@ -881,23 +1275,19 @@ void bloqueio::Create(HINSTANCE hi) {
             g_helloOk = UserConsentVerifier::CheckAvailabilityAsync().get() == UserConsentVerifierAvailability::Available;
         } catch (...) {}
     }).detach();
-    if (!g_preview && Enabled() && shell::Setting(L"tecla_windows_launchpad", L"1") == L"1" && shell::Setting(L"bloqueio_winl", L"1") != L"0") {
-        DWORD cur = 0, cb = sizeof(cur);
-        bool already = RegGetValueW(HKEY_CURRENT_USER, POL_KEY, L"DisableLockWorkstation", RRF_RT_REG_DWORD, nullptr, &cur, &cb) == ERROR_SUCCESS && cur == 1;
-        DWORD one = 1;
-        if (!already && RegSetKeyValueW(HKEY_CURRENT_USER, POL_KEY, L"DisableLockWorkstation", REG_DWORD, &one, sizeof(one)) == ERROR_SUCCESS) g_policySet = true;
-        Log(L"bloqueio: Win+L para o Shell (DisableLockWorkstation %ls)", g_policySet ? L"ligada enquanto o Shell roda" : already ? L"já estava ligada" : L"ERRO ao ligar");
-    }
-    if (!g_preview) StartWatchdog();
+    // Native Windows lock owns the security boundary; no custom lock watchdog.
     Log(L"bloqueio: pronto (%ls)", Enabled() ? L"ligado" : L"desligado: Win+L vai para o Windows");
 }
 
 void bloqueio::Lock() {
-    // A tela de bloqueio do WacOS saiu (21/11/2026, a pedido do usuário): o menu da maçã > Bloquear Tela, a Central,
-    // os cantos ativos e o Win+L usam o bloqueio do Windows. O Shell não cria mais a tela (main.cpp).
-    if (!g_hi || !Enabled()) { LockWindows(); return; }
+    if (!g_preview) { LockWindows(); return; }
+    // Optional user-session visual overlay; native Windows Win+L remains the secure lock.
+    if (!g_hi || !Enabled() || (!g_preview && !g_watchdogReady)) { if (!g_preview) LockWindows(); return; }
     if (g_phase == LOCKED || g_phase == LOCKING) return;
     if (g_phase == UNLOCKING) Finish();
+    // Do not reuse an authentication result from a previous lock instance.
+    if (!g_preview && (g_checking || g_helloBusy)) { LockWindows(); return; }
+    g_passwordResult.store(0); g_consentResult.store(0);
     LoadUser();
     Wipe(g_pw);
     g_checking = g_menuOpen = false; g_msg.clear(); g_shakeAt = -1e9;
@@ -918,7 +1308,7 @@ void bloqueio::Lock() {
         BuildBitmaps(m, ui::Scale(m.h));
     }
     Mon* p = Primary();
-    if (!p || !p->h) { Log(L"bloqueio: erro criando a janela; usando o bloqueio do Windows"); for (auto& m : g_mons) FreeMon(m); g_mons.clear(); LockWindows(); return; }
+    if (!p || !p->h) { Log(L"bloqueio: erro criando a janela; usando o bloqueio do Windows"); for (auto& m : g_mons) FreeMon(m); g_mons.clear(); if (!g_preview) LockWindows(); return; }
     g_phase = LOCKING; g_phaseAt = g_caretAt = anim::Now();
     if (!g_preview) { if (g_lockedEvent) SetEvent(g_lockedEvent); dock::SetFullscreen(true); menubar::SetFullscreen(true); }
     PaintAll();
@@ -994,48 +1384,20 @@ LRESULT CALLBACK PassProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 }
-int bloqueio::SetPasswordUi(HINSTANCE hi) {
-    WNDCLASSW wc{}; wc.lpfnWndProc = PassProc; wc.hInstance = hi; wc.lpszClassName = L"ShellBloqueioSenha";
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    RegisterClassW(&wc);
-    HWND h = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"Senha da Tela de Bloqueio", WS_CAPTION | WS_SYSMENU,
-                             CW_USEDEFAULT, CW_USEDEFAULT, 380, 250, nullptr, nullptr, hi, nullptr);
-    float k = GetDpiForWindow(h) / 96.f;
-    auto S = [k](int v) { return (int)(v * k); };
-    SetWindowPos(h, nullptr, 0, 0, S(380), S(250), SWP_NOMOVE | SWP_NOZORDER);
-    HFONT f = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    auto mk = [&](const wchar_t* cls, const wchar_t* t, DWORD st, int x, int y, int w, int hh, int id) {
-        HWND c = CreateWindowExW(0, cls, t, WS_CHILD | WS_VISIBLE | st, S(x), S(y), S(w), S(hh), h, (HMENU)(INT_PTR)id, hi, nullptr);
-        SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE);
-        return c;
-    };
-    mk(L"STATIC", HasOwnPassword() ? Tr(L"Nova senha da tela de bloqueio (substitui a atual):") : Tr(L"Senha da tela de bloqueio (só desta tela; a do Windows não muda):"), 0, 16, 12, 340, 36, 0);
-    g_e1 = mk(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, 16, 52, 330, 26, 10);
-    mk(L"STATIC", Tr(L"Repita:"), 0, 16, 86, 330, 20, 0);
-    g_e2 = mk(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, 16, 106, 330, 26, 11);
-    g_info = mk(L"STATIC", L"", 0, 16, 138, 330, 20, 0);
-    mk(L"BUTTON", Tr(L"Definir"), WS_TABSTOP | BS_DEFPUSHBUTTON, 246, 166, 100, 30, 1);
-    mk(L"BUTTON", Tr(L"Usar a do Windows"), WS_TABSTOP, 16, 166, 140, 30, 2);
-    mk(L"BUTTON", Tr(L"Cancelar"), WS_TABSTOP, 160, 166, 80, 30, 3);
-    ShowWindow(h, SW_SHOW);
-    SetForegroundWindow(h);
-    SetFocus(g_e1);
-    MSG m;
-    while (GetMessageW(&m, nullptr, 0, 0)) {
-        if (!IsDialogMessageW(h, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }
-    }
+int bloqueio::SetPasswordUi(HINSTANCE) {
+    MessageBoxW(nullptr,L"Use Windows Settings > Accounts > Sign-in options. WacOS does not collect a lock-screen password.",L"WacOS - Windows authentication",MB_OK|MB_ICONINFORMATION);
     return 0;
 }
 
 // Shell.exe --testar-bloqueio: a tela de verdade por ~3,5 s (chacoalha em 1,6 s), sem conferir senha
 int bloqueio::Preview(HINSTANCE hi) {
     g_preview = true;
+    const wchar_t* demo=wcsstr(GetCommandLineW(),L"--demo-users=");
+    if(demo){g_demoUsers=std::clamp(_wtoi(demo+13),1,12);g_demoSelected=g_demoUsers==1?0:-1;}
     Create(hi);
     Lock();
     if (g_mons.empty()) return 1;
-    SetTimer(g_ctl, 10, 1600, [](HWND, UINT, UINT_PTR id, DWORD) { KillTimer(g_ctl, id); g_shakeAt = anim::Now(); g_fails = 2;
-        g_msg = Tr(L"Senha incorreta. Esqueceu? Ctrl⁠+⁠Alt⁠+⁠Del → Bloquear usa o PIN do Windows."); });
-    SetTimer(g_ctl, 11, 3200, [](HWND, UINT, UINT_PTR id, DWORD) { KillTimer(g_ctl, id); g_demo = true; Unlock(L"teste"); });
+    SetTimer(g_ctl, 11, g_demoUsers>0?45000:3200, [](HWND, UINT, UINT_PTR id, DWORD) { KillTimer(g_ctl, id); g_demo = true; Unlock(L"teste"); });
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) { TranslateMessage(&m); DispatchMessageW(&m); }
     return 0;
@@ -1052,6 +1414,22 @@ bool bloqueio::RenderPng(const wchar_t* cmdLine) {
     int w = _wtoi(argv[2]), h = _wtoi(argv[3]), ph = _wtoi(argv[4]);
     double t = _wtof(argv[5]), shake = argc > 6 ? _wtof(argv[6]) : -1;
     int dots = argc > 7 ? _wtoi(argv[7]) : 0;
+    const bool compare = argc > 8 && wcscmp(argv[8],L"compare") == 0;
+    g_referenceClockFixture = argc > 9 && wcscmp(argv[9],L"reference") == 0;
+    if(g_referenceClockFixture&&argc>10)g_fixtureWallpaper=argv[10];
+    if(g_referenceClockFixture&&argc>11){
+        int idx=2;float width=102.5f,weight=665.f,soft=25.f,grade=400.f;
+        if(swscanf_s(argv[11],L"%d,%f,%f,%f,%f",&idx,&width,&weight,&soft,&grade)==5&&idx>=0&&idx<=3){
+            g_numericIndex=idx;g_numericWidth=std::clamp(width,30.f,150.f);g_numericWeight=std::clamp(weight,1.f,1000.f);
+            g_numericSoft=std::clamp(soft,0.f,100.f);g_numericGrade=std::clamp(grade,400.f,1000.f);
+        }
+    }
+    if(argc>12){
+        g_demoUsers=std::clamp(_wtoi(argv[12]),0,12);
+        g_demoSelected=g_demoUsers==1?0:-1;
+        if(argc>13&&g_demoUsers>0)g_demoSelected=std::clamp(_wtoi(argv[13]),-1,g_demoUsers-1);
+        if(argc>14&&g_demoUsers>0)g_demoDots=std::clamp(_wtoi(argv[14]),0,8);
+    }
     LocalFree(argv);
     LoadUser();
     Mon m; m.r = { 0, 0, w, h }; m.primary = true;
@@ -1059,15 +1437,24 @@ bool bloqueio::RenderPng(const wchar_t* cmdLine) {
     double now = anim::Now();
     g_phase = ph; g_phaseAt = now - t;
     if (shake >= 0) { g_shakeAt = now - shake; g_fails = 2; g_msg = Tr(L"Senha incorreta. Esqueceu? Ctrl⁠+⁠Alt⁠+⁠Del → Bloquear usa o PIN do Windows."); }
-    g_pw.assign(dots, L'x');
+    // Offscreen test uses only synthetic dot count, never a password buffer.
+    if(g_demoUsers>0&&dots>0)g_demoDots=std::clamp(dots,0,8);
     g_caretAt = now;
     auto* dc = ui::Gpu();
     ID2D1Bitmap1* target = MakeTarget(w, h, 1);
     // fundo de "mesa" para ver a transparência nas fases de entrada/saída
-    dc->SetTarget(target); dc->SetDpi(96, 96); dc->BeginDraw(); dc->Clear(D2D1::ColorF(0.3f, 0.3f, 0.3f));
-    Draw(dc, m, (float)w, (float)h, now);
-    dc->EndDraw(); dc->SetTarget(nullptr);
-    bool ok = SavePng(target, w, h, out);
+    auto render = [&](const std::wstring& path) {
+        dc->SetTarget(target); dc->SetDpi(96, 96); dc->BeginDraw(); dc->Clear(D2D1::ColorF(0.3f, 0.3f, 0.3f));
+        Draw(dc, m, (float)w, (float)h, now);
+        const HRESULT result = dc->EndDraw(); dc->SetTarget(nullptr);
+        return SUCCEEDED(result) && SavePng(target,w,h,path);
+    };
+    bool ok = render(out);
+    if (ok && compare) {
+        g_fixtureNoGlyphWarp = true;
+        ok = render(out + L".unrefracted.png");
+        g_fixtureNoGlyphWarp = false;
+    }
     target->Release();
     Wipe(g_pw);
     g_phase = HIDDEN;
