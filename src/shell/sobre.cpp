@@ -7,6 +7,7 @@
 #include "shell.h"
 #include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <dwmapi.h>
+#include <dxgi.h>
 #include <algorithm>
 #include <cmath>
 #include "../comum/idioma.h"
@@ -23,7 +24,7 @@ const float W = 280;
 // Mac OS X Leopard (About This Mac do 10.5): 280 × 384, janela cinza 232 com a barra de 22, maçã prateada, "Mac OS X",
 // a versão, "Atualização de Software…", Processador / Memória / Disco de Inicialização, "Mais Informações…" e o rodapé
 #define LEO (liquid::Leopard())
-#define H (LEO ? 384.f : GG ? 487.f : (liquid::On()&&ModoPC()) ? 525.f : 474.f)
+#define H (LEO ? 384.f : (GG && ModoPC()) ? 535.f : GG ? 487.f : ModoPC() ? 550.f : 474.f)
 const float LIGHT_PITCH = 23, LIGHT_R = 7;  // padrão do projeto (o do Monitor de Atividade)
 // Tahoe (guia macOS26-Theme-Reference, seção 9.1): janela só com título = cantos de 16 e o 1º botão em x 9, y 9
 // (centro 16, 16); Sequoia: cantos de 10, centro em 19, 14
@@ -36,11 +37,11 @@ const float YEAR_CY = 262;
 #define ROW0_CY (GG ? 285.5f : 295.7f)
 #define ROW_PITCH (GG ? 16.f : 15.2f)
 const float COL_SPLIT = 119, COL_GAP = 10;
-#define BTN_TOP (GG ? 376.5f : (liquid::On()&&ModoPC()) ? 421.4f : 370.4f)
+#define BTN_TOP ((GG && ModoPC()) ? 426.f : GG ? 376.5f : ModoPC() ? 446.f : 370.4f)
 #define BTN_H (GG ? 24.f : 20.f)
-#define REG_CY (GG ? 422.f : (liquid::On()&&ModoPC()) ? 462.f : 411.f)
-#define TM_CY (GG ? 437.f : (liquid::On()&&ModoPC()) ? 476.f : 425.f)
-#define RIGHTS_CY (GG ? 451.f : (liquid::On()&&ModoPC()) ? 490.4f : 439.4f)
+#define REG_CY ((GG && ModoPC()) ? 470.f : GG ? 422.f : ModoPC() ? 487.f : 411.f)
+#define TM_CY ((GG && ModoPC()) ? 485.f : GG ? 437.f : ModoPC() ? 501.f : 425.f)
+#define RIGHTS_CY ((GG && ModoPC()) ? 499.f : GG ? 451.f : ModoPC() ? 515.4f : 439.4f)
 
 HWND g_wnd, g_back;
 bool g_glass, g_active;
@@ -83,7 +84,7 @@ std::wstring Reg(const wchar_t* key, const wchar_t* val) {
     while (!s.empty() && s[0] == L' ') s.erase(0, 1);
     return s;
 }
-struct PcInfo { std::wstring modelo, fabricante, cpu, gpu, ram, nome, windows; };
+struct PcInfo { std::wstring modelo, fabricante, cpu, gpu, ram, disco, nome, windows; bool laptop = false; };
 const PcInfo& Pc() {
     static PcInfo i; static bool done;
     if (done) return i;
@@ -104,12 +105,40 @@ const PcInfo& Pc() {
     for (const wchar_t* tira : { L"(R)", L"(TM)", L" CPU", L" Processor" }) for (size_t p; (p = i.cpu.find(tira)) != std::wstring::npos;) i.cpu.erase(p, wcslen(tira));
     if (size_t p = i.cpu.find(L" @ "); p != std::wstring::npos) i.cpu.erase(p);
     for (size_t p; (p = i.cpu.find(L"  ")) != std::wstring::npos;) i.cpu.erase(p, 1);
-    DISPLAY_DEVICEW dd{ sizeof(dd) };
-    for (DWORD k = 0; EnumDisplayDevicesW(nullptr, k, &dd, 0); k++)
-        if (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) { i.gpu = dd.DeviceString; break; }
+    // Prefer real hardware GPU via DXGI (skips virtual/remote display adapters like SudoMaker/RDP)
+    IDXGIFactory1* fac = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&fac)) && fac) {
+        IDXGIAdapter1* ad = nullptr;
+        SIZE_T bestVram = 0;
+        for (UINT idx = 0; fac->EnumAdapters1(idx, &ad) != DXGI_ERROR_NOT_FOUND; ++idx) {
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(ad->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                std::wstring nm = desc.Description;
+                std::wstring low = nm; for (auto& c : low) c = towlower(c);
+                bool virt = low.find(L"virtual") != std::wstring::npos || low.find(L"remote") != std::wstring::npos ||
+                            low.find(L"sudomaker") != std::wstring::npos || low.find(L"parsec") != std::wstring::npos ||
+                            low.find(L"basic render") != std::wstring::npos || low.find(L"indirect") != std::wstring::npos;
+                if (!virt && (i.gpu.empty() || desc.DedicatedVideoMemory > bestVram)) {
+                    i.gpu = nm; bestVram = desc.DedicatedVideoMemory;
+                }
+            }
+            ad->Release();
+        }
+        fac->Release();
+    }
+    if (i.gpu.empty()) {
+        DISPLAY_DEVICEW dd{ sizeof(dd) };
+        for (DWORD k = 0; EnumDisplayDevicesW(nullptr, k, &dd, 0); k++)
+            if (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) { i.gpu = dd.DeviceString; break; }
+    }
     ULONGLONG kb = 0;
     if (GetPhysicallyInstalledSystemMemory(&kb)) { swprintf_s(b, L"%llu GB", (kb + 512 * 1024) / (1024 * 1024)); i.ram = b; }
     else i.ram = Memoria();
+    wchar_t vol[64] = {};
+    if (GetVolumeInformationW(L"C:\\", vol, 64, nullptr, nullptr, nullptr, nullptr, 0) && vol[0]) i.disco = vol;
+    else i.disco = L"Macintosh HD";
+    SYSTEM_POWER_STATUS sps{};
+    if (GetSystemPowerStatus(&sps) && sps.BatteryFlag != 128 && sps.BatteryFlag != 255) i.laptop = true;
     const wchar_t* cv = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
     std::wstring prod = Reg(cv, L"ProductName");
     if (_wtoi(Reg(cv, L"CurrentBuild").c_str()) >= 22000 && prod.find(L"Windows 10") == 0) prod.replace(0, 10, L"Windows 11");  // o registro ainda diz 10
@@ -347,69 +376,48 @@ void Paint() {
     }
 
     bool pc = ModoPC();
-    if (pc) {  // este PC: o símbolo "desktopcomputer" em alumínio (degradê), na área da foto
-        D2D1_RECT_F ar = D2D1::RectF(W / 2 - 54, IMG_TOP - 10, W / 2 + 54, IMG_TOP + 84);
-        D2D1_GRADIENT_STOP st[2] = { { 0, dark ? D2D1::ColorF(0.86f, 0.86f, 0.88f, 1) : D2D1::ColorF(0.62f, 0.62f, 0.65f, 1) },
-                                     { 1, dark ? D2D1::ColorF(0.58f, 0.58f, 0.61f, 1) : D2D1::ColorF(0.36f, 0.36f, 0.39f, 1) } };
-        ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
-        bool ok = false;
-        if (SUCCEEDED(dc->CreateGradientStopCollection(st, 2, &gs)) &&
-            SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, ar.top }, { 0, ar.bottom }), gs, &lb)))
-            ok = simbolo::Draw(dc, L"desktopcomputer", ar, lb);
-        if (lb) lb->Release();
-        if (gs) gs->Release();
-        if (!ok) DrawMacStudio(dc, (W - IMG_W) / 2, IMG_TOP);
-    } else {
-        if (!g_triedPhoto) {
-            g_triedPhoto = true;
-            std::wstring png = ui::PackIcon(L"macstudio");
-            if (png.empty() || !ui::LoadPng(png, g_pw, g_ph, g_px)) g_px.clear();
-        }
-        if (!g_photo && !g_px.empty()) g_photo = ui::Bitmap(dc, g_pw, g_ph, g_px);
-        if (g_photo) {  // a imagem do próprio Sequoia, na largura medida (145,5 pt)
-            float h = IMG_W * g_ph / g_pw;
-            dc->DrawBitmap(g_photo, D2D1::RectF((W - IMG_W) / 2, IMG_TOP, (W + IMG_W) / 2, IMG_TOP + h), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-        } else DrawMacStudio(dc, (W - IMG_W) / 2, IMG_TOP);  // sem o arquivo: o desenho vetorial
+    if (!g_triedPhoto) {
+        g_triedPhoto = true;
+        std::wstring png = ui::PackIcon(L"macstudio");
+        if (png.empty() || !ui::LoadPng(png, g_pw, g_ph, g_px)) g_px.clear();
     }
+    if (!g_photo && !g_px.empty()) g_photo = ui::Bitmap(dc, g_pw, g_ph, g_px);
+    if (g_photo) {  // Mac hardware image (Hackintosh-style even in PC mode)
+        float h = IMG_W * g_ph / g_pw;
+        dc->DrawBitmap(g_photo, D2D1::RectF((W - IMG_W) / 2, IMG_TOP, (W + IMG_W) / 2, IMG_TOP + h), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+    } else DrawMacStudio(dc, (W - IMG_W) / 2, IMG_TOP);
 
     D2D1_COLOR_F text = dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.86f);
     D2D1_COLOR_F text2 = dark ? D2D1::ColorF(1, 1, 1, 0.52f) : D2D1::ColorF(0, 0, 0, 0.50f);
     auto C = DWRITE_TEXT_ALIGNMENT_CENTER;
     const PcInfo& info = Pc();
     if (pc) {
-        // o modelo no título, diminuindo até caber; o fabricante na linha do ano
-        float size = 21.5f;
-        for (; size > 13; size -= 0.5f) {
-            IDWriteTextFormat* tb = ui::Format(size, DWRITE_FONT_WEIGHT_BOLD);
-            float tw = tb ? ui::TextWidth(tb, info.modelo) : 0;
-            if (tb) tb->Release();
-            if (tw <= W - 28) break;
-        }
-        Text(dc, br, info.modelo, size, DWRITE_FONT_WEIGHT_BOLD, C, D2D1::RectF(14, TITLE_CY - 16, W - 14, TITLE_CY + 16), text, false, true);
-        if (!info.fabricante.empty())
-            Text(dc, br, info.fabricante, 11, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(14, (GG ? TITLE_CY + 19 : YEAR_CY) - 8, W - 14, (GG ? TITLE_CY + 19 : YEAR_CY) + 8), text2);
+        // Hackintosh-style header: Mac Studio / MacBook Pro title with actual PC model underneath
+        std::wstring title = info.laptop ? L"MacBook Pro" : L"Mac Studio";
+        std::wstring sub = (info.modelo.empty() || info.modelo == L"PC") ? L"2025" : info.modelo;
+        Text(dc, br, title, 21.5f, DWRITE_FONT_WEIGHT_BOLD, C, D2D1::RectF(14, TITLE_CY - 16, W - 14, TITLE_CY + 16), text, false, true);
+        Text(dc, br, sub, 11, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(14, (GG ? TITLE_CY + 19 : YEAR_CY) - 8, W - 14, (GG ? TITLE_CY + 19 : YEAR_CY) + 8), text2);
     } else {
         Text(dc, br, L"Mac Studio", 21.5f, DWRITE_FONT_WEIGHT_BOLD, C, D2D1::RectF(0, TITLE_CY - 16, W, TITLE_CY + 16), text, false, true);
         if (!GG) Text(dc, br, L"2025", 11, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(0, YEAR_CY - 8, W, YEAR_CY + 8), text2);  // macOS 27: sem o ano
     }
 
-    std::wstring rows[5][2] = {
+    const wchar_t* macVer = GG ? L"Golden Gate 27.2.1" : liquid::On() ? L"Tahoe 26.7.2" : L"Sequoia 15.3";
+    std::wstring rows[6][2] = {
         { L"Chip", L"Apple M4 Max" },
         { Tr(L"Memória"), Tr(L"128 GB") },
         { Tr(L"Número de série"), g_serial },
-        { L"macOS", GG ? L"Golden Gate 27.2.1" : liquid::On() ? L"Tahoe 26.7.2" : L"Sequoia 15.3" },  // Golden Gate: a última (27.2.1, nov. 2026)  // Tahoe: a última lançada (26.7.2, out. 2026)
+        { L"macOS", macVer },
     };
     int nrows = 4;
     if (pc) {
-        rows[0][0] = Tr(L"Processador"); rows[0][1] = info.cpu;
-        rows[1][0] = Tr(L"Gráficos");    rows[1][1] = info.gpu;
-        rows[2][0] = Tr(L"Memória");     rows[2][1] = info.ram;
-        rows[3][0] = Tr(L"Nome");        rows[3][1] = info.nome;
-        nrows = 4;
-        if (shell::Setting(L"ocultar_windows", L"0") != L"1") {  // Experimental > "Ocultar menções ao Windows" (issue #159)
-            rows[4][0] = L"Windows";     rows[4][1] = info.windows.substr(info.windows.find(L"Windows ") == 0 ? 8 : 0);
-            nrows = 5;
-        }
+        rows[0][0] = Tr(L"Processador");            rows[0][1] = info.cpu;
+        rows[1][0] = Tr(L"Gráficos");               rows[1][1] = info.gpu;
+        rows[2][0] = Tr(L"Memória");                rows[2][1] = info.ram;
+        rows[3][0] = Tr(L"Disco de Inicialização"); rows[3][1] = info.disco;
+        rows[4][0] = Tr(L"Número de série");        rows[4][1] = g_serial;
+        rows[5][0] = L"macOS";                      rows[5][1] = macVer;
+        nrows = 6;
     }
     float row0 = ROW0_CY + (pc && GG ? 6.f : 0.f);  // macOS 27: abaixo da linha do fabricante
     float split = pc ? 96.f : COL_SPLIT;  // este PC: nomes de processador e placa de vídeo mais longos
