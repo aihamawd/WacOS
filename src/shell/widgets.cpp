@@ -830,11 +830,12 @@ Grid GridNow(HWND h,const Widget* prospective=nullptr,wchar_t size=0) {
         int rr=&w==prospective?(size==L'g'?2:1):(w.h>SMALL+1?2:1);
         minCols=std::max(minCols,c);shapes.emplace_back(c,rr);
     }
-    // Keep the established column count to preserve adjacent saved widget groups.
-    int n=std::max(minCols,(int)std::floor((W-2*MARGIN+GAP)/PITCH));
+    // Compute columns at the actual isotropic widget scale (0.80x) so the grid spans 100% of the desktop width.
+    const float baseFactor = .80f;
+    int n=std::max(minCols,(int)std::floor((W/baseFactor-2*MARGIN+GAP)/PITCH));
     n=std::clamp(n,1,128);
     // One isotropic scale for widgets AND pitch; no uneven gaps around wide widgets.
-    float factor=std::min(.80f,W/(2*MARGIN+n*PITCH-GAP));
+    float factor=std::min(baseFactor,W/(2*MARGIN+n*PITCH-GAP));
     std::stable_sort(shapes.begin(),shapes.end(),[](auto a,auto b){return a.first*a.second>b.first*b.second;});
     // Compute rows by the same first-fit packing used by the compact fallback.
     // ceil(total area / columns) alone underestimates rows for 2x2 widgets.
@@ -853,8 +854,8 @@ Grid GridNow(HWND h,const Widget* prospective=nullptr,wchar_t size=0) {
     factor=std::min(factor,H/(2*MARGIN+rows*PITCH-GAP));
     factor=std::max(.05f,factor);
     float sc=dpi*factor;
-    float right=g_gridLeft?std::min(r.right/sc,r.left/sc+2*MARGIN+n*PITCH-GAP):r.right/sc;
-    return {r.left/sc,r.top/sc,right,r.bottom/sc,sc,n};
+    int fullCols=std::clamp((int)std::floor(((r.right-r.left)/sc-2*MARGIN+GAP)/PITCH),minCols,128);
+    return {r.left/sc,r.top/sc,r.right/sc,r.bottom/sc,sc,fullCols};
 }
 int Cols(const Widget& w) { return w.w>SMALL+1?2:1; }
 int Rows(const Widget& w) { return w.h>SMALL+1?2:1; }
