@@ -2789,13 +2789,24 @@ bool mesa::TopColor(int barPx,float& r,float& g,float& b,bool baixo){
     static uintptr_t ver=0;static int lastPx=0;static bool lastBottom=false;static float cr=0,cg=0,cb=0;
     if(ver==g_wallSnapshotVer&&lastPx==barPx&&lastBottom==baixo){r=cr;g=cg;b=cb;return true;}
     int rows=std::clamp(barPx,1,g_wallSnapshotH),y0=baixo?g_wallSnapshotH-rows:0;
-    double sr=0,sg=0,sb=0;size_t n=0;
+    double sr=0,sg=0,sb=0,wsum=0,darkW=0;
+    int leftLim=(int)(g_wallSnapshotW*0.32), rightStart=(int)(g_wallSnapshotW*0.52);
     for(int y=y0;y<y0+rows;y+=2)for(int x=0;x<g_wallSnapshotW;x+=6){
         auto* p=g_wallSnapshot.data()+((size_t)y*g_wallSnapshotW+x)*4;
-        sb+=p[0];sg+=p[1];sr+=p[2];++n;
+        double wt=(x<leftLim||x>=rightStart)?3.0:1.0;
+        double pl=(0.0722*p[0]+0.7152*p[1]+0.2126*p[2])/255.0;
+        if(pl<0.50)darkW+=wt;
+        sb+=p[0]*wt;sg+=p[1]*wt;sr+=p[2]*wt;wsum+=wt;
     }
-    if(!n)return false;
-    r=cr=(float)(sr/n/255);g=cg=(float)(sg/n/255);b=cb=(float)(sb/n/255);
+    if(wsum<=0)return false;
+    double fr=sr/wsum/255.0,fg=sg/wsum/255.0,fb=sb/wsum/255.0;
+    double luma=0.2126*fr+0.7152*fg+0.0722*fb;
+    // Mixed dark+light wallpaper (>32% dark in menu item zones): bias below light-text threshold so white+shadow wins like macOS.
+    if(darkW/wsum>0.32 && luma>0.58){
+        double k=0.58/luma;
+        fr*=k;fg*=k;fb*=k;
+    }
+    r=cr=(float)fr;g=cg=(float)fg;b=cb=(float)fb;
     ver=g_wallSnapshotVer;lastPx=barPx;lastBottom=baixo;return true;
 }
 
