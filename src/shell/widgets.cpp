@@ -832,7 +832,7 @@ Grid GridNow(HWND h,const Widget* prospective=nullptr,wchar_t size=0) {
     }
     // Compute columns at the actual isotropic widget scale (0.80x) so the grid spans 100% of the desktop width.
     const float baseFactor = .80f;
-    int n=std::max(minCols,(int)std::floor((W/baseFactor-2*MARGIN+GAP)/PITCH));
+    int n=std::max(minCols,(int)std::ceil((W/baseFactor-2*MARGIN+GAP)/PITCH));
     n=std::clamp(n,1,128);
     // One isotropic scale for widgets AND pitch; no uneven gaps around wide widgets.
     float factor=std::min(baseFactor,W/(2*MARGIN+n*PITCH-GAP));
