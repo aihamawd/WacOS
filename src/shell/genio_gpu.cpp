@@ -286,12 +286,19 @@ LRESULT CALLBACK GpuProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 bool Initialize(HINSTANCE hi) {
-    ID3D11Device* d3d = ui::D3D();
-    if (!d3d) return false;
-    d3d->AddRef();
+    // Dedicated D3D11 device so GPU Genie never mutates ui::D3D()'s shared immediate context (owned by Direct2D).
+    const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
+    ID3D11Device* d3d = nullptr;
+    HRESULT dhr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, (UINT)std::size(fls), D3D11_SDK_VERSION, &d3d, nullptr, &g.ctx);
+    if (FAILED(dhr) || !d3d || !g.ctx) {
+        if (d3d) { d3d->Release(); d3d = nullptr; }
+        SafeRelease(g.ctx);
+        dhr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, (UINT)std::size(fls), D3D11_SDK_VERSION, &d3d, nullptr, &g.ctx);
+        if (FAILED(dhr) || !d3d || !g.ctx) return false;
+    }
     g.dev = d3d;
-    d3d->GetImmediateContext(&g.ctx);
-    if (!g.ctx) return false;
 
     IDXGIDevice* dxgi = nullptr;
     IDXGIAdapter* adapter = nullptr;
