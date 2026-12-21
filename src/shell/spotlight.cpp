@@ -270,6 +270,8 @@ std::atomic<bool> g_filesBusy{false};
 std::atomic<bool> g_guestBusy{false};
 bool g_toolMode = false;
 std::wstring g_autoUrl;
+struct CompletionMatch { std::wstring suffix; std::wstring full; };
+CompletionMatch CompletionInfo();
 std::wstring Completion();
 bool g_selAll;                   // Ctrl+A: o próximo caractere substitui tudo
 bool g_caretOn = true;
@@ -2303,10 +2305,10 @@ void Paint() {
             br->SetColor(D2D1::ColorF(p.sel.r, p.sel.g, p.sel.b, 0.45f));
             dc->FillRectangle(D2D1::RectF(field.left - 1, FIELD_H / 2 - 17, field.left + tw + 1, FIELD_H / 2 + 17), br);
         }
-        auto candidate=Completion();
+        auto comp=CompletionInfo();
         bool openHint=!g_selAll&&g_mode!=4&&!g_toolMode&&g_sel>=0&&g_sel<(int)g_rows.size()&&g_rows[g_sel].res>=0;
-        if(openHint){const auto& result=g_res[g_rows[g_sel].res];openHint=(result.kind==K_APP||result.kind==K_GAME||result.kind==K_FOLDER||result.kind==K_DOC||result.kind==K_IMAGE||result.kind==K_MEDIA)&&(Lower(result.name)==Lower(g_query)||candidate==result.name);}
-        float hintAt=field.left+ui::TextWidth(tfF,candidate.empty()?g_query:candidate)+7;
+        if(openHint){const auto& result=g_res[g_rows[g_sel].res];openHint=(result.kind==K_APP||result.kind==K_GAME||result.kind==K_FOLDER||result.kind==K_DOC||result.kind==K_IMAGE||result.kind==K_MEDIA)&&(Lower(result.name)==Lower(g_query)||!comp.suffix.empty());}
+        float hintAt=field.left+ui::TextWidth(tfF,comp.suffix.empty()?g_query:(g_query+comp.suffix))+7;
         if(openHint&&hintAt+63<field.right){
             auto pill=D2D1::RectF(tahoeSearch?hintAt-3:field.left-5,FIELD_H/2-16,hintAt+57,FIELD_H/2+16);
             br->SetColor(D2D1::ColorF(1,1,1,(gg||ui::Dark())?.12f:.55f));dc->FillRoundedRectangle(D2D1::RoundedRect(pill,9,9),br);
@@ -2314,11 +2316,10 @@ void Paint() {
             if(hintFmt)Text(dc,L"— Open",hintFmt,D2D1::RectF(hintAt,0,hintAt+56,FIELD_H),br,pf.place);
         }
         Text(dc, g_query, tfF, field, br, pf.text);
-        // completa o melhor resultado em cinza ("saf" → "ari"), como no Mac
+        // completa o melhor resultado em cinza ("saf" → "ari", "power" → "Shell"), como no Mac
         bool completou = false;
-        auto completion=Completion();
-        if(!completion.empty()){
-            Text(dc,completion.substr(g_query.size()),tfF,D2D1::RectF(field.left+tw,0,field.right,FIELD_H),br,openHint?pf.text2:pf.place);
+        if(!comp.suffix.empty()){
+            Text(dc,comp.suffix,tfF,D2D1::RectF(field.left+tw,0,field.right,FIELD_H),br,openHint?pf.text2:pf.place);
             completou=true;
         }
         else if(!g_selAll && g_sel>=0 && g_sel<(int)g_rows.size() && g_rows[g_sel].res>=0){
@@ -2876,12 +2877,25 @@ void Refresh() {
     Paint();
 }
 
-std::wstring Completion(){
+CompletionMatch CompletionInfo(){
  if(g_selAll||g_query.empty()||g_toolMode)return {};
- auto match=[&](const Result& r){return (r.kind==K_APP||r.kind==K_SETTING||r.kind==K_GAME||r.kind==K_DOC||r.kind==K_FOLDER||r.kind==K_IMAGE||r.kind==K_MEDIA||r.kind==K_OTHER)&&r.name.size()>g_query.size()&&r.name.size()<=200&&Lower(r.name).rfind(Lower(g_query),0)==0;};
- if(g_sel>=0&&g_sel<(int)g_rows.size()&&g_rows[g_sel].res>=0){auto& r=g_res[g_rows[g_sel].res];return match(r)?r.name:std::wstring{};}
+ if(g_sel<0||g_sel>=(int)g_rows.size()||g_rows[g_sel].res<0)return {};
+ const auto& r=g_res[g_rows[g_sel].res];
+ if(!(r.kind==K_APP||r.kind==K_SETTING||r.kind==K_GAME||r.kind==K_DOC||r.kind==K_FOLDER||r.kind==K_IMAGE||r.kind==K_MEDIA||r.kind==K_OTHER))return {};
+ if(r.name.size()<=g_query.size()||r.name.size()>200)return {};
+ auto lq=Lower(g_query),ln=Lower(r.name);
+ if(ln.rfind(lq,0)==0)return {r.name.substr(g_query.size()),r.name};
+ size_t pos=0;
+ while((pos=ln.find(lq,pos))!=std::wstring::npos){
+  if(pos>0){wchar_t prev=ln[pos-1];if(prev==L' '||prev==L'-'||prev==L'_'||prev==L'/'||prev==L'('||prev==L'.'||prev==L':'){
+   if(pos+g_query.size()<r.name.size())return {r.name.substr(pos+g_query.size()),r.name};
+   return {};
+  }}
+  pos+=1;
+ }
  return {};
 }
+std::wstring Completion(){return CompletionInfo().full;}
 void QueryChanged() {
     g_keyNav=false;g_showHistory=false;
     g_files.clear();
