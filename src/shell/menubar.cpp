@@ -795,8 +795,8 @@ bool WallpaperTopDark(bool fallback) {
     static int adapt = -1;  // -1 ainda não decidido, 0 texto claro, 1 texto escuro
     static double lastLog = -1;
     bool dark;
-    if (liquid::On()) {  // histerese 0,40/0,60 (guia, seção 2.1)
-        if (luma > 0.60) adapt = 1; else if (luma < 0.40) adapt = 0; else if (adapt < 0) adapt = luma >= 0.5 ? 1 : 0;
+    if (liquid::On()) {  // Apple-style threshold: white+shadow on dark/mixed walls, black only on genuinely bright walls
+        if (luma > 0.74) adapt = 1; else if (luma < 0.64) adapt = 0; else if (adapt < 0) adapt = luma >= 0.70 ? 1 : 0;
         dark = adapt == 0;
     } else dark = luma < 0.72;
     if (std::fabs(luma - lastLog) > 0.05) { lastLog = luma; Log(L"barra de menus: atrás dela claridade %.2f -> texto %ls", luma, dark ? L"branco" : L"preto"); }
@@ -920,18 +920,22 @@ bool LeTopoDoArquivo(bool fallback, float rgb[3]) {
         std::vector<BYTE> px(W * 3 * 4);  // as 3 primeiras linhas (~5% de cima, onde fica a barra)
         WICRect top{ 0, 0, (INT)W, 3 };
         if (SUCCEEDED(hr = cv->CopyPixels(&top, W * 4, (UINT)px.size(), px.data()))) {
-            double sum = 0, sr = 0, sg = 0, sb = 0;
-            for (UINT i = 0; i < W * 3; i++) {
-                sum += (0.0722 * px[i * 4] + 0.7152 * px[i * 4 + 1] + 0.2126 * px[i * 4 + 2]) / 255.0;
-                sb += px[i * 4] / 255.0; sg += px[i * 4 + 1] / 255.0; sr += px[i * 4 + 2] / 255.0;
+            double sum = 0, sr = 0, sg = 0, sb = 0, wsum = 0, darkW = 0;
+            for (UINT y = 0; y < 3; y++) for (UINT x = 0; x < W; x++) {
+                UINT i = y * W + x;
+                double wt = (x < (UINT)(W * 0.32) || x >= (UINT)(W * 0.52)) ? 3.0 : 1.0;
+                double pl = (0.0722 * px[i * 4] + 0.7152 * px[i * 4 + 1] + 0.2126 * px[i * 4 + 2]) / 255.0;
+                if (pl < 0.50) darkW += wt;
+                sum += pl * wt;
+                sb += (px[i * 4] / 255.0) * wt; sg += (px[i * 4 + 1] / 255.0) * wt; sr += (px[i * 4 + 2] / 255.0) * wt;
+                wsum += wt;
             }
-            double luma = sum / (W * 3);
-            lastRGB[0] = (float)(sr / (W * 3)); lastRGB[1] = (float)(sg / (W * 3)); lastRGB[2] = (float)(sb / (W * 3));
-            // Tahoe: adaptação com histerese do vidro do macOS 26 (glassLumaHysteresisRange, guia seção 2.1): acima de
-            // 0,60 vira texto escuro, abaixo de 0,40 texto claro, entre os dois fica como estava. Sequoia: limiar 0,72.
+            double luma = sum / wsum;
+            if (darkW / wsum > 0.32 && luma > 0.58) luma = 0.58;
+            lastRGB[0] = (float)(sr / wsum); lastRGB[1] = (float)(sg / wsum); lastRGB[2] = (float)(sb / wsum);
             static int adapt = -1;  // -1 ainda não decidido, 0 texto claro, 1 texto escuro
             if (liquid::On()) {
-                if (luma > 0.60) adapt = 1; else if (luma < 0.40) adapt = 0; else if (adapt < 0) adapt = luma >= 0.5 ? 1 : 0;
+                if (luma > 0.74) adapt = 1; else if (luma < 0.64) adapt = 0; else if (adapt < 0) adapt = luma >= 0.70 ? 1 : 0;
                 lastDark = adapt == 0;
             } else lastDark = luma < 0.72;  // o Mac só usa texto escuro sobre fundo bem claro
             Log(L"barra de menus: topo do papel de parede com claridade %.2f -> texto %ls", luma, lastDark ? L"branco" : L"preto");
@@ -1062,6 +1066,16 @@ void Render() {
         if (lit || ((int)g_hits.size() - 1 == g_open && bar == g_openBar)) highlight(r);
     };
 
+    const bool glyphShadow = dark && !fsOverlay && !leo && !bgOn;
+    auto drawTxt = [&](const wchar_t* s, UINT32 len, IDWriteTextFormat* tf, D2D1_RECT_F rc) {
+        if (glyphShadow) {
+            D2D1_COLOR_F saved = br->GetColor();
+            br->SetColor(D2D1::ColorF(0, 0, 0, 0.45f * saved.a));
+            rt->DrawTextW(s, len, tf, D2D1::RectF(rc.left, rc.top + 1.0f, rc.right, rc.bottom + 1.0f), br);
+            br->SetColor(saved);
+        }
+        rt->DrawTextW(s, len, tf, rc, br);
+    };
     // esquerda (Tahoe, guia seção 35: o menu Apple fica em x 10, com 34 de largura)
     float x = liquid::On() ? 10.f : 8.f;
     add(D2D1::RectF(x, 0, x + 34, H), K_LOGO, 0);
@@ -1080,9 +1094,14 @@ void Render() {
         }
         if (lb) lb->Release();
         if (gs) gs->Release();
-    } else
-    if (!simbolo::Draw(rt, L"apple.logo", D2D1::RectF(x + 10, H / 2 - 7.5f, x + 24, H / 2 + 6.5f), (br->SetColor(litNow ? D2D1::ColorF(1, 1, 1) : fgc), br)))  // a maçã do SF Symbols
-        DrawLogo(rt, br, x + 17, H / 2);
+    } else {
+        if (glyphShadow) {
+            br->SetColor(D2D1::ColorF(0, 0, 0, 0.45f * fgc.a));
+            simbolo::Draw(rt, L"apple.logo", D2D1::RectF(x + 10, H / 2 - 6.5f, x + 24, H / 2 + 7.5f), br);
+        }
+        if (!simbolo::Draw(rt, L"apple.logo", D2D1::RectF(x + 10, H / 2 - 7.5f, x + 24, H / 2 + 6.5f), (br->SetColor(litNow ? D2D1::ColorF(1, 1, 1) : fgc), br)))  // a maçã do SF Symbols
+            DrawLogo(rt, br, x + 17, H / 2);
+    }
     x += 34;
     const bool wsmMenu = !menubar::Embaixo() && g_fg &&
         GetPropW(g_fg, L"WSM.WacOS.MenuBridge.v1") &&
@@ -1090,7 +1109,7 @@ void Render() {
     if (float w = ui::TextWidth(tfB, g_appName) + 20; !wsmMenu && x + w <= limE) {
         add(D2D1::RectF(x, 0, x + w, H), K_APP, 0);
         br->SetColor(litNow ? D2D1::ColorF(1, 1, 1) : fgc);
-        rt->DrawTextW(g_appName.c_str(), (UINT32)g_appName.size(), tfB, D2D1::RectF(x + 10, 0, x + w, H), br);
+        drawTxt(g_appName.c_str(), (UINT32)g_appName.size(), tfB, D2D1::RectF(x + 10, 0, x + w, H));
         x += w;
     }
     float leftEnd = x;
@@ -1110,6 +1129,12 @@ void Render() {
         return box;
     };
     auto sym = [&](const wchar_t* name, D2D1_RECT_F box, float h) {
+        if (glyphShadow) {
+            D2D1_COLOR_F saved = br->GetColor();
+            br->SetColor(D2D1::ColorF(0, 0, 0, 0.45f * saved.a));
+            simbolo::Draw(rt, name, D2D1::RectF(box.left, H / 2 - h / 2 + 1.0f, box.right, H / 2 + h / 2 + 1.0f), br);
+            br->SetColor(saved);
+        }
         return simbolo::Draw(rt, name, D2D1::RectF(box.left, H / 2 - h / 2, box.right, H / 2 + h / 2), br);
     };
     // Leopard (captura do 10.5): a lupa do Spotlight é o último item, na ponta direita, e o relógio vem antes dela;
@@ -1123,7 +1148,7 @@ void Render() {
         }
         add(D2D1::RectF(r - w, 0, r, H), K_CLOCK, 0);
         br->SetColor(litNow ? D2D1::ColorF(1, 1, 1) : fgc);
-        rt->DrawTextW(t.c_str(), (UINT32)t.size(), tfN, D2D1::RectF(r - w + PAD, 0, r, H), br);
+        drawTxt(t.c_str(), (UINT32)t.size(), tfN, D2D1::RectF(r - w + PAD, 0, r, H));
         r -= w;
     }
     // microfone/câmera em uso (issue #8, todos os temas): como no macOS, uma bolinha de 6 pt no vão entre a Central de
@@ -1304,9 +1329,9 @@ void Render() {
                 float edge=r-2,cy=H/2;
                 add(D2D1::RectF(r-w-4,0,r,H),K_PLUGIN,j);
                 br->SetColor(litNow?D2D1::ColorF(1,1,1):fgc);
-                rt->DrawTextW(item.top.c_str(),(UINT32)item.top.size(),top,D2D1::RectF(edge-w,cy-10.5f,edge,cy),br);
+                drawTxt(item.top.c_str(),(UINT32)item.top.size(),top,D2D1::RectF(edge-w,cy-10.5f,edge,cy));
                 if(item.urgent)br->SetColor(dark||litNow?D2D1::ColorF(1,.28f,.25f):D2D1::ColorF(.78f,.035f,.08f));
-                rt->DrawTextW(item.bottom.c_str(),(UINT32)item.bottom.size(),bottom,D2D1::RectF(edge-w,cy-2.5f,edge,cy+11),br);
+                drawTxt(item.bottom.c_str(),(UINT32)item.bottom.size(),bottom,D2D1::RectF(edge-w,cy-2.5f,edge,cy+11));
                 br->SetColor(litNow?D2D1::ColorF(1,1,1):fgc);
                 r-=w+4;
             });
@@ -1327,8 +1352,8 @@ void Render() {
                 br->SetColor(litNow?D2D1::ColorF(1,1,1):fgc);
                 wchar_t val[8];if(u.v<0)wcscpy_s(val,L"-");else swprintf_s(val,L"%d%%",u.v);
                 std::wstring nome=Tr(u.nome);
-                if(tfNome)rt->DrawTextW(nome.c_str(),(UINT32)nome.size(),tfNome,D2D1::RectF(edge-30,cy-10.5f,edge,cy),br);
-                if(tfValor)rt->DrawTextW(val,(UINT32)wcslen(val),tfValor,D2D1::RectF(edge-30,cy-2.5f,edge,cy+11),br);
+                if(tfNome)drawTxt(nome.c_str(),(UINT32)nome.size(),tfNome,D2D1::RectF(edge-30,cy-10.5f,edge,cy));
+                if(tfValor)drawTxt(val,(UINT32)wcslen(val),tfValor,D2D1::RectF(edge-30,cy-2.5f,edge,cy+11));
                 r-=34;
             });
         }
@@ -1433,7 +1458,7 @@ void Render() {
             if (x + w > std::min(r - 8, limE)) break;
             add(D2D1::RectF(x, 0, x + w, H), K_MENU, i);
             br->SetColor(litNow ? D2D1::ColorF(1, 1, 1) : fgc);
-            rt->DrawTextW(g_titles[i].c_str(), (UINT32)g_titles[i].size(), tfN, D2D1::RectF(x + 10, 0, x + w, H), br);
+            drawTxt(g_titles[i].c_str(), (UINT32)g_titles[i].size(), tfN, D2D1::RectF(x + 10, 0, x + w, H));
             x += w;
         }
     }
