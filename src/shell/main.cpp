@@ -17,6 +17,7 @@
 #include <dwmapi.h>
 #include <share.h>
 #include <cstdarg>
+#include <cmath>
 #include <map>
 #include <thread>
 #include <atomic>
@@ -1250,9 +1251,189 @@ static void AutoAppearance() {
     std::thread([] { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet", SMTO_ABORTIFHUNG, 200, nullptr); }).detach();
 }
 
-// Auto-switch dynamic Light/Dark wallpaper pair (fundo_dinamico=light|dark) whenever Windows theme changes.
+// Read user latitude/longitude from WacOS Weather cache (%APPDATA%\Shell\tempo.json),
+// falling back to timezone longitude if unavailable.
+static void GetUserLatLon(double& latDeg, double& lonDeg) {
+    static ULONGLONG lastRead = 0;
+    static double cachedLat = 30.0444, cachedLon = 31.2357;
+    ULONGLONG now = GetTickCount64();
+    if (lastRead && now - lastRead < 600000ULL) { latDeg = cachedLat; lonDeg = cachedLon; return; }
+    lastRead = now;
+    // Default from Windows timezone offset
+    TIME_ZONE_INFORMATION tzi{};
+    if (GetTimeZoneInformation(&tzi) != TIME_ZONE_ID_INVALID) {
+        cachedLon = -(double)tzi.Bias / 60.0 * 15.0;
+    }
+    wchar_t appData[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH)) {
+        std::wstring p = std::wstring(appData) + L"\\Shell\\tempo.json";
+        FILE* fp = nullptr;
+        if (_wfopen_s(&fp, p.c_str(), L"rb") == 0 && fp) {
+            char buf[512]{};
+            size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+            fclose(fp);
+            buf[n] = '\0';
+            if (const char* la = strstr(buf, "\"latitude\":")) {
+                double v = strtod(la + 11, nullptr);
+                if (v >= -90.0 && v <= 90.0) cachedLat = v;
+            }
+            if (const char* lo = strstr(buf, "\"longitude\":")) {
+                double v = strtod(lo + 12, nullptr);
+                if (v >= -180.0 && v <= 180.0) cachedLon = v;
+            }
+        }
+    }
+    latDeg = cachedLat; lonDeg = cachedLon;
+}
+
+// Standard NOAA solar position: returns solar altitude (deg) and azimuth (deg, 0=N, 90=E, 180=S, 270=W).
+static void SolarAltAz(double latDeg, double lonDeg, const SYSTEMTIME& utc, double& altDeg, double& azDeg) {
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kDeg = kPi / 180.0;
+    int y = utc.wYear, m = utc.wMonth, d = utc.wDay;
+    if (m <= 2) { y -= 1; m += 12; }
+    int A = y / 100;
+    int B = 2 - A + A / 4;
+    double dayFrac = (utc.wHour + utc.wMinute / 60.0 + utc.wSecond / 3600.0) / 24.0;
+    double jd = floor(365.25 * (y + 4716)) + floor(30.6001 * (m + 1)) + d + dayFrac + B - 1524.5;
+    double jc = (jd - 2451545.0) / 36525.0;
+    double L0 = fmod(280.46646 + jc * (36000.76983 + 0.0003032 * jc), 360.0);
+    if (L0 < 0.0) L0 += 360.0;
+    double M = 357.52911 + jc * (35999.05029 - 0.0001537 * jc);
+    double e = 0.016708634 - jc * (0.000042037 + 0.0000001267 * jc);
+    double Mr = M * kDeg;
+    double C = sin(Mr) * (1.914602 - jc * (0.004817 + 0.000014 * jc))
+             + sin(2.0 * Mr) * (0.019993 - 0.000101 * jc)
+             + sin(3.0 * Mr) * 0.000289;
+    double sunLon = L0 + C;
+    double omega = 125.04 - 1934.136 * jc;
+    double lambda = sunLon - 0.00569 - 0.00478 * sin(omega * kDeg);
+    double eps0 = 23.0 + (26.0 + (21.448 - jc * (46.815 + jc * (0.00059 - 0.001813 * jc))) / 60.0) / 60.0;
+    double eps = eps0 + 0.00256 * cos(omega * kDeg);
+    double epsR = eps * kDeg, lamR = lambda * kDeg, L0r = L0 * kDeg;
+    double decl = asin(sin(epsR) * sin(lamR));
+    double ty = tan(epsR * 0.5); ty *= ty;
+    double eqTime = 4.0 * (180.0 / kPi) * (
+        ty * sin(2.0 * L0r) - 2.0 * e * sin(Mr)
+        + 4.0 * e * ty * sin(Mr) * cos(2.0 * L0r)
+        - 0.5 * ty * ty * sin(4.0 * L0r) - 1.25 * e * e * sin(2.0 * Mr)
+    );
+    double utcMin = utc.wHour * 60.0 + utc.wMinute + utc.wSecond / 60.0;
+    double tst = fmod(utcMin + eqTime + 4.0 * lonDeg, 1440.0);
+    if (tst < 0.0) tst += 1440.0;
+    double haDeg = tst * 0.25 - 180.0;
+    double haR = haDeg * kDeg, latR = latDeg * kDeg;
+    double sinAlt = sin(latR) * sin(decl) + cos(latR) * cos(decl) * cos(haR);
+    if (sinAlt > 1.0) sinAlt = 1.0; else if (sinAlt < -1.0) sinAlt = -1.0;
+    double altR = asin(sinAlt);
+    double denom = cos(latR) * cos(altR);
+    if (fabs(denom) < 1e-6) denom = 1e-6;
+    double cosAz = (sin(decl) - sin(latR) * sinAlt) / denom;
+    if (cosAz > 1.0) cosAz = 1.0; else if (cosAz < -1.0) cosAz = -1.0;
+    azDeg = acos(cosAz) / kDeg;
+    if (haDeg > 0.0) azDeg = 360.0 - azDeg;
+    altDeg = altR / kDeg;
+}
+
+// Auto-switch dynamic wallpaper:
+//   - "solar:<path-to-schedule.txt>": 8-16 frame Solar (sun altitude/azimuth) or 24-hour time-of-day progression
+//   - "<light>|<dark>": 2-frame Light/Dark automatic theme switch
 static void SyncDynamicWallpaper() {
     std::wstring dyn = shell::Setting(L"fundo_dinamico", L"");
+    if (dyn.empty()) return;
+
+    if (dyn.rfind(L"solar:", 0) == 0) {
+        std::wstring schedPath = dyn.substr(6);
+        if (schedPath.empty()) return;
+
+        struct SolarEntry { double a = 0, z = 0, t = 0; int idx = 0; };
+        static std::wstring cachedPath;
+        static bool cachedIsH24 = false;
+        static std::vector<SolarEntry> cachedEntries;
+        static ULONGLONG lastEval = 0;
+
+        std::wstring curTag = shell::Setting(L"fundo_dyn_tema", L"");
+        ULONGLONG now = GetTickCount64();
+        bool force = (schedPath != cachedPath) || curTag.empty();
+        if (!force && lastEval && (now - lastEval < 60000ULL)) return;
+        lastEval = now;
+
+        if (schedPath != cachedPath) {
+            cachedPath = schedPath;
+            cachedIsH24 = false;
+            cachedEntries.clear();
+            FILE* fp = nullptr;
+            if (_wfopen_s(&fp, schedPath.c_str(), L"rt") == 0 && fp) {
+                char line[256];
+                while (fgets(line, sizeof(line), fp)) {
+                    const char* p = line;
+                    if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
+                    if (strncmp(p, "type=h24", 8) == 0) cachedIsH24 = true;
+                    else if (p[0] == 's' && p[1] == ' ') {
+                        SolarEntry e{};
+                        if (sscanf_s(p + 2, "%lf %lf %d", &e.a, &e.z, &e.idx) == 3) cachedEntries.push_back(e);
+                    } else if (p[0] == 't' && p[1] == ' ') {
+                        SolarEntry e{};
+                        if (sscanf_s(p + 2, "%lf %d", &e.t, &e.idx) == 2) cachedEntries.push_back(e);
+                    }
+                }
+                fclose(fp);
+            }
+        }
+        if (cachedEntries.empty()) return;
+
+        std::wstring framesDir = schedPath;
+        if (auto sl = framesDir.find_last_of(L"\\/"); sl != std::wstring::npos) framesDir.resize(sl);
+
+        // If we already applied a frame from this schedule and the user manually switched to an unrelated wallpaper, stop tracking.
+        if (curTag.rfind(L"frame_", 0) == 0) {
+            wchar_t curW[MAX_PATH]{};
+            SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, curW, 0);
+            if (curW[0] && _wcsnicmp(curW, framesDir.c_str(), framesDir.size()) != 0) {
+                shell::SetSetting(L"fundo_dinamico", L"");
+                cachedPath.clear();
+                return;
+            }
+        }
+
+        int bestIdx = cachedEntries[0].idx;
+        double altDeg = 0.0, azDeg = 0.0;
+        if (cachedIsH24) {
+            SYSTEMTIME lt{}; GetLocalTime(&lt);
+            double frac = (lt.wHour * 3600.0 + lt.wMinute * 60.0 + lt.wSecond) / 86400.0;
+            double bestT = -1.0, maxT = -1.0; int maxIdx = bestIdx;
+            for (const auto& e : cachedEntries) {
+                if (e.t > maxT) { maxT = e.t; maxIdx = e.idx; }
+                if (e.t <= frac && e.t > bestT) { bestT = e.t; bestIdx = e.idx; }
+            }
+            if (bestT < 0.0) bestIdx = maxIdx;
+        } else {
+            double lat = 30.0444, lon = 31.2357;
+            GetUserLatLon(lat, lon);
+            SYSTEMTIME utc{}; GetSystemTime(&utc);
+            SolarAltAz(lat, lon, utc, altDeg, azDeg);
+            constexpr double kDeg = 3.14159265358979323846 / 180.0;
+            double a1 = altDeg * kDeg, z1 = azDeg * kDeg;
+            double bestDot = -2.0;
+            for (const auto& e : cachedEntries) {
+                double a2 = e.a * kDeg, z2 = e.z * kDeg;
+                double dot = sin(a1) * sin(a2) + cos(a1) * cos(a2) * cos(z1 - z2);
+                if (dot > bestDot) { bestDot = dot; bestIdx = e.idx; }
+            }
+        }
+
+        wchar_t tagBuf[32]; swprintf_s(tagBuf, L"frame_%02d", bestIdx);
+        if (curTag == tagBuf) return;
+        std::wstring target = framesDir + L"\\" + tagBuf + L".jpg";
+        if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+        shell::SetSetting(L"fundo_dyn_tema", tagBuf);
+        SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (void*)target.c_str(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+        mesa::WallpaperNow(target);
+        if (cachedIsH24) Log(L"fundo dinamico (24h): %ls (%ls)", tagBuf, target.c_str());
+        else Log(L"fundo solar: alt=%.1f az=%.1f -> %ls (%ls)", altDeg, azDeg, tagBuf, target.c_str());
+        return;
+    }
+
     size_t bar = dyn.find(L'|');
     if (bar == std::wstring::npos || bar == 0 || bar + 1 >= dyn.size()) return;
     std::wstring lightP = dyn.substr(0, bar), darkP = dyn.substr(bar + 1);
