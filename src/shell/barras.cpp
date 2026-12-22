@@ -915,8 +915,10 @@ void LerCor(Info& in) {
         // usuário de 12/11/2026).
         float sc = Sc(in.alvo);
         int w = in.r.right - in.r.left;
-        int fim = (int)std::lround(PATCH_L * sc) + (w - (int)std::lround(in.direita * sc) - (int)std::lround(in.corte * sc));
-        f = { in.r.left + fim - 3, in.r.top + (int)std::lround(5 * sc) };
+        int fim = (in.miniDst.right > in.miniDst.left + 8)
+            ? in.miniDst.right
+            : ((int)std::lround(PATCH_L * sc) + (w - (int)std::lround(in.direita * sc) - (int)std::lround(in.corte * sc)));
+        f = { in.r.left + fim - std::max(4, (int)std::lround(6 * sc)), in.r.top + (int)std::lround(5 * sc) };
     }
     HWND at = WindowFromPoint(f);
     if (!at || (desloc ? at != in.faixa : (at != in.faixa && GetAncestor(at, GA_ROOT) != in.alvo))) return;
