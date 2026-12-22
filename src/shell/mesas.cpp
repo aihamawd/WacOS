@@ -843,17 +843,21 @@ bool KnownUnregisteredInputSurface(HWND h,HRESULT hr){
  return spacevacancy::KnownInputSurface(hr,cloak,cls,path,windows);
 }
 bool EmptyDesk(Access& a,const GUID& desk){
- // Only remove a desktop created by this session, never if any foreign top-level window is registered on it.
+ // Only remove a desktop created by this session, never if another real visible app window is on it.
+ // Ignore hidden/helper/IME/tool/owned windows and elevated windows (FAILED hr) — RemoveDesktop migrates any strays to fallback.
  if(!a.pub)return false;
  struct Check{IVirtualDesktopManager* pub;GUID id;bool occupied;};Check c{a.pub,desk,false};
  EnumWindows([](HWND h,LPARAM l)->BOOL{auto& c=*reinterpret_cast<Check*>(l);if(shell::Nossa(h)||apps::IsShellWindow(h))return TRUE;
+  if(!IsWindowVisible(h)&&!IsIconic(h))return TRUE;
+  if(GetWindow(h,GW_OWNER))return TRUE;
+  LONG_PTR ex=GetWindowLongPtrW(h,GWL_EXSTYLE);
+  if(ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE))return TRUE;
+  DWORD pid=0;GetWindowThreadProcessId(h,&pid);
+  if(pid==GetCurrentProcessId())return TRUE;
   GUID id{};auto hr=c.pub->GetWindowDesktopId(h,&id);
-  bool registered=SUCCEEDED(hr)&&IsEqualGUID(id,c.id);
-  bool unknown=FAILED(hr)&&IsWindowVisible(h)&&!GetWindow(h,GW_OWNER)&&GetWindowTextLengthW(h)>0&&
-       !(GetWindowLongPtrW(h,GWL_EXSTYLE)&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE));
-  if(registered||(unknown&&!KnownUnregisteredInputSurface(h,hr))){
+  if(SUCCEEDED(hr)&&IsEqualGUID(id,c.id)){
    wchar_t cls[80]{};GetClassNameW(h,cls,80);
-   Log(L"spaces: vacancy blocker class=%ls hr=0x%08X registered=%d",cls,(unsigned)hr,registered);
+   Log(L"spaces: vacancy blocker class=%ls hr=0x%08X registered=1",cls,(unsigned)hr);
    c.occupied=true;return FALSE;
   }return TRUE;},(LPARAM)&c);
  return !c.occupied;
@@ -1245,7 +1249,7 @@ void CleanupSpaces(){
   Log(L"spaces: removed empty managed Space id=%ls countBefore=%zu countAfter=%u countHr=0x%08X",id,d.size(),count,(unsigned)countHr);
   cleanup.erase(cleanup.begin());
  }
- else defer();
+ else { Log(L"spaces: RemoveGuarded failed hr=0x%08X", (unsigned)hr); defer(); }
  Free(m,d);
 }
 bool ShellSurface(HWND h){
