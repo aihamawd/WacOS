@@ -919,7 +919,7 @@ void LerCor(Info& in) {
         f = { in.r.left + fim - 3, in.r.top + (int)std::lround(5 * sc) };
     }
     HWND at = WindowFromPoint(f);
-    if (!at || (desloc ? at != in.faixa : GetAncestor(at, GA_ROOT) != in.alvo)) return;
+    if (!at || (desloc ? at != in.faixa : (at != in.faixa && GetAncestor(at, GA_ROOT) != in.alvo))) return;
     HDC dc = GetDC(nullptr);
     COLORREF c = GetPixel(dc, f.x, f.y);
     ReleaseDC(nullptr, dc);
