@@ -51,15 +51,20 @@ This fork stays on the lean **native C++20 codebase** (Win32, Direct2D, Direct3D
 
 ---
 
-### 2. Menu Bar Plugin Kit, Dynamic Island, Control Center & Liquid Glass
+### 2. Menu Bar Plugin Kit, Control Center, Dynamic Island & Liquid Glass Engine
 - **Menu Bar Plugin & Widget Creation Kit (`src/shell/barplugins.h`):**
   - Declarative **Menu Bar Data Extensions v1** framework (`%APPDATA%\Shell\barplugins\`) letting any external provider publish live **single-line or dual-line stacked** menu bar items with custom min-width, interactive **dropdown popover menus** (grouped rows, checkmarks, values, and action triggers), and automatic live reload — without loading untrusted DLLs into the shell.
   - Powers custom menu bar widgets including **Prayer Times**, **Codex usage**, and **live CPU / GPU / RAM / SSD / Network telemetry**.
-- **Apple-Style Smart Menu Bar Contrast (`mesa.cpp`, `menubar.cpp`):**
-  - Weights the actual left/right menu bar item zones **3×** higher than empty center sky, keeps mixed dark+light wallpapers (`>32%` dark pixels) in white mode, applies Apple-style `0.64 / 0.74` hysteresis, and renders crisp **per-glyph and per-SF-Symbol drop shadows** (`rgba(0,0,0,0.45)`) when white text/icons overlap bright clouds or sky.
+- **Apple-Style Smart Menu Bar Color, Contrast & Tahoe Mode (`mesa.cpp`, `menubar.cpp`):**
+  - True backgroundless macOS Tahoe menu bar mode with crisp Aqua/DarkAqua ink (`90%` white / `85%` black — eliminating muddy saturated wallpaper tint), weighted **3×** on the left/right item zones, mixed dark+light wallpaper detection (`>32%` dark pixels stays white), `0.64 / 0.74` hysteresis, non-blur **per-glyph & per-SF-Symbol drop shadows** (`rgba(0,0,0,0.45)`), and stable Electron tray icon naming (`Discord.exe → Discord`).
+- **Control Center Overhaul (`central.cpp`, `som.cpp`):**
+  - **Real-Glass Water-Sheet Backdrop (`DrawVeil`):** Live unblurred screen capture with thin water-sheet optical distortion + low-radius `2.6 px` blur — completely replacing DWM `HostBackdropBrush`'s smoky 30px acrylic fog.
+  - **Corrected Glyphs & Readable-Interior Ink:** Ignores the strongly refracted perimeter when choosing glyph and label ink so Control Center SF Symbols and text remain sharp over any wallpaper or window.
+  - **Floating Modular Tahoe Grid & Edit Controls (`cc_layout`):** Independent floating glass pieces (`1×1` circles, `2×1` capsules, `2×2` Now Playing, `4×1` Display/Sound sliders) with **"Edit Controls"** drag-to-reorder, live gap preview, and gallery picker.
+  - **Velocity-Stretching Liquid Glass Sliders:** Display & Sound slider knobs (`20×16 → 25×20`) morph into magnifying glass lenses when dragged and stretch dynamically with drag velocity, alongside Core Audio output switching and per-app volume in the Sound menu (`som.cpp`).
+- **Liquid Glass Compositor (`backdrop.cpp`, `vidro_wuc.h`, `context_menu.cpp`, `glass-readiness-local.h`, `menu-backdrop-local.h`, `tahoe-banner-material-local.h`, `dock-specular-local.h`):**
+  - Custom **Windows.UI.Composition** arbitrary-radius antialiased glass cutouts (bypassing DWM's fixed 8px acrylic corners), unified Gaussian blur + vibrance saturation, Clear (`Nítido`) vs. Tinted (`Tingido`) modes, per-module glass cutouts for Control Center & Notification Center, calibrated Dock specular rims, native macOS-styled Windows shell context menus, and **macOS Tahoe cursor pack with shadow** (`cursor/MacOS Tahoe Cursor (With Shadow)`).
 - **MacBook Notch & Dynamic Island (`ilha.cpp`):** Supports **Notch** (concave MacBook ears), **Dynamic Island pill**, and **Notification-only** modes with album-art-colored audio visualizer bars, running timers, volume/brightness/Caps Lock/battery HUDs, and macOS green/orange camera & microphone privacy dots.
-- **Tuned Liquid Glass Engine (`central.cpp`, `context_menu.cpp`, `backdrop.cpp`, `glass-readiness-local.h`, `menu-backdrop-local.h`, `tahoe-banner-material-local.h`, `dock-specular-local.h`):**
-  - Clear-water refraction behind Control Center and native macOS-styled Windows shell context menus, calibrated Dock specular rim highlights, adaptive Dock running-dot & separator contrast, traffic-light Liquid Glass specular, and **macOS Tahoe cursor pack with shadow** (`cursor/MacOS Tahoe Cursor (With Shadow)`).
 - **Localization & Media (`bidi-local.h`, `fonte_cjk.h`, `media-art-local.h`):**
   - Proper **Arabic / RTL bidirectional text shaping** (`FirstStrong` Unicode direction classification applied to DirectWrite layouts), CJK font fallback, and bounded album-art retry pipeline for media tracks whose metadata arrives ahead of cover art.
 
@@ -78,8 +83,10 @@ This fork stays on the lean **native C++20 codebase** (Win32, Direct2D, Direct3D
 
 ---
 
-### 4. Mission Control, Fullscreen Split View & Spaces
+### 4. Mission Control, Stage Manager, Fullscreen Split View & Spaces
 - **Tahoe Mission Control Layout (`missioncontrol.cpp`, `tahoe-layout-local.h`):** Non-overlapping window packing algorithm with dynamic gutter compression at high window counts, DirectComposition GPU spring open/close animations, desktop strip thumbnails, hover close `✕`, and live desktop renaming.
+- **Stage Manager (`palco.cpp`):** Native C++ Stage Manager (`organizador=1`) with left-edge live-thumbnail strip grouped by app, perspective-receding card geometry, `SWP_NOREDRAW` flicker-free off-screen staging that preserves monitor DPI, non-blocking UI thread restoration, owned-dialog group travel, and automatic window recovery on exit.
+- **DirectComposition Reveal Desktop, Edge Snapping & App Switcher (`revelar.cpp`, `encaixe.cpp`, `seletor.cpp`):** GPU-composited Reveal Desktop pushing even maximized windows smoothly to screen edges with spring physics, macOS Sequoia translucent edge/quarter window snapping, and instant `Alt+Tab` App Switcher (quick-tap switch, `Q` quit, `H` hide).
 - **Fullscreen Split View (`split-picker-local.h`, `split-policy-local.h`, `verde.cpp`):**
   - Hovering the **green traffic-light button** (`400 ms`) opens the native macOS tiling/Split View menu (`ShellMenuVerde`).
   - Pair any two windows side-by-side into a dedicated Fullscreen Split Space with automatic state recovery (`RestoreOriginal` / `MoveOriginal`) if either window closes or moves away.
