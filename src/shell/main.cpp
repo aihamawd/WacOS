@@ -1397,6 +1397,20 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == ampPronto && ampPronto) { ampliar::Shown((HWND)w); return 0; }
     static UINT menuVerde = RegisterWindowMessageW(L"ShellMenuVerde");  // ponteiro parado no botão verde (DLL ou app nosso)
     if (m == menuVerde && menuVerde) { verde::Show((HWND)w, POINT{ (short)LOWORD(l), (short)HIWORD(l) }); return 0; }
+    static UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    if (m == taskbarCreated && taskbarCreated) {
+        RegisterShellHookWindow(g_msg);
+        HideTaskbars();
+        SecondaryTaskbarsOff();
+        shell::ApplyWorkArea();
+        mesas::PinShell();
+        menubar::Displays();
+        menubar::Update();
+        dock::ReloadSettings();
+        Changed();
+        Log(L"startup: TaskbarCreated received; re-synced shell hook, work area, Spaces pins, and bars");
+        return 0;
+    }
     static UINT jAbrir = RegisterWindowMessageW(L"ShellJanelaAbrir");    // WacOSWindow.dll: janela nova, escondida e pintada
     if (m == jAbrir && jAbrir) { abrir::Open((HWND)w, (HWND)l); return 0; }
     static UINT jFechar = RegisterWindowMessageW(L"ShellJanelaFechar");  // WacOSWindow.dll: a janela vai sumir agora
@@ -1531,6 +1545,18 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 FindClose(fh);
             }
             if (!desk.empty()) ctxmenu::WarmupAsync(desk, file);
+        }
+        if (w == 12) {  // post-login settle re-sync: fixes first-login races with Explorer/DWM/ImmersiveShell
+            KillTimer(g_msg, 12);
+            RegisterShellHookWindow(g_msg);
+            HideTaskbars();
+            SecondaryTaskbarsOff();
+            shell::ApplyWorkArea();
+            mesas::PinShell();
+            tray::Keepalive();
+            menubar::Update();
+            Changed();
+            Log(L"startup: post-login settle re-sync completed");
         }
         return 0;
     case WM_HOTKEY:
@@ -1669,11 +1695,11 @@ static void WaitForExplorerGraphics(){
         HWND desk=GetShellWindow();DWORD pid=0;GetWindowThreadProcessId(desk,&pid);
         HWND tray=FindWindowW(L"Shell_TrayWnd",nullptr);DWORD tp=0;GetWindowThreadProcessId(tray,&tp);
         BOOL comp=FALSE;MONITORINFO mi{sizeof(mi)};
-        bool ready=desk&&pid&&pid==tp&&age(pid)>=30&&SUCCEEDED(DwmIsCompositionEnabled(&comp))&&comp&&
+        bool ready=desk&&pid&&pid==tp&&age(pid)>=8&&SUCCEEDED(DwmIsCompositionEnabled(&comp))&&comp&&
           GetMonitorInfoW(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY),&mi)&&mi.rcMonitor.right>mi.rcMonitor.left;
         if(ready&&pid==previous&&EqualRect(&prev,&mi.rcMonitor))++stable;else stable=0;
         previous=pid;prev=mi.rcMonitor;
-        if(stable>=2){Log(L"startup: Explorer and display stable after %llu ms",GetTickCount64()-start);return;}
+        if(stable>=3){Log(L"startup: Explorer and display stable after %llu ms",GetTickCount64()-start);return;}
         Sleep(500);
     }
     Log(L"startup: readiness timeout; starting with bounded fallback");
@@ -1821,6 +1847,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     SetTimer(g_msg, 1, 1000, nullptr);
     SetTimer(g_msg, 2, 200, nullptr);
     SetTimer(g_msg, 9, 3000, nullptr);  // pré-carregar o menu de contexto (depois que o Shell já apareceu)
+    SetTimer(g_msg, 12, 8000, nullptr); // post-login settle re-sync
     Log(L"pronto: %zu apps no Dock", apps::list.size());
     boot::Done();
     mesa::RunStartupApps();  // só quando o Shell é o shell do Windows (o Explorador não abre no login)
