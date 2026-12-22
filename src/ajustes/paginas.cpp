@@ -3042,7 +3042,7 @@ Page Fundo() {
         std::vector<Item> rest;
         for (auto* v : VERS) {
             auto files = list(macDir + L"\\" + v);
-            for (size_t k = 0; k < files.size(); k++) (k == 0 ? dyn.items : rest).push_back({ files[k], v });
+            for (size_t k = 0; k < files.size(); k++) (k == 0 ? dyn.items : rest).push_back({ files[k], k == 0 ? std::wstring(v) : stem(files[k]) });
         }
         for (auto& f : list(macDir + L"\\Dynamic")) {
             auto name = stem(f);
@@ -3235,6 +3235,67 @@ Page Fundo() {
                 auto h = ShellExecuteW(Window(), L"open", exe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
                 if ((INT_PTR)h <= 32) MessageBoxW(Window(), L"Could not start Apple wallpaper importer.", L"WacOS", MB_OK|MB_ICONWARNING);
                 return;
+            }
+            // Resolve Apple DesktopPicture full-res wallpaper (Dynamic / Pictures / Sonoma) so 480px previews are never applied directly
+            if (!it.path.empty() && it.path[0] != L'*') {
+                wchar_t user[MAX_PATH]{}, sysdir[MAX_PATH]{};
+                if (GetEnvironmentVariableW(L"USERPROFILE", user, MAX_PATH) && GetSystemDirectoryW(sysdir, MAX_PATH)) {
+                    std::wstring catRoot = std::wstring(user) + L"\\Pictures\\Wallpapers macOS\\Catalog";
+                    std::wstring tsvPath = catRoot + L"\\desktop-pictures.tsv";
+                    std::wstring impScript = catRoot + L"\\Import-AppleDesktopPicture.ps1";
+                    std::wstring matchedName;
+                    FILE* fp = nullptr;
+                    if (_wfopen_s(&fp, tsvPath.c_str(), L"rt, ccs=UTF-8") == 0 && fp) {
+                        wchar_t line[1024];
+                        std::wstring candLabel = it.label;
+                        std::wstring candStem = it.path;
+                        if (auto sl = candStem.find_last_of(L"\\/"); sl != std::wstring::npos) candStem = candStem.substr(sl + 1);
+                        if (auto dt = candStem.find_last_of(L'.'); dt != std::wstring::npos) candStem = candStem.substr(0, dt);
+                        while (fgetws(line, 1024, fp)) {
+                            std::wstring row(line);
+                            if (!row.empty() && row[0] == 0xFEFF) row.erase(0, 1);
+                            auto tab = row.find(L'\t');
+                            if (tab == std::wstring::npos) continue;
+                            std::wstring nm = row.substr(0, tab);
+                            if (!_wcsicmp(nm.c_str(), candLabel.c_str()) || !_wcsicmp(nm.c_str(), candStem.c_str())) {
+                                matchedName = nm;
+                                break;
+                            }
+                        }
+                        fclose(fp);
+                    }
+                    if (!matchedName.empty()) {
+                        std::wstring fullDir = (GetFileAttributesW(L"F:\\") != INVALID_FILE_ATTRIBUTES)
+                            ? L"F:\\WacOS-Wallpapers\\Stills-Full"
+                            : (std::wstring(user) + L"\\Pictures\\Wallpapers macOS\\Stills-Full");
+                        std::wstring lightFull = fullDir + L"\\" + matchedName + L".jpg";
+                        std::wstring darkFull  = fullDir + L"\\" + matchedName + L" Dark.jpg";
+                        WIN32_FILE_ATTRIBUTE_DATA fad{};
+                        bool hasFull = GetFileAttributesExW(lightFull.c_str(), GetFileExInfoStandard, &fad) && fad.nFileSizeLow > 100000;
+                        if (hasFull) {
+                            bool hasDark = GetFileAttributesW(darkFull.c_str()) != INVALID_FILE_ATTRIBUTES;
+                            DWORD claro = 1, cb = sizeof(claro);
+                            RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &claro, &cb);
+                            if (hasDark) {
+                                sys::SetWallpaper(claro ? lightFull : darkFull);
+                                SetSetting(L"fundo_dinamico", lightFull + L"|" + darkFull);
+                                SetSetting(L"fundo_dyn_tema", claro ? L"1" : L"0");
+                            } else {
+                                SetSetting(L"fundo_dinamico", L"");
+                                sys::SetWallpaper(lightFull);
+                            }
+                            Rebuild();
+                            return;
+                        }
+                        if (GetFileAttributesW(impScript.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                            std::wstring exe = std::wstring(sysdir) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+                            std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + impScript + L"\" -Name \"" + matchedName + L"\"";
+                            auto h = ShellExecuteW(Window(), L"open", exe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
+                            if ((INT_PTR)h <= 32) MessageBoxW(Window(), L"Could not start Apple wallpaper downloader.", L"WacOS", MB_OK | MB_ICONWARNING);
+                            return;
+                        }
+                    }
+                }
             }
             if (!it.dark.empty()) {
                 DWORD claro = 1, cb = sizeof(claro);
