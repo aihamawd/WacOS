@@ -59,7 +59,7 @@ struct Info {
     COLORREF lida = CLR_INVALID;    // última leitura (só vale lida duas vezes igual)
     DWORD corAte = 0;               // modo deslocado: a cor está mudando (o programa escurecendo a janela): relê a cada quadro até aqui
     COLORREF bordaE = CLR_INVALID, bordaD = CLR_INVALID;  // cor do fio de 1 px da borda da janela (lida logo abaixo da faixa)
-    bool ativa = false, hover = false, zoom = false, fsSpace = false, sujo = true;
+    bool ativa = false, hover = false, zoom = false, fsSpace = false, sujo = true, verdeTimer = false;
     bool leo=false;
     ggframe::Theme theme=ggframe::Theme::Sequoia;
     bool propria = false;           // o programa desenha a barra dele
@@ -906,28 +906,44 @@ void Ordem(Info& in) {
 // Lê a cor da barra do Windows pelo furo (só quando nada está na frente daquele ponto)
 void LerCor(Info& in) {
     if (!IsWindowVisible(in.faixa)) return;
-    POINT f = Furo(in);
     bool desloc = in.propria && in.acima;
+    COLORREF c = CLR_INVALID;
     if (desloc) {
-        // Modo deslocado: a cor vem da própria cópia ao vivo, nos últimos px dela (a barra do programa logo à
-        // esquerda dos botões do Windows). Pelo furo lia-se a área dos botões, que o programa NÃO escurece quando
-        // abre um diálogo por cima da janela: as pontas da faixa ficavam claras com o resto escuro (vídeo do
-        // usuário de 12/11/2026).
+        // Sample 3 points along the top edge (y+3) strictly inside the live DWM thumbnail
+        // and take the median-luminance pixel so a single tab border or white icon can't turn the bar white.
         float sc = Sc(in.alvo);
         int w = in.r.right - in.r.left;
-        int fim = (in.miniDst.right > in.miniDst.left + 8)
+        int lx = (in.miniDst.right > in.miniDst.left + 16) ? in.miniDst.left : (int)std::lround(PATCH_L * sc);
+        int rx = (in.miniDst.right > in.miniDst.left + 16)
             ? in.miniDst.right
             : ((int)std::lround(PATCH_L * sc) + (w - (int)std::lround(in.direita * sc) - (int)std::lround(in.corte * sc)));
-        f = { in.r.left + fim - std::max(4, (int)std::lround(6 * sc)), in.r.top + (int)std::lround(5 * sc) };
+        int pad = std::max(4, (int)std::lround(6 * sc));
+        int sy = in.r.top + std::max(2, (int)std::lround(3 * sc));
+        int xs[3] = { in.r.left + lx + pad, in.r.left + (lx + rx) / 2, in.r.left + rx - pad };
+        COLORREF sam[3]; int ns = 0;
+        HDC dc = GetDC(nullptr);
+        for (int i = 0; i < 3; i++) {
+            POINT pt{ xs[i], sy };
+            if (WindowFromPoint(pt) != in.faixa) continue;
+            COLORREF px = GetPixel(dc, pt.x, pt.y);
+            if (px != CLR_INVALID) sam[ns++] = px;
+        }
+        ReleaseDC(nullptr, dc);
+        if (!ns) return;
+        auto luma = [](COLORREF k) { return GetRValue(k) * 299 + GetGValue(k) * 587 + GetBValue(k) * 114; };
+        std::sort(sam, sam + ns, [&](COLORREF a, COLORREF b) { return luma(a) < luma(b); });
+        c = sam[ns / 2];
+    } else {
+        POINT f = Furo(in);
+        HWND at = WindowFromPoint(f);
+        if (!at || (at != in.faixa && GetAncestor(at, GA_ROOT) != in.alvo)) return;
+        HDC dc = GetDC(nullptr);
+        c = GetPixel(dc, f.x, f.y);
+        ReleaseDC(nullptr, dc);
+        if (c == CLR_INVALID) return;
     }
-    HWND at = WindowFromPoint(f);
-    if (!at || (desloc ? at != in.faixa : (at != in.faixa && GetAncestor(at, GA_ROOT) != in.alvo))) return;
-    HDC dc = GetDC(nullptr);
-    COLORREF c = GetPixel(dc, f.x, f.y);
-    ReleaseDC(nullptr, dc);
-    if (c == CLR_INVALID) return;
     if (desloc) { if (c != in.cor) { in.cor = c; in.sujo = true; in.corAte = GetTickCount() + 700; } }
-    else if (c == in.lida && c != in.cor) { in.cor = c; in.sujo = true; }
+    else if ((in.cor == CLR_INVALID || c == in.lida) && c != in.cor) { in.cor = c; in.sujo = true; }
     in.lida = c;
     // o fio da borda: a coluna de 1 px de cada lado, 3 px abaixo da faixa (ali a janela está à mostra)
     if (!in.zoom) {
@@ -1236,6 +1252,9 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         { POINT t; if (!(w & (MK_LBUTTON | MK_RBUTTON)) && !g_salto.faixa && PontoReal(in, p, t)) Repassar(in, WM_MOUSEMOVE, w & (MK_SHIFT | MK_CONTROL), t); }
         bool hv = SobreBotoes(in, p);
         if (hv != in.hover) { in.hover = hv; Pintar(in); }
+        bool onGreen = (BotaoEm(in, p) == 2) && in.press < 0 && (in.fsSpace || (in.estilo & WS_MAXIMIZEBOX));
+        if (onGreen && !in.verdeTimer) { SetTimer(h, 9, 400, nullptr); in.verdeTimer = true; }
+        else if (!onGreen && in.verdeTimer) { KillTimer(h, 9); in.verdeTimer = false; }
         TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, h, 0 };
         TrackMouseEvent(&t);
         return 0;
@@ -1249,11 +1268,13 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_arr.modo) { g_arr = Arrasto{}; Atualizar(alvo); }
         return 0;
     case WM_MOUSELEAVE:
+        if (in.verdeTimer) { KillTimer(h, 9); in.verdeTimer = false; }
         if (in.propria && in.acima && !g_aba.alvo) PostMessageW(alvo, WM_MOUSELEAVE, 0, 0);
         if (in.hover || in.press >= 0) { in.hover = false; if (GetCapture() != h) in.press = -1; Pintar(in); }
         return 0;
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK: {
+        if (in.verdeTimer) { KillTimer(h, 9); in.verdeTimer = false; }
         int k = BotaoEm(in, p);
         if (k >= 0) { in.press = k; SetCapture(h); Pintar(in); return 0; }
         if (SobreBotoes(in, p)) return 0;
@@ -1286,7 +1307,23 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetCapture(h);
         return 0;
     }
-    case WM_TIMER: if (w == 7) FimDoSalto(h); else if (w == 8) LevarMenuDaSeta(h); return 0;
+    case WM_TIMER:
+        if (w == 7) FimDoSalto(h);
+        else if (w == 8) LevarMenuDaSeta(h);
+        else if (w == 9) {
+            KillTimer(h, 9); in.verdeTimer = false;
+            POINT cp{}; GetCursorPos(&cp);
+            POINT lp{ cp.x - in.r.left, cp.y - in.r.top };
+            if (in.press < 0 && BotaoEm(in, lp) == 2 && (in.fsSpace || (in.estilo & WS_MAXIMIZEBOX))) {
+                auto geom = ggframe::Get(in.theme, false, false, false, in.propria);
+                float sc = Sc(alvo);
+                POINT pt{ in.r.left + (LONG)std::lround(ggframe::Center(geom, 2) * sc), in.r.bottom };
+                static UINT menuVerde = RegisterWindowMessageW(L"ShellMenuVerde");
+                HWND msg = FindWindowExW(nullptr, nullptr, L"ShellMensagens", nullptr);
+                if (msg && menuVerde) PostMessageW(msg, menuVerde, (WPARAM)alvo, MAKELPARAM(pt.x, pt.y));
+            }
+        }
+        return 0;
     case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_RBUTTONDOWN: {
         POINT t;
         if (m == WM_RBUTTONDOWN) return 0;  // o botão direito também vai ao soltar, como clique de verdade
