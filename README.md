@@ -149,7 +149,18 @@ This fork stays on the lean **native C++20 codebase** (Win32, Direct2D, Direct3D
   - **Cloud Files Integration (`comum/nuvem.h`):** Full `cldflt.sys` (`IO_REPARSE_TAG_CLOUD`) support for **OneDrive Personal, OneDrive for Business / multi-account, iCloud Drive, and Dropbox** across Spotlight indexing, file watchers, search, and Finder "Get Info".
 - **Hackintosh-Style About This Mac (`sobre.cpp`):** Displays real Mac hardware artwork with live PC CPU, DXGI hardware GPU detection (skipping virtual/RDP adapters), RAM, Startup Disk, deterministic Serial Number, and macOS version string.
 - **Native Installed Apps Manager (`src/shell/installed_apps.cpp`, `installed_apps_text.h`):** Built-in macOS-style app list & uninstaller window with Explorer reveal and app removal.
-- **WacOS System Settings (`src/ajustes/`):** Complete categorized macOS wallpaper & Shuffle Aerial previews, instant cached Solar/Dynamic activation, Widget Extensions importer, fixed dark-mode sidebar icons, and full English translations for all custom sections.
+- **WacOS System Settings & UI Polish (`src/ajustes/` — `paginas.cpp` 3,956 lines, `main.cpp` 2,674 lines, `sistema.cpp` 783 lines):**
+  - **4 Native Theme Architectures:**
+    - **macOS Tahoe (26):** Floating Liquid Glass sidebar, translucent floating search capsule over scrolling list with blurred top scroll edge, content scrolling underneath Back/Forward & title with blurred edge, `24 pt` pill capsule buttons, and sidebar icons dynamically matching **Appearance → Icon & Widget Style** (Default / Dark / Clear / Tinted).
+    - **macOS 27 Golden Gate:** Full-bleed solid sidebar column and dedicated Golden Gate Appearance page (`AparenciaGolden`).
+    - **macOS Sequoia:** Clean modern Settings layout.
+    - **Mac OS X Leopard (10.5) System Preferences:** Authentic unified brushed-metal toolbar, sidebar-less icon grid view, and blue-gel Aqua controls (`AparenciaLeopard`).
+  - **Deep Fine-Tuning & Dedicated Pages:**
+    - **Appearance → Transparency & Effects (`TransparenciaEfeitos`):** Fine-grained Liquid Glass Clear/Tinted tuning, refraction, specular rims, menu bar background toggle, and icon/widget style controls.
+    - **Wallpaper & Lock Screen Clock Studio (`Fundo`, `AparenciaRelogio`):** Interactive Lock Screen clock customizer (all 6 `ADTNumeric.ttc` fonts, live optical weight slider synced to `AuthUX.dll`, Lock Screen / Both / Never visibility), categorized 6K Apple Wallpapers & Shuffle Aerial previews, instant cached Solar/Dynamic activation, and macOS color swatches.
+    - **Customize Dock & Customize Desktop (`PersonalizarDock`, `PersonalizarMesa`):** Fine-grained Dock opacity, glass tint, icon sizing, magnification, spacing, recents, folders, and desktop grid/label controls.
+    - **Widget Extensions (`WidgetExtensions`):** Built-in `.wex` Widget SDK manager and importer.
+    - **Dedicated Sub-Pages:** **Dynamic Island** (`IlhaDinamica`), **Control Center & Menu Bar** (`CentralControle`), **Desktop & Dock → Animations & System** (Animation Speed % `50%–200%`, Reduce Motion, GPU Genie, Stage Manager, Rounded Screen Corners, Hide Windows UI, Mac Crash Alerts), **Apple Intelligence & Siri** (Gemini / Groq / OpenAI / local Ollama + custom instructions), **Displays** (real background-thread **DDC/CI hardware monitor brightness**), **Mouse Shortcuts**, **Storage breakdown**, **Login Items**, **Wi-Fi password modal sheets**, **Experimental** sandbox page, **WSM Integration**, and full English / Portuguese / Arabic localization.
 - **New Native C++ Apps & Live Sync:** **`WacOSMaps`** (Direct2D OpenStreetMap viewer with smooth pan/zoom & dark tint), **`WacOSPhotoBooth`** (Media Foundation live webcam with 3-2-1 countdown, flash, and PNG capture), **`WacOSArchiveUtility`**, **`WacOSAppStore`**, and **Google Calendar Live Sync** (`Ctrl+G` in `WacOSCalendar` with a Google Calendar Secret iCal `.ics` URL).
 
 ---
