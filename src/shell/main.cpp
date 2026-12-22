@@ -1250,6 +1250,32 @@ static void AutoAppearance() {
     std::thread([] { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet", SMTO_ABORTIFHUNG, 200, nullptr); }).detach();
 }
 
+// Auto-switch dynamic Light/Dark wallpaper pair (fundo_dinamico=light|dark) whenever Windows theme changes.
+static void SyncDynamicWallpaper() {
+    std::wstring dyn = shell::Setting(L"fundo_dinamico", L"");
+    size_t bar = dyn.find(L'|');
+    if (bar == std::wstring::npos || bar == 0 || bar + 1 >= dyn.size()) return;
+    std::wstring lightP = dyn.substr(0, bar), darkP = dyn.substr(bar + 1);
+    DWORD claro = 1, cb = sizeof(claro);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &claro, &cb);
+    std::wstring wantTema = claro ? L"1" : L"0";
+    if (shell::Setting(L"fundo_dyn_tema", L"") == wantTema) return;
+    wchar_t curW[MAX_PATH]{};
+    SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, curW, 0);
+    // If user switched to a different wallpaper outside dynamic pair, stop tracking this pair.
+    if (curW[0] && _wcsicmp(curW, lightP.c_str()) != 0 && _wcsicmp(curW, darkP.c_str()) != 0) {
+        shell::SetSetting(L"fundo_dinamico", L"");
+        return;
+    }
+    const std::wstring& target = claro ? lightP : darkP;
+    if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    shell::SetSetting(L"fundo_dyn_tema", wantTema);
+    SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (void*)target.c_str(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    mesa::WallpaperNow(target);
+    Log(L"fundo dinamico: trocado para %ls (%ls)", claro ? L"claro" : L"escuro", target.c_str());
+}
+
 static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_NA_INTERFACE) { auto* p = (std::function<void()>*)l; if (p) { (*p)(); delete p; } return 0; }
     // Outro programa (o Explorador, com a barra do Windows escondida ou em ocultar automaticamente) devolveu a área de
@@ -1530,6 +1556,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if(GraphicsRecoveryDue()){PostMessageW(h,restart,0x47505552,0);return 0;}
             static int ticks;
             if (ticks++ % 60 == 0) AutoAppearance();
+            SyncDynamicWallpaper();
             Changed(); CheckFullscreen(); HideTaskbars(); shell::ApplyWorkArea(); if (shell::Setting(L"finder_reserva", L"1") == L"1") EnsureReserve(); EnsureScreenshot();
         }
         if (w == 2) {tray::Keepalive();mesas::Pulse();dock::DisplayPulse();dock::PreviewPulse();static bool verified=false;if(!verified&&wcsstr(GetCommandLineW(),L"--spaces-verify-local")){verified=true;mesas::Verify();}}
