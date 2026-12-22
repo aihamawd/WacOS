@@ -285,7 +285,7 @@ namespace
 			float my = h / 2;
 			if (dots == 0)
 			{
-				const wchar_t* hintIn = MacTxt(g.pin ? MT_DigitePin : MT_DigiteSenha);
+				const wchar_t* hintIn = MacTxt(MT_DigiteSenha);
 				float fs = 12.5f * d;
 				if (auto l = Layout(hintIn, L"SF Pro Text", fs, DWRITE_FONT_WEIGHT_REGULAR, 200 * d))
 				{
@@ -374,7 +374,7 @@ namespace
 				Text(dc, MacTxt(MT_EsqueciPin), L"SF Pro Text", 11 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200 * d, 14 * d, 0.8f, 400 * d);
 			else
 			{
-				const wchar_t* line1 = MacIdioma() == ML_en ? L"Your password is required to" : MacTxt(g.pin ? MT_DigitePin : MT_DigiteSenha);
+				const wchar_t* line1 = MacIdioma() == ML_en ? L"Your password is required to" : MacTxt(MT_DigiteSenha);
 				const wchar_t* line2 = MacIdioma() == ML_en ? L"log in" : L"";
 				Text(dc, line1, L"SF Pro Text", 10.5f * d, DWRITE_FONT_WEIGHT_MEDIUM, 200 * d, 11 * d, 0.90f, 400 * d);
 				if (*line2)
@@ -382,7 +382,7 @@ namespace
 			}
 		});
 		Draw(g.hintS, [&](ID2D1DeviceContext* dc) {
-			const wchar_t* h = MacTxt(g.pin ? MT_DigitePin : MT_DigiteSenha);
+			const wchar_t* h = MacTxt(MT_DigiteSenha);
 			Text(dc, h, L"SF Pro Text", 11 * d, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200 * d, 14 * d, 0.85f, 400 * d);
 		});
 	}
