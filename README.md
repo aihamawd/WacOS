@@ -90,8 +90,10 @@ This fork stays on the lean **native C++20 codebase** (Win32, Direct2D, Direct3D
 ### 5. Dock, Notification Center & Traffic-Light Titlebars
 - **Dock Physics, Space Tracking & Z-Order (`dock.cpp`, `dock-edge-local.h`, `dock-focus-envelope-local.h`, `dock-menu-policy-local.h`, `dock-recents-local.h`, `dock-space-local.h`, `app-order-local.h`):**
   - Non-linear edge-aware magnification (eliminating linear wobble/stutter), strict Dock-on-top z-order (including over focused apps on hover, except drag-to-Trash), `DWM_CLOAKED_SHELL` per-Space app visibility, recents section with drag-to-pin reordering, and clean Spotlight/Launchpad dock clearance.
-- **Notification Center (`notificacoes.cpp`, `tahoe-banner-material-local.h`):**
-  - macOS Tahoe-spec floating glass banners (`344 pt` width, `22 pt` corner radius, specular Liquid Glass border, `16 pt` menu bar & right-edge inset), per-app stacked notification cards with peek depth, expand/collapse ("Show less"), hover dismiss (`✕`) & Options, relative timestamps, live `UserNotificationListener` sync, and integrated Notification Center widgets (including custom `.wex` widgets).
+- **Notification Center & Interactive Floating Banners (`notificacoes.cpp`, `tahoe-banner-material-local.h`):**
+  - Replaces native Windows toasts (moved off-screen) with macOS Tahoe-spec floating Liquid Glass banners (`344 pt` width, `22 pt` corner radius, specular border, `16 pt` menu bar & right-edge inset).
+  - **Hover Controls & Options Dropdown Menu:** Hovering any floating banner or Notification Center card reveals the top-left dismiss **`✕`** button and an **`Options`** pill button that opens a native macOS dropdown menu with **Mute app banners for 1 hour**, **Mute app banners for 24 hours**, **Unmute app banners** (per-sender snooze while preserving Windows notification history), and **Windows Notification Settings…**.
+  - Per-app stacked notification cards with peek depth, expand/collapse ("Show less"), relative timestamps, live `UserNotificationListener` sync, built-in WacOS Reminders & Calendar alerts, and integrated Notification Center widgets (including custom `.wex` widgets).
 - **Unified Traffic-Light Titlebars (`barras.cpp`, `framegeometry-local.h`, `green-layout-local.h`):**
   - `CropX()` corner-arc clipping and multi-point `HTCAPTION` probing (fixing Electron/Chromium/VS Code/Antigravity button slicing).
   - Live **3-point median titlebar color sampling** strictly inside the DWM thumbnail (`in.miniDst`) so custom-titlebar apps match their own titlebar color instead of falling back to system Light/Dark mode.
@@ -101,14 +103,18 @@ This fork stays on the lean **native C++20 codebase** (Win32, Direct2D, Direct3D
 ---
 
 ### 6. Supercharged Spotlight
-- **Word-Boundary Inline Autocomplete & Admin Launch (`spotlight.cpp`):** Inline ghost-text completion matches the selected result even across word boundaries (e.g. `power` → `powerShell` for *Windows PowerShell*), and **`Ctrl+Shift+Enter`** launches any result **as Administrator** (`runas` for both direct `.exe`/paths and `shell:AppsFolder` AUMIDs).
+- **Word-Boundary Inline Autocomplete & Admin Launch (`spotlight.cpp`):** Inline ghost-text completion matches the selected result even across word boundaries (e.g. `power` → `powerShell` for *Windows PowerShell*), learns frequently used apps, and **`Ctrl+Shift+Enter`** launches any result **as Administrator** (`runas` for both direct `.exe`/paths and `shell:AppsFolder` AUMIDs).
+- **Offline + Online Dictionary Lookup (`K_DICT`, `spotlight_tools.h`):** Instant inline definitions powered by **WordNet & Arabic WordNet** (with `define <word>` / `lookup <word>` and Free Dictionary API fallback, Enter to copy).
+- **App Store, Multi-Engine Web & Direct URL Search (`spotlight_tools.h`):** Automatic **Search App Store** (`store` / `appstore` → Microsoft Store) alongside `web`, `google`, `bing`, `ddg`, `wiki`, `youtube`, `maps`, Google search suggestions, and safe direct `http(s)://` URL launching.
+- **Inline Translation & Text Tools (`spotlight_tools.h`):** `tr en ar <text>` / `translate` (inline MyMemory API + Google Translate fallback) plus `upper`, `lower`, and `count` (word & Unicode code-point counter, Enter to copy).
+- **19-Dimension Engineering & Everyday Unit Converter (`spotlight_tools.h`):** Instant unit conversion (e.g. `12 km to mi`, `25 C to F`, `1 GiB to MB`, plus implicit targets like `100 km`) spanning Length, Mass, Volume, Temperature, Time, Data (`B`–`TiB`), Speed, Pressure (`Pa`/`bar`/`psi`/`atm`), Power (`mW`–`MW`/`hp`), Energy (`J`/`Wh`/`kWh`), Angles, Force (`N`/`kN`/`lbf`), Torque (`Nm`/`lb-ft`), Frequency (`Hz`–`GHz`/`rpm`), Area, Voltage, Current, Resistance, and Acceleration (`m/s²`/`g0`).
 - **Built-in Spotlight Engines (`spotlight_*_local.h`, `chip-rail-local.h`):**
   - **WinRT Image OCR Indexing (`spotlight_ocr_local.h`):** Indexes text inside images across Pictures, Desktop, and Downloads so you can search screenshots by their text.
   - **Live Currency Conversion (`spotlight_fx_local.h`):** Cached exchange-rate FX converter directly in the search bar.
-  - **Scientific Math Parser (`spotlight_math_local.h`):** Instant expression evaluation with functions and `π`.
+  - **Scientific Math Parser (`spotlight_math_local.h`):** Instant expression evaluation with math functions and `π`.
   - **WinRT Clipboard History (`spotlight_clip_local.h`):** Search and paste Windows clipboard history right inside Spotlight.
   - **Game Library & Browser Search (`spotlight_local.h`):** Parses local game catalogs and supports browser search integration (Zen, Firefox, Waterfox, LibreWolf, etc.).
-  - **Quick Actions, Timers & Chip Rail (`spotlight_action_local.h`, `chip-rail-local.h`):** Inline action pills and duration/timer parsing.
+  - **Quick Actions, Timers, Modes & Chip Rail (`spotlight_action_local.h`, `chip-rail-local.h`):** Tahoe capsule empty-state mode switcher (Apps / Files / Actions / Clipboard), inline action pills, duration/timer parsing, and searchable Windows Settings aliases.
 
 ---
 
