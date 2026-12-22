@@ -3270,6 +3270,13 @@ Page Fundo() {
                             : (std::wstring(user) + L"\\Pictures\\Wallpapers macOS\\Stills-Full");
                         std::wstring lightFull = fullDir + L"\\" + matchedName + L".jpg";
                         std::wstring darkFull  = fullDir + L"\\" + matchedName + L" Dark.jpg";
+                        std::wstring schedFull = fullDir + L"\\" + matchedName + L"-Frames\\schedule.txt";
+                        if (GetFileAttributesW(schedFull.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                            SetSetting(L"fundo_dinamico", L"solar:" + schedFull);
+                            SetSetting(L"fundo_dyn_tema", L"");
+                            Rebuild();
+                            return;
+                        }
                         WIN32_FILE_ATTRIBUTE_DATA fad{};
                         bool hasFull = GetFileAttributesExW(lightFull.c_str(), GetFileExInfoStandard, &fad) && fad.nFileSizeLow > 100000;
                         if (hasFull) {
