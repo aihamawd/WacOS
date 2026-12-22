@@ -36,7 +36,7 @@ https://github.com/user-attachments/assets/02e58b90-9ccb-4b63-852a-8c0ebd2c3375
 
 ## Custom C++ Golden Build — Changes & Additions
 
-This fork stays on the lean **native C++20 codebase** (Win32, Direct2D, Direct3D 11, DirectComposition, Windows.UI.Composition) and pushes macOS fidelity far beyond upstream across every subsystem — including a declarative **Widget SDK**, a **Menu Bar Plugin Kit**, a **Tahoe Icon Material & Categorization Engine**, **Mission Control + Split View**, **Spotlight OCR/FX/Math/Clipboard/Games/Browser Search**, **6K Solar & Dynamic Apple Wallpapers**, **Refracted Liquid Glass Lock Screen (`AuthUX.dll`)**, **WSM Integration**, and native C++20 ports of the best newer upstream features.
+This fork stays on the lean **native C++20 codebase** (Win32, Direct2D, Direct3D 11, DirectComposition, Windows.UI.Composition) and spans **147 added/modified files** beyond upstream C++ (`build-61`), delivering a full macOS Tahoe / Sequoia / Golden Gate experience across every layer of Windows:
 
 ---
 
@@ -47,29 +47,31 @@ This fork stays on the lean **native C++20 codebase** (Win32, Direct2D, Direct3D
   - CLI tooling (`WacOSWidget.ps1` with `Install`, `Publish`, `ReadAction`) and **System Settings → Desktop & Dock → Widgets → Widget Extensions → Import Widget**.
   - **Live 5-second lifecycle reconciliation:** New, updated, and removed `.wex` manifests hot-reload automatically without restarting the shell; reinstalling a previously removed widget ID restores its saved Desktop/Notification Center placement and selection independently.
 - **Full-Width Adaptive Desktop Widget Grid (`widgets.cpp`):** Removed right-edge caps and implemented isotropic column scaling (`ceil((W / 0.80 - 2*MARGIN + GAP) / PITCH)`) so widgets snap cleanly across 100% of the desktop width on every monitor resolution, DPI, and RDP session with zero dead zones.
-- **Unified Clear / Tinted Liquid Glass Widgets:** Desktop and Notification Center widgets share calibrated Liquid Glass refraction, specular rims, and Light/Dark adaptation.
+- **Unified Clear / Tinted Liquid Glass Widgets:** Desktop and Notification Center widgets share calibrated Liquid Glass refraction, specular rims, Light/Dark adaptation, and regional auto-detected `°C` / `°F` temperature units (`temperatura.h`, `weather-units-local.h`).
 
 ---
 
-### 2. Menu Bar Plugin Kit, Smart Contrast & Liquid Glass
+### 2. Menu Bar Plugin Kit, Dynamic Island, Control Center & Liquid Glass
 - **Menu Bar Plugin & Widget Creation Kit (`src/shell/barplugins.h`):**
   - Declarative **Menu Bar Data Extensions v1** framework (`%APPDATA%\Shell\barplugins\`) letting any external provider publish live **single-line or dual-line stacked** menu bar items with custom min-width, interactive **dropdown popover menus** (grouped rows, checkmarks, values, and action triggers), and automatic live reload — without loading untrusted DLLs into the shell.
   - Powers custom menu bar widgets including **Prayer Times**, **Codex usage**, and **live CPU / GPU / RAM / SSD / Network telemetry**.
 - **Apple-Style Smart Menu Bar Contrast (`mesa.cpp`, `menubar.cpp`):**
   - Weights the actual left/right menu bar item zones **3×** higher than empty center sky, keeps mixed dark+light wallpapers (`>32%` dark pixels) in white mode, applies Apple-style `0.64 / 0.74` hysteresis, and renders crisp **per-glyph and per-SF-Symbol drop shadows** (`rgba(0,0,0,0.45)`) when white text/icons overlap bright clouds or sky.
-- **Tuned Liquid Glass Engine (`glass-readiness-local.h`, `menu-backdrop-local.h`, `tahoe-banner-material-local.h`, `tahoe-layout-local.h`):**
-  - Clear-water refraction behind Control Center, calibrated Dock specular rim highlights (`dock-specular-local.h`), adaptive Dock running-dot & separator contrast on light and dark wallpapers, traffic-light Liquid Glass specular, and **macOS Tahoe cursor pack with shadow** (`cursor/MacOS Tahoe Cursor (With Shadow)`).
-- **Localization & Media (`bidi-local.h`, `weather-units-local.h`, `media-art-local.h`):**
-  - Proper **Arabic / RTL bidirectional text shaping** (`FirstStrong` Unicode direction classification applied to DirectWrite layouts), CJK font fallback, configurable weather units, and bounded album-art retry pipeline for media tracks whose metadata arrives ahead of cover art.
+- **MacBook Notch & Dynamic Island (`ilha.cpp`):** Supports **Notch** (concave MacBook ears), **Dynamic Island pill**, and **Notification-only** modes with album-art-colored audio visualizer bars, running timers, volume/brightness/Caps Lock/battery HUDs, and macOS green/orange camera & microphone privacy dots.
+- **Tuned Liquid Glass Engine (`central.cpp`, `context_menu.cpp`, `backdrop.cpp`, `glass-readiness-local.h`, `menu-backdrop-local.h`, `tahoe-banner-material-local.h`, `dock-specular-local.h`):**
+  - Clear-water refraction behind Control Center and native macOS-styled Windows shell context menus, calibrated Dock specular rim highlights, adaptive Dock running-dot & separator contrast, traffic-light Liquid Glass specular, and **macOS Tahoe cursor pack with shadow** (`cursor/MacOS Tahoe Cursor (With Shadow)`).
+- **Localization & Media (`bidi-local.h`, `fonte_cjk.h`, `media-art-local.h`):**
+  - Proper **Arabic / RTL bidirectional text shaping** (`FirstStrong` Unicode direction classification applied to DirectWrite layouts), CJK font fallback, and bounded album-art retry pipeline for media tracks whose metadata arrives ahead of cover art.
 
 ---
 
-### 3. macOS Tahoe Icon Engine (Shape, Background, Dark/Light & Categorization)
+### 3. macOS Tahoe Icon Engine (Shape, Background, Normalization, Dark/Light & Categorization)
+- **Continuous-Corner Squircle Normalizer (`comum/iconnorm.h`):** Shared premultiplied BGRA normalizer enforcing a consistent 10% transparent margin and continuous-corner Apple squircle body (calibrated from 1024px master corners) while leaving circular/diamond/irregular emblems unstretched and un-recolored.
 - **Icon Appearance Modes (`icon-appearance-local.h`, `dock-icon-material-local.h`, `dock-icon-layers-local.h`):**
   - Full **Default, Dark, Clear (Glass), and Tinted** icon appearance pipeline matching macOS Tahoe, with automatic Dark/Light mode switching (`iconappearance::Dark`).
-  - **Alpha-silhouette squircle & background plate extraction:** Measures distance to the actual alpha silhouette (not a crude radial approximation) and detects consistent-hue background plates across brightness gradients while preserving multi-hue artwork intact.
+  - **Alpha-silhouette background plate extraction:** Measures distance to the actual alpha silhouette (not a radial approximation) and detects consistent-hue background plates across brightness gradients while preserving multi-hue artwork intact.
   - **Dedicated two-tone artwork remapping:** Classifies foreground vs. background by original color rather than flood-fill connectivity so enclosed counters inside letters and numerals stay cleanly remapped.
-  - Bundled Tahoe icon sets & variants (`icones/tahoe-macosicons/`, `icones/tahoe-variants/`, `icones/settings-macos/`) plus render-only WSM icon styling (`wsm-icon-style-local.h`) shared identically across Dock and Launchpad.
+  - Bundled Tahoe icon packs & variants (`icones/tahoe-macosicons/`, `icones/tahoe-variants/`, `icones/settings-macos/`) plus strict guest-vs-host icon identity (`wsm-icon-identity.h`) and render-only WSM icon styling (`wsm-icon-style-local.h`) shared identically across Dock and Launchpad.
 - **Smart Launchpad App Categorization (`launchpad-categories-local.h`, `gallery-layout-local.h`):**
   - Automatically classifies installed apps into **11 macOS-style categories**: *All, Productivity, Creative, Games, Social, Entertainment, Engineering, Development, Utilities, Helpers, Other*.
   - Language-independent native WacOS binary detection, dedicated separation of auxiliary/helper utilities from main apps, and tuned Tahoe gallery layout.
@@ -77,19 +79,19 @@ This fork stays on the lean **native C++20 codebase** (Win32, Direct2D, Direct3D
 ---
 
 ### 4. Mission Control, Fullscreen Split View & Spaces
-- **Tahoe Mission Control Layout (`missioncontrol.cpp`, `tahoe-layout-local.h`):** Non-overlapping window packing algorithm with dynamic gutter compression at high window counts, desktop strip thumbnails, and live desktop renaming.
+- **Tahoe Mission Control Layout (`missioncontrol.cpp`, `tahoe-layout-local.h`):** Non-overlapping window packing algorithm with dynamic gutter compression at high window counts, DirectComposition GPU spring open/close animations, desktop strip thumbnails, hover close `✕`, and live desktop renaming.
 - **Fullscreen Split View (`split-picker-local.h`, `split-policy-local.h`, `verde.cpp`):**
   - Hovering the **green traffic-light button** (`400 ms`) opens the native macOS tiling/Split View menu (`ShellMenuVerde`).
   - Pair any two windows side-by-side into a dedicated Fullscreen Split Space with automatic state recovery (`RestoreOriginal` / `MoveOriginal`) if either window closes or moves away.
 - **Spaces Physics & Multi-Display / RDP (`mesas.cpp`, `space-motion-local.h`, `space-slide-local.h`, `space-vacancy-local.h`, `display-policy-local.h`):**
-  - Moving menu bar with stationary Dock, dark desktop-switch backdrop gap, cubic/quadratic Space slide easing curves, and RDP/remote-session animation policy.
+  - Direct `IVirtualDesktopManagerInternal` integration (Windows 11 24H2/25H2), moving menu bar with stationary Dock, dark desktop-switch backdrop gap, cubic/quadratic Space slide easing curves, and RDP/remote-session animation policy.
   - **Per-desktop independent wallpapers**, reliable fullscreen Space teardown (`EmptyDesk()` filtering hidden, helper, tool, owned, and elevated windows), and smart fullscreen top-edge menu bar + traffic-light reveal.
 
 ---
 
 ### 5. Dock, Notification Center & Traffic-Light Titlebars
 - **Dock Physics, Space Tracking & Z-Order (`dock.cpp`, `dock-edge-local.h`, `dock-focus-envelope-local.h`, `dock-menu-policy-local.h`, `dock-recents-local.h`, `dock-space-local.h`, `app-order-local.h`):**
-  - Non-linear edge-aware magnification (eliminating linear wobble/stutter), strict Dock-on-top z-order (including over focused apps on hover, except drag-to-Trash), `DWM_CLOAKED_SHELL` per-Space app visibility, recents section with drag-to-pin reordering, and clean Spotlight/Launchpad dock clearance.
+  - Non-linear edge-aware magnification (eliminating linear wobble/stutter), strict Dock-on-top z-order (including over focused apps on hover, except drag-to-Trash), `DWM_CLOAKED_SHELL` per-Space app visibility, recents section with drag-to-pin reordering, Downloads Stack, custom user folders, and clean Spotlight/Launchpad dock clearance.
 - **Notification Center & Interactive Floating Banners (`notificacoes.cpp`, `tahoe-banner-material-local.h`):**
   - Replaces native Windows toasts (moved off-screen) with macOS Tahoe-spec floating Liquid Glass banners (`344 pt` width, `22 pt` corner radius, specular border, `16 pt` menu bar & right-edge inset).
   - **Hover Controls & Options Dropdown Menu:** Hovering any floating banner or Notification Center card reveals the top-left dismiss **`✕`** button and an **`Options`** pill button that opens a native macOS dropdown menu with **Mute app banners for 1 hour**, **Mute app banners for 24 hours**, **Unmute app banners** (per-sender snooze while preserving Windows notification history), and **Windows Notification Settings…**.
@@ -126,14 +128,20 @@ This fork stays on the lean **native C++20 codebase** (Win32, Direct2D, Direct3D
 ---
 
 ### 8. Native Windows Lock Screen (`AuthUX.dll`) & Apple Aerials
-- **Refracted Liquid Glass Clock & All 6 `ADTNumeric.ttc` Fonts (`maccomp.cpp`):** Fixed variable-font Soft/Rounded sub-faces (`SF Soft`, `SF Rounded`, `SF Stencil`, `New York Soft`, `ADT Slab Soft`, `SF Rail Rounded`) with exact Apple `fvar` axes (`SOFT=70`, dynamic `opsz`), vertically centered clock colon (`ss03` + `calt`), CoreText optical tracking (`-0.020 × size`), internal glass edge refraction, and `"Enter Password"` placeholder text instead of `"Enter PIN"`.
-- **Live Aerial Playback & Smooth Handoff (`aerial-handoff-local.h`, `WacOSAerial.scr`, `WacOSAerialHandoff.exe`):** Zero-black-flash fade-in on lock screen, persistent resume checkpoints (`aerial-resume.json`), and smooth last-frame desktop wallpaper handoff without lock-state races.
+- **Complete Native `AuthUX.dll` macOS Lock Screen (`src/authux-lockscreen/` — `logonframe.cpp`, `maccomp.cpp`, `macfundo.h`, `userlist.cpp`, `restrictededit.cpp`, `macclock-v14.h`):**
+  - Full macOS lock screen & login window replacement with macOS user switcher, Liquid Glass password pill (`"Enter Password"` override instead of `"Enter PIN"`), Sleep / Restart / Shut Down controls, and live 4K Aerial video background.
+  - **Refracted Liquid Glass Clock & All 6 `ADTNumeric.ttc` Fonts:** Fixed variable-font Soft/Rounded sub-faces (`SF Soft`, `SF Rounded`, `SF Stencil`, `New York Soft`, `ADT Slab Soft`, `SF Rail Rounded`) with exact Apple `fvar` axes (`SOFT=70`, dynamic `opsz`), vertically centered clock colon (`ss03` + `calt`), CoreText optical tracking (`-0.020 × size`), and internal glass edge refraction.
+- **Live Aerial Screen Saver & Smooth Desktop Handoff (`bloqueio.cpp`, `aerial-handoff-local.h`, `tools/AerialSaver.cs`, `tools/Import-AppleAerial.ps1`, `WacOSAerial.scr`):** Official Apple 4K HDR Aerial importer, zero-black-flash fade-in on lock screen, persistent resume checkpoints (`aerial-resume.json`), and smooth last-frame desktop wallpaper handoff without lock-state races.
 
 ---
 
-### 9. About This Mac, Finder & Built-in Native C++ Apps
+### 9. Finder, Cloud Files, About This Mac & Built-in Native C++ Apps
+- **Finder Upgrades (`src/finder/`, `finder-native-sidebar-local.h`, `picker-parity-local.h`, `localvolumes.h`, `official-app-routing-local.h`):**
+  - Tahoe Liquid Glass sidebar & minimize-freeze fixes, native sidebar & file-picker parity, native **Voidtools Everything IPC** (`everything.h`) instant NTFS search with automatic Windows Search fallback, official archive routing (`WacOSArchiveUtility` Open/Compress/Expand), and drive-space/gallery/column-resize fixes.
+  - **Native File Transfer Progress HUD (`comum/fileprogress.h`, `comum/transferprogress.h`):** Clean macOS-style copy/move/drop progress backed directly by Windows `IFileOperation`.
+  - **Cloud Files Integration (`comum/nuvem.h`):** Full `cldflt.sys` (`IO_REPARSE_TAG_CLOUD`) support for **OneDrive Personal, OneDrive for Business / multi-account, iCloud Drive, and Dropbox** across Spotlight indexing, file watchers, search, and Finder "Get Info".
 - **Hackintosh-Style About This Mac (`sobre.cpp`):** Displays real Mac hardware artwork with live PC CPU, DXGI hardware GPU detection (skipping virtual/RDP adapters), RAM, Startup Disk, deterministic Serial Number, and macOS version string.
-- **Finder & Official App Routing (`src/finder/`, `localvolumes.h`, `official-app-routing-local.h`):** Tahoe Liquid Glass sidebar & minimize-freeze fixes, native **Voidtools Everything IPC** (`everything.h`) instant NTFS search with automatic Windows Search fallback, archive routing (`WacOSArchiveUtility` Open/Compress/Expand), and drive-space/gallery/column-resize fixes.
+- **Native Installed Apps Manager (`src/shell/installed_apps.cpp`, `installed_apps_text.h`):** Built-in macOS-style app list & uninstaller window with Explorer reveal and app removal.
 - **WacOS System Settings (`src/ajustes/`):** Complete categorized macOS wallpaper & Shuffle Aerial previews, instant cached Solar/Dynamic activation, Widget Extensions importer, fixed dark-mode sidebar icons, and full English translations for all custom sections.
 - **New Native C++ Apps & Live Sync:** **`WacOSMaps`** (Direct2D OpenStreetMap viewer with smooth pan/zoom & dark tint), **`WacOSPhotoBooth`** (Media Foundation live webcam with 3-2-1 countdown, flash, and PNG capture), **`WacOSArchiveUtility`**, **`WacOSAppStore`**, and **Google Calendar Live Sync** (`Ctrl+G` in `WacOSCalendar` with a Google Calendar Secret iCal `.ics` URL).
 
@@ -149,7 +157,9 @@ This fork stays on the lean **native C++20 codebase** (Win32, Direct2D, Direct3D
 ---
 
 ### 11. WSM (Windows Subsystem for macOS) Integration
-- Full compatibility with **[wacos-wsm-bridge](https://github.com/aihamawd/wacos-wsm-bridge)**: global menu bar docking for macOS apps, unified macOS `WacOS WSM Bridge.app` (Dock actions + notifications with auto Accessibility permission prompts), Windows ↔ macOS Dark/Light sync, multi-display/RDP resolution & fullscreen window scaling, `W:\` macOS `$HOME` mounting, and WacOS Settings WSM integration page.
+- **Deep Native WSM Integration (`wsm-desktop-integration.h`, `wsm-desktop-transport.h`, `wsm-icon-identity.h`, `wsm-icon-style-local.h`, `wsm-native-dock.h`):**
+  - Atomic per-user desktop integration policy (`Automatic / Windows / WacOS`), **native macOS Dock right-click menus with hierarchical submenus** for WSM guest apps, and strict guest-vs-host icon identity.
+  - Full compatibility with **[wacos-wsm-bridge](https://github.com/aihamawd/wacos-wsm-bridge)**: global menu bar docking for macOS apps, unified macOS `WacOS WSM Bridge.app` (Dock actions + notifications with auto Accessibility permission prompts), Windows ↔ macOS Dark/Light sync, multi-display/RDP resolution & fullscreen window scaling, `W:\` macOS `$HOME` mounting, and WacOS Settings WSM integration page.
 
 
 ## Screenshots
