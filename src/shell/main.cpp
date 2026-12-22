@@ -1335,6 +1335,24 @@ static void SolarAltAz(double latDeg, double lonDeg, const SYSTEMTIME& utc, doub
     altDeg = altR / kDeg;
 }
 
+// Apply wallpaper immediately to WacOS desktop (mesa) and sync Windows SPI_SETDESKWALLPAPER asynchronously
+// so 6K JPEGs never block the Shell UI thread for 1-3 seconds.
+static std::atomic<uint64_t> g_dynWallSeq{ 0 };
+static std::atomic<int> g_spiInFlight{ 0 };
+static void ApplyDynamicWallpaperFast(const std::wstring& target) {
+    mesa::WallpaperNow(target);
+    uint64_t seq = ++g_dynWallSeq;
+    g_spiInFlight.fetch_add(1);
+    std::thread([target, seq]() {
+        static std::mutex spiMx;
+        std::lock_guard<std::mutex> lk(spiMx);
+        if (seq == g_dynWallSeq.load()) {
+            SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (void*)target.c_str(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+        }
+        g_spiInFlight.fetch_sub(1);
+    }).detach();
+}
+
 // Auto-switch dynamic wallpaper:
 //   - "solar:<path-to-schedule.txt>": 8-16 frame Solar (sun altitude/azimuth) or 24-hour time-of-day progression
 //   - "<light>|<dark>": 2-frame Light/Dark automatic theme switch
@@ -1386,7 +1404,7 @@ static void SyncDynamicWallpaper() {
         if (auto sl = framesDir.find_last_of(L"\\/"); sl != std::wstring::npos) framesDir.resize(sl);
 
         // If we already applied a frame from this schedule and the user manually switched to an unrelated wallpaper, stop tracking.
-        if (curTag.rfind(L"frame_", 0) == 0) {
+        if (curTag.rfind(L"frame_", 0) == 0 && g_spiInFlight.load() == 0) {
             wchar_t curW[MAX_PATH]{};
             SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, curW, 0);
             if (curW[0] && _wcsnicmp(curW, framesDir.c_str(), framesDir.size()) != 0) {
@@ -1427,8 +1445,7 @@ static void SyncDynamicWallpaper() {
         std::wstring target = framesDir + L"\\" + tagBuf + L".jpg";
         if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES) return;
         shell::SetSetting(L"fundo_dyn_tema", tagBuf);
-        SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (void*)target.c_str(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-        mesa::WallpaperNow(target);
+        ApplyDynamicWallpaperFast(target);
         if (cachedIsH24) Log(L"fundo dinamico (24h): %ls (%ls)", tagBuf, target.c_str());
         else Log(L"fundo solar: alt=%.1f az=%.1f -> %ls (%ls)", altDeg, azDeg, tagBuf, target.c_str());
         return;
@@ -1442,18 +1459,19 @@ static void SyncDynamicWallpaper() {
                  L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &claro, &cb);
     std::wstring wantTema = claro ? L"1" : L"0";
     if (shell::Setting(L"fundo_dyn_tema", L"") == wantTema) return;
-    wchar_t curW[MAX_PATH]{};
-    SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, curW, 0);
-    // If user switched to a different wallpaper outside dynamic pair, stop tracking this pair.
-    if (curW[0] && _wcsicmp(curW, lightP.c_str()) != 0 && _wcsicmp(curW, darkP.c_str()) != 0) {
-        shell::SetSetting(L"fundo_dinamico", L"");
-        return;
+    if (g_spiInFlight.load() == 0) {
+        wchar_t curW[MAX_PATH]{};
+        SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, curW, 0);
+        // If user switched to a different wallpaper outside dynamic pair, stop tracking this pair.
+        if (curW[0] && _wcsicmp(curW, lightP.c_str()) != 0 && _wcsicmp(curW, darkP.c_str()) != 0) {
+            shell::SetSetting(L"fundo_dinamico", L"");
+            return;
+        }
     }
     const std::wstring& target = claro ? lightP : darkP;
     if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES) return;
     shell::SetSetting(L"fundo_dyn_tema", wantTema);
-    SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (void*)target.c_str(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-    mesa::WallpaperNow(target);
+    ApplyDynamicWallpaperFast(target);
     Log(L"fundo dinamico: trocado para %ls (%ls)", claro ? L"claro" : L"escuro", target.c_str());
 }
 
@@ -1463,6 +1481,9 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     // trabalho para a tela inteira: reaplica a nossa NA HORA. Antes esperava o tique de 1 s, e nesse meio-tempo as
     // janelas maximizadas e os ícones da mesa subiam para baixo da barra de menus e voltavam (issue #1: "a área
     // pula sem parar"). O nosso próprio SPI_SETWORKAREA vai sem aviso (sem SPIF_SENDCHANGE), então não volta aqui.
+    if (m == WM_SETTINGCHANGE && !g_quitting && l && _wcsicmp((const wchar_t*)l, L"ImmersiveColorSet") == 0) {
+        SyncDynamicWallpaper();
+    }
     if (m == WM_SETTINGCHANGE && w == SPI_SETWORKAREA && !g_quitting) {
         static DWORD win = 0; static int n = 0;
         DWORD now = GetTickCount();
@@ -1645,6 +1666,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         auto themeNow = [] { return liquid::Leopard() ? 3 : liquid::Golden() ? 2 : (int)liquid::On(); };
         if (lastTheme < 0) lastTheme = themeNow();
         LoadSettings();
+        SyncDynamicWallpaper();
         ilha::Reload();
         {   // barra_todos_monitores mudou: cria ou tira as barras dos monitores secundários (e a área de trabalho deles)
             static std::wstring lastAll = L"?";
