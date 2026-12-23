@@ -1424,6 +1424,28 @@ wchar_t TamanhoDe(const Widget& wd) { return wd.h > SMALL + 1 ? L'g' : wd.w > SM
 
 Widget* Of(HWND h) { for (auto& w : g_w) if (w.wnd == h || w.back == h) return &w; return nullptr; }
 
+void RunWidgetScript(const std::wstring& script, const std::wstring& args) {
+    if (GetFileAttributesW(script.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    wchar_t sysdir[MAX_PATH]{};
+    GetSystemDirectoryW(sysdir, MAX_PATH);
+    std::wstring ps = std::wstring(sysdir) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+    std::wstring cmd = L"\"" + ps + L"\" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" + script + L"\" " + args;
+    STARTUPINFOW si{ sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+std::wstring ExtStemOf(const Widget& wd) {
+    if (wd.ext) return wd.ext->file.stem().wstring();
+    std::wstring s(wd.id ? wd.id : L"");
+    return s.rfind(L"ext_", 0) == 0 ? s.substr(4) : s;
+}
+
 void Click(Widget& wd, D2D1_POINT_2F pt = { -1, -1 }) {
     if (wd.ext) {
         auto st = wex::Current(*wd.ext);
@@ -1438,6 +1460,14 @@ void Click(Widget& wd, D2D1_POINT_2F pt = { -1, -1 }) {
                 return;
             }
             wex::InvokeToken(*wd.ext, L"refresh");
+            return;
+        }
+        if (st.tmpl == L"notion") {
+            if (st.badge == L"SETUP") {
+                RunWidgetScript(L"F:\\wacos-widgets\\wacos-widget-notion-calendar\\Notion-Setup-UI.ps1", L"-InstanceId \"" + ExtStemOf(wd) + L"\"");
+                return;
+            }
+            wex::InvokeToken(*wd.ext, L"sync");
             return;
         }
         if (st.tmpl == L"vinyl" && pt.x >= 0) {
@@ -1491,6 +1521,27 @@ void Menu(Widget* wd, POINT pt) {  // wd nulo: "Editar Widgets…" da mesa (só 
     // "só dá para ver em Campinas")
     bool local = wd && (wd->kind == K_WEATHER || wd->kind == K_SUN);
     if (local) { ctxmenu::Item ed; ed.label = Tr(L"Editar Local…"); ed.id = 3; items.push_back(ed); }
+    std::wstring extTmpl;
+    if (wd && wd->ext) {
+        auto st = wex::Current(*wd->ext);
+        extTmpl = st.tmpl;
+        if (extTmpl == L"quotes") {
+            ctxmenu::Item cad; cad.label = L"Quote Cadence";
+            ctxmenu::Item c1; c1.label = L"Hourly"; c1.id = 80; c1.checked = (st.badge == L"HOURLY"); cad.sub.push_back(c1);
+            ctxmenu::Item c2; c2.label = L"Twice Daily (08:00 & 20:00)"; c2.id = 81; c2.checked = (st.badge == L"2x DAILY"); cad.sub.push_back(c2);
+            ctxmenu::Item c3; c3.label = L"Daily"; c3.id = 82; c3.checked = (st.badge == L"DAILY"); cad.sub.push_back(c3);
+            items.push_back(cad);
+            ctxmenu::Item qcfg; qcfg.label = L"Quotes Settings & Import…"; qcfg.id = 83; items.push_back(qcfg);
+            ctxmenu::Item qnxt; qnxt.label = L"Next Quote"; qnxt.id = 84; items.push_back(qnxt);
+            ctxmenu::Item qcpy; qcpy.label = L"Copy Quote"; qcpy.id = 85; items.push_back(qcpy);
+            ctxmenu::Item sq; sq.separator = true; items.push_back(sq);
+        } else if (extTmpl == L"notion") {
+            ctxmenu::Item ncfg; ncfg.label = L"Configure Notion Calendar…"; ncfg.id = 86; items.push_back(ncfg);
+            ctxmenu::Item nadd; nadd.label = L"Add Another Notion Widget…"; nadd.id = 87; items.push_back(nadd);
+            ctxmenu::Item nsyn; nsyn.label = L"Sync Notion Now"; nsyn.id = 88; items.push_back(nsyn);
+            ctxmenu::Item sn; sn.separator = true; items.push_back(sn);
+        }
+    }
     if (wd) {
         const wchar_t* nomes[] = { L"Pequeno", L"Médio", L"Grande" };
         const wchar_t tams[] = { L'p', L'm', L'g' };
@@ -1524,6 +1575,38 @@ void Menu(Widget* wd, POINT pt) {  // wd nulo: "Editar Widgets…" da mesa (só 
     if(id>=70&&id<=73&&IndependentWidgetStyle()){
         const wchar_t* modes[]={L"padrao",L"escuro",L"transparente",L"tingido"};
         shell::SetSetting(L"widget_appearance",modes[id-70]);PaintAll();return;
+    }
+    if (wd && wd->ext && id >= 80 && id <= 88) {
+        std::wstring stem = ExtStemOf(*wd);
+        if (id >= 80 && id <= 82) {
+            const wchar_t* cads[] = { L"hourly", L"twice_daily", L"daily" };
+            RunWidgetScript(L"F:\\wacos-widgets\\wacos-widget-quotes\\Configure-Quotes.ps1",
+                L"-WidgetId \"" + stem + L"\" -Cadence " + cads[id - 80]);
+            return;
+        }
+        if (id == 83) {
+            RunWidgetScript(L"F:\\wacos-widgets\\wacos-widget-quotes\\Quotes-Settings-UI.ps1", L"-WidgetId \"" + stem + L"\"");
+            return;
+        }
+        if (id == 84) { wex::InvokeToken(*wd->ext, L"refresh"); return; }
+        if (id == 85) {
+            auto st = wex::Current(*wd->ext);
+            std::wstring txt = L"\"" + (!st.body.empty() ? st.body : st.value) + L"\"";
+            if (!st.subtitle.empty()) txt += L" — " + st.subtitle;
+            ExtCopyClipboard(txt);
+            g_copiedWidgetId = wd->id; g_copiedUntil = GetTickCount64() + 1800ULL;
+            Paint(*wd);
+            return;
+        }
+        if (id == 86) {
+            RunWidgetScript(L"F:\\wacos-widgets\\wacos-widget-notion-calendar\\Notion-Setup-UI.ps1", L"-InstanceId \"" + stem + L"\"");
+            return;
+        }
+        if (id == 87) {
+            RunWidgetScript(L"F:\\wacos-widgets\\wacos-widget-notion-calendar\\Notion-Setup-UI.ps1", L"-InstanceId \"wacos-notion-2\"");
+            return;
+        }
+        if (id == 88) { wex::InvokeToken(*wd->ext, L"sync"); return; }
     }
     if(id==4){wg::Open(pt);return;}
     if (id == 3) {
