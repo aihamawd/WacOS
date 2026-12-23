@@ -115,8 +115,9 @@ struct State {
     float bright = -1;           // -1: o monitor não aceita (DDC/CI)
     bool focus = false;
     int airdrop = 0;             // 0 desligado, 1 meus dispositivos, 2 todos
-    std::wstring title, artist;  // tocando agora
+    std::wstring title, artist, album;  // tocando agora
     bool playing = false, hasMedia = false;
+    double mediaPos = 0, mediaDur = 0;
     std::vector<BYTE> art; UINT artW = 0, artH = 0; bool artNew = false;
 } g_st;
 ID2D1Bitmap* g_art;
@@ -126,7 +127,7 @@ std::atomic<bool> g_mediaBusy{ false };
 
 // ---- interação
 enum HitId { H_WIFI_BTN, H_WIFI, H_BT_BTN, H_BT, H_AIRDROP, H_FOCUS, H_MISSION, H_STAGE, H_MIRROR, H_DISPLAY, H_BRIGHT, H_SOUND, H_VOLUME, H_OUTPUT,
-             H_PLAY, H_NEXT, H_PREV, H_EDIT, H_DARK, H_SHOT, H_REMOVE, H_EXTRA,
+             H_MEDIA_CARD, H_PLAY, H_NEXT, H_PREV, H_EDIT, H_DARK, H_SHOT, H_REMOVE, H_EXTRA,
              H_FOCUS_TEXT, H_DET_PANEL, H_DET_SWITCH, H_DET_ROW, H_DET_SET, H_NIGHT };  // Tahoe: módulos expandidos
 struct Hit { HitId id; D2D1_RECT_F r; int arg = -1; };  // arg: H_REMOVE/H_EXTRA = índice no layout
 std::vector<Hit> g_hits;
@@ -654,11 +655,21 @@ void ReadMedia() {
             auto s = mgr.GetCurrentSession();
             if (!s) {
                 std::lock_guard<std::mutex> l(g_mx);
-                g_st.hasMedia = false; g_st.title.clear(); g_st.artist.clear();
+                g_st.hasMedia = false; g_st.title.clear(); g_st.artist.clear(); g_st.album.clear();
+                g_st.mediaPos = 0; g_st.mediaDur = 0;
             } else {
                 auto p = s.TryGetMediaPropertiesAsync().get();
                 bool playing = s.GetPlaybackInfo().PlaybackStatus() == wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-                std::wstring title = p.Title().c_str(), artist = p.Artist().c_str();
+                std::wstring title = p.Title().c_str(), artist = p.Artist().c_str(), album = p.AlbumTitle().c_str();
+                double mPos = 0, mDur = 0;
+                try {
+                    auto tl = s.GetTimelineProperties();
+                    mDur = std::chrono::duration<double>(tl.EndTime() - tl.StartTime()).count();
+                    mPos = std::chrono::duration<double>(tl.Position() - tl.StartTime()).count();
+                    if (mDur < 0) mDur = 0;
+                    if (mPos < 0) mPos = 0;
+                    if (mDur > 0 && mPos > mDur) mPos = mDur;
+                } catch (...) {}
                 bool changed;
                 { std::lock_guard<std::mutex> l(g_mx); changed = title != g_st.title || !g_st.hasMedia; }
                 std::vector<BYTE> px; UINT w = 0, h = 0;
@@ -683,7 +694,8 @@ void ReadMedia() {
                     }
                 }
                 std::lock_guard<std::mutex> l(g_mx);
-                g_st.hasMedia = true; g_st.playing = playing; g_st.title = title; g_st.artist = artist;
+                g_st.hasMedia = true; g_st.playing = playing; g_st.title = title; g_st.artist = artist; g_st.album = album;
+                g_st.mediaPos = mPos; g_st.mediaDur = mDur;
                 if (changed) { g_st.art = std::move(px); g_st.artW = w; g_st.artH = h; g_st.artNew = true; }
             }
         } catch (...) {}
@@ -1326,7 +1338,7 @@ void Place() {
 // Clicar no nome de Wi-Fi, Bluetooth, Foco, Tela ou Som faz o bloco crescer até virar o painel inteiro (~0,05 s para
 // ocupar a altura, ~0,25 s para assentar). Padrão de todos: título de 16 à esquerda, switch de 54 × 24 à direita,
 // linhas de 32 (280 de largura, 14 de margem), link de ajustes de 22 no fim. Clicar fora do painel volta.
-enum Det { D_NONE = -1, D_WIFI, D_BT, D_FOCO, D_TELA, D_SOM };
+enum Det { D_NONE = -1, D_WIFI, D_BT, D_FOCO, D_TELA, D_SOM, D_MEDIA };
 int g_detail = D_NONE;
 double g_detailAt;
 D2D1_RECT_F g_detailFrom{};
@@ -1354,6 +1366,7 @@ float DetailH() {
     case D_FOCO: h += 4 * DET_ROW; break;
     case D_TELA: h += 30 + 12 + 69; break;
     case D_SOM: h += 30 + DET_HEAD + std::max<size_t>(g_detOuts.size(), 1) * DET_ROW; break;
+    case D_MEDIA: h += 74 + 26 + 44 + 30 + DET_HEAD + std::min<size_t>(std::max<size_t>(g_detOuts.size(), 1), 4) * DET_ROW; break;
     default: return 0;
     }
     return h + DET_SEP + DET_LINK + 10;
@@ -1535,7 +1548,8 @@ void LoadDetail(int kind) {
 void Place();
 void OpenDetail(int kind, D2D1_RECT_F from) {
     g_detail = kind; g_detailAt = anim::Now(); g_detailFrom = from;
-    if (kind == D_SOM) g_detOuts = Outputs();
+    if (kind == D_SOM || kind == D_MEDIA) g_detOuts = Outputs();
+    if (kind == D_MEDIA) ReadMedia();
     if (kind == D_WIFI || kind == D_BT) LoadDetail(kind);
     Place();
     ui::FrameClock(g_wnd, WM_CC_FRAME, true);
@@ -1724,6 +1738,7 @@ void PaintTahoe() {
         Sym(dc, br, L"backward.fill", 0xE892, D2D1::RectF(mcx - 46, my - 7, mcx - 26, my + 7), ctl);
         Sym(dc, br, st.playing ? L"pause.fill" : L"play.fill", st.playing?0xE769:0xE768, D2D1::RectF(mcx - 8, my - 9, mcx + 8, my + 9), liquid::Golden()?ctl:st.hasMedia?white:D2D1::ColorF(white.r,white.g,white.b,.73f));
         Sym(dc, br, L"forward.fill", 0xE893, D2D1::RectF(mcx + 26, my - 7, mcx + 46, my + 7), ctl);
+        g_hits.push_back({ H_MEDIA_CARD, med });
         g_hits.push_back({ H_PLAY, D2D1::RectF(mcx - 18, my - 18, mcx + 18, my + 18) });
         g_hits.push_back({ H_NEXT, D2D1::RectF(mcx + 20, my - 18, mcx + 54, my + 18) });
         g_hits.push_back({ H_PREV, D2D1::RectF(mcx - 54, my - 18, mcx - 20, my + 18) });  // issue #184: o botão era só desenho
@@ -1811,7 +1826,7 @@ void PaintTahoe() {
         const float L = full.left + 14, R = full.right - 14;
         static IDWriteTextFormat* tfT = nullptr;
         if (!tfT) tfT = ui::Format(16, DWRITE_FONT_WEIGHT_BOLD);
-        const wchar_t* titles[5] = { L"Wi‑Fi", L"Bluetooth", L"Foco", L"Tela", L"Som" };
+        const wchar_t* titles[6] = { L"Wi‑Fi", L"Bluetooth", L"Foco", L"Tela", L"Som", L"Tocando Agora" };
         Text(dc, br, Tr(titles[g_detail]), D2D1::RectF(L, full.top + 10, R - 60, full.top + 34), tfT ? tfT : g_tfBold, white);
         auto sw = [&](bool on) {  // switch de 54 × 24 à direita do título
             D2D1_RECT_F s = D2D1::RectF(R - 54, full.top + 10, R, full.top + 34);
@@ -1913,6 +1928,74 @@ void PaintTahoe() {
             for (size_t i = 0; i < g_detOuts.size(); i++) row(g_detOuts[i].name, L"speaker.wave.2.fill", 0xE767, g_detOuts[i].def, blue, (int)i);
             tail(Tr(L"Ajustes de Som…"));
             break;
+        case D_MEDIA: {
+            // Large artwork (64x64) + Title / Artist / Album
+            D2D1_RECT_F art = D2D1::RectF(L, y, L + 64, y + 64);
+            if (g_art && st.hasMedia) {
+                ID2D1Factory* f = nullptr; dc->GetFactory(&f);
+                ID2D1RoundedRectangleGeometry* rg = nullptr; f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(art, 12, 12), &rg);
+                ID2D1Layer* l2 = nullptr; dc->CreateLayer(nullptr, &l2);
+                dc->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), rg), l2);
+                auto sz = g_art->GetSize();
+                float k = std::max(64.f / sz.width, 64.f / sz.height), acx = (art.left + art.right) / 2, acy = (art.top + art.bottom) / 2;
+                dc->DrawBitmap(g_art, D2D1::RectF(acx - sz.width * k / 2, acy - sz.height * k / 2, acx + sz.width * k / 2, acy + sz.height * k / 2), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                dc->PopLayer(); l2->Release(); rg->Release(); f->Release();
+            } else {
+                br->SetColor(D2D1::ColorF(1, 1, 1, 0.14f));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(art, 12, 12), br);
+                Sym(dc, br, L"music.note", 0xE8D6, D2D1::RectF(art.left + 18, art.top + 18, art.right - 18, art.bottom - 18), white2);
+            }
+            float tx = L + 76;
+            std::wstring mTitle = st.hasMedia && !st.title.empty() ? st.title : Tr(L"Nada Tocando");
+            Text(dc, br, mTitle, D2D1::RectF(tx, y + 6, R, y + 26), tfT ? tfT : g_tfBold, white);
+            if (st.hasMedia && !st.artist.empty())
+                Text(dc, br, st.artist, D2D1::RectF(tx, y + 26, R, y + 44), g_tfDet, white2);
+            if (st.hasMedia && !st.album.empty())
+                Text(dc, br, st.album, D2D1::RectF(tx, y + 44, R, y + 60), g_tfSmall, white2);
+            y += 74;
+
+            // Timeline progress bar + elapsed / remaining labels
+            auto fmtTime = [](double sec, bool neg) {
+                int s = std::max(0, (int)std::round(sec));
+                wchar_t b[32]; swprintf_s(b, L"%ls%d:%02d", neg ? L"-" : L"", s / 60, s % 60);
+                return std::wstring(b);
+            };
+            float frac = (st.hasMedia && st.mediaDur > 0.5) ? (float)std::clamp(st.mediaPos / st.mediaDur, 0.0, 1.0) : 0.f;
+            D2D1_RECT_F prog = D2D1::RectF(L, y + 4, R, y + 9);
+            br->SetColor(D2D1::ColorF(white.r, white.g, white.b, 0.22f));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(prog, 2.5f, 2.5f), br);
+            if (frac > 0.005f) {
+                br->SetColor(white);
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(prog.left, prog.top, prog.left + frac * (prog.right - prog.left), prog.bottom), 2.5f, 2.5f), br);
+            }
+            if (st.hasMedia && st.mediaDur > 0.5) {
+                Text(dc, br, fmtTime(st.mediaPos, false), D2D1::RectF(L, y + 11, L + 50, y + 25), g_tfSmall, white2);
+                std::wstring rem = fmtTime(std::max(0.0, st.mediaDur - st.mediaPos), true);
+                Text(dc, br, rem, D2D1::RectF(R - 46, y + 11, R, y + 25), g_tfSmall, white2);
+            }
+            y += 26;
+
+            // Large playback controls (Previous / Play-Pause / Next)
+            float mcx = (L + R) / 2, mcy = y + 20;
+            D2D1_COLOR_F ctl = st.hasMedia ? white : D2D1::ColorF(white.r, white.g, white.b, 0.37f);
+            br->SetColor(D2D1::ColorF(white.r, white.g, white.b, 0.14f));
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(mcx, mcy), 19, 19), br);
+            Sym(dc, br, L"backward.fill", 0xE892, D2D1::RectF(mcx - 66, mcy - 9, mcx - 42, mcy + 9), ctl);
+            Sym(dc, br, st.playing ? L"pause.fill" : L"play.fill", st.playing ? 0xE769 : 0xE768, D2D1::RectF(mcx - 10, mcy - 11, mcx + 10, mcy + 11), st.hasMedia ? white : ctl);
+            Sym(dc, br, L"forward.fill", 0xE893, D2D1::RectF(mcx + 42, mcy - 9, mcx + 66, mcy + 9), ctl);
+            g_hits.push_back({ H_PREV, D2D1::RectF(mcx - 74, mcy - 20, mcx - 32, mcy + 20) });
+            g_hits.push_back({ H_PLAY, D2D1::RectF(mcx - 22, mcy - 20, mcx + 22, mcy + 20) });
+            g_hits.push_back({ H_NEXT, D2D1::RectF(mcx + 32, mcy - 20, mcx + 74, mcy + 20) });
+            y += 44;
+
+            // Volume slider + Audio Output picker
+            slider(H_VOLUME, st.mute ? 0 : st.volume, L"speaker.fill", 0xE74F, L"speaker.wave.3.fill", 0xE767);
+            head(Tr(L"Saída"));
+            for (size_t i = 0; i < g_detOuts.size() && i < 4; i++)
+                row(g_detOuts[i].name, L"speaker.wave.2.fill", 0xE767, g_detOuts[i].def, blue, (int)i);
+            tail(Tr(L"Ajustes de Som…"));
+            break;
+        }
         }
         dc->PopLayer();
     } else {
@@ -2576,7 +2659,7 @@ void Click(D2D1_POINT_2F p) {
             if (g_detail == D_BT && st0.radio[1] >= 0) SetRadio(1, st0.radio[1] != 1);
             Paint(); return;
         case H_DET_SET: {
-            const wchar_t* pg[5] = { L"wifi", L"bluetooth", L"notificacoes", L"telas", L"som" };
+            const wchar_t* pg[6] = { L"wifi", L"bluetooth", L"notificacoes", L"telas", L"som", L"som" };
             OpenSettings(pg[g_detail]); return;
         }
         case H_DET_ROW:
@@ -2591,7 +2674,7 @@ void Click(D2D1_POINT_2F p) {
                 { std::lock_guard<std::mutex> l(g_mx); g_st.focus = on; }
                 Paint(); return;
             }
-            if (g_detail == D_SOM && hit->arg >= 0 && hit->arg < (int)g_detOuts.size()) {
+            if ((g_detail == D_SOM || g_detail == D_MEDIA) && hit->arg >= 0 && hit->arg < (int)g_detOuts.size()) {
                 IPolicyConfig* pc = nullptr;
                 if (SUCCEEDED(CoCreateInstance(CLSID_PolicyConfigClient, nullptr, CLSCTX_ALL, __uuidof(IPolicyConfig), (void**)&pc))) {
                     for (ERole r : { eConsole, eMultimedia, eCommunications }) pc->SetDefaultEndpoint(g_detOuts[hit->arg].id.c_str(), r);
@@ -2682,6 +2765,7 @@ void Click(D2D1_POINT_2F p) {
         SetForegroundWindow(g_wnd);
         break;
     }
+    case H_MEDIA_CARD: if (Tahoe()) { OpenDetail(D_MEDIA, hit->r); Paint(); return; } break;
     case H_PLAY: MediaCommand(0); break;
     case H_NEXT: MediaCommand(1); break;
     case H_PREV: MediaCommand(2); break;
