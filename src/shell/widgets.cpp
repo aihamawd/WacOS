@@ -17,6 +17,7 @@
 #include "../comum/cidade_padrao.h"
 #include "../menu/context_menu.h"
 #include <dwmapi.h>
+#include <wincodec.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <winhttp.h>
@@ -693,9 +694,374 @@ void PaintSun(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, ID2D1StrokeStyle
     }
 }
 
+// ---- Rich WEXSTATE3 helpers (Quotes, Notion Calendar, MDVinyl)
+struct ExtArtCache {
+    std::wstring path;
+    FILETIME mtime{};
+    ID2D1DeviceContext* dc = nullptr;
+    ID2D1Bitmap* bmp = nullptr;
+};
+std::map<std::wstring, ExtArtCache> g_extArt;
+float g_vinylAngle = 0.f;
+bool g_vinylSpinOn = false;
+ULONGLONG g_vinylLastTick = 0;
+std::wstring g_copiedWidgetId;
+ULONGLONG g_copiedUntil = 0;
+
+D2D1_COLOR_F ParseHexColor(const std::wstring& hex, D2D1_COLOR_F fb) {
+    if (hex.size() == 7 && hex[0] == L'#') {
+        unsigned rgb = 0;
+        if (swscanf_s(hex.c_str() + 1, L"%6x", &rgb) == 1)
+            return C(((rgb >> 16) & 0xFF) / 255.f, ((rgb >> 8) & 0xFF) / 255.f, (rgb & 0xFF) / 255.f, 1.f);
+    }
+    return fb;
+}
+
+ID2D1Bitmap* LoadExtArt(ID2D1DeviceContext* dc, const std::wstring& wid, const std::wstring& path) {
+    if (!dc || path.empty()) return nullptr;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return nullptr;
+    auto& e = g_extArt[wid];
+    if (e.bmp && e.dc == dc && e.path == path &&
+        e.mtime.dwLowDateTime == fad.ftLastWriteTime.dwLowDateTime &&
+        e.mtime.dwHighDateTime == fad.ftLastWriteTime.dwHighDateTime)
+        return e.bmp;
+    if (e.bmp) { e.bmp->Release(); e.bmp = nullptr; }
+    e.path = path; e.mtime = fad.ftLastWriteTime; e.dc = dc;
+    IWICImagingFactory* f = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)))) {
+        IWICBitmapDecoder* dec = nullptr; IWICBitmapFrameDecode* fr = nullptr; IWICFormatConverter* cv = nullptr;
+        if (SUCCEEDED(f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) &&
+            SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(f->CreateFormatConverter(&cv)) &&
+            SUCCEEDED(cv->Initialize(fr, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
+            UINT w = 0, h = 0; cv->GetSize(&w, &h);
+            if (w > 0 && h > 0 && w <= 4096 && h <= 4096) {
+                std::vector<BYTE> px((size_t)w * h * 4);
+                if (SUCCEEDED(cv->CopyPixels(nullptr, w * 4, (UINT)px.size(), px.data()))) {
+                    D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                    dc->CreateBitmap(D2D1::SizeU(w, h), px.data(), w * 4, bp, &e.bmp);
+                }
+            }
+        }
+        if (cv) cv->Release(); if (fr) fr->Release(); if (dec) dec->Release();
+        f->Release();
+    }
+    return e.bmp;
+}
+
+void DrawCoverBitmap(ID2D1DeviceContext* dc, ID2D1Bitmap* bmp, D2D1_RECT_F dst) {
+    if (!bmp) return;
+    auto sz = bmp->GetSize();
+    if (sz.width <= 0 || sz.height <= 0) return;
+    float dw = dst.right - dst.left, dh = dst.bottom - dst.top;
+    float k = std::max(dw / sz.width, dh / sz.height);
+    float cx = (dst.left + dst.right) * 0.5f, cy = (dst.top + dst.bottom) * 0.5f;
+    dc->DrawBitmap(bmp, D2D1::RectF(cx - sz.width * k * 0.5f, cy - sz.height * k * 0.5f, cx + sz.width * k * 0.5f, cy + sz.height * k * 0.5f),
+                   1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+}
+
+void ExtCopyClipboard(const std::wstring& s) {
+    if (s.empty() || !OpenClipboard(nullptr)) return;
+    EmptyClipboard();
+    size_t bytes = (s.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (hg) {
+        void* dst = GlobalLock(hg);
+        if (dst) { memcpy(dst, s.c_str(), bytes); GlobalUnlock(hg); SetClipboardData(CF_UNICODETEXT, hg); }
+        else GlobalFree(hg);
+    }
+    CloseClipboard();
+}
+
+void SendMediaVk(WORD vk) {
+    INPUT in[2]{};
+    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = vk;
+    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = vk; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, in, sizeof(INPUT));
+}
+
+void PaintQuotesExt(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Widget& w, const wex::State& st, bool dark) {
+    auto ink = dark ? WHITE : C(.11f, .11f, .13f);
+    auto muted = dark ? C(1, 1, 1, .62f) : C(.12f, .12f, .15f, .60f);
+    auto accent = ParseHexColor(st.accent, ui::Accent());
+    br->SetColor(g_vidroWidgets ? C(.06f, .07f, .09f, .10f) : dark ? C(.13f, .13f, .16f, .92f) : C(.98f, .975f, .96f, .98f));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, w.w, w.h), WidgetRadius(), WidgetRadius()), br);
+
+    // Subtle editorial opening quotation mark
+    Txt(dc, br, L"\u201C", 28, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(14, 6, 44, 38), C(accent.r, accent.g, accent.b, 0.72f));
+
+    // Subtle cadence badge pill (top-right)
+    std::wstring badge = st.badge.empty() ? L"DAILY" : st.badge;
+    float bw = std::clamp(16.f + badge.size() * 5.8f, 44.f, 88.f);
+    D2D1_RECT_F bRect = D2D1::RectF(w.w - 14 - bw, 12, w.w - 14, 30);
+    br->SetColor(dark ? C(1, 1, 1, .11f) : C(0, 0, 0, .06f));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(bRect, 9, 9), br);
+    Txt(dc, br, badge, 9.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(bRect.left, bRect.top + 2.5f, bRect.right, bRect.bottom), muted);
+
+    // Prominent quote body (wrapped cleanly)
+    bool med = w.w > SMALL + 10;
+    std::wstring quote = !st.body.empty() ? st.body : (!st.value.empty() ? st.value : L"Simplicity is the ultimate sophistication.");
+    float qSize = med ? (quote.size() > 120 ? 13.5f : 15.5f) : (quote.size() > 85 ? 11.5f : 13.f);
+    auto* tf = ui::Format(qSize, DWRITE_FONT_WEIGHT_MEDIUM);
+    if (tf) {
+        tf->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        br->SetColor(ink);
+        dc->DrawTextW(quote.c_str(), (UINT32)quote.size(), tf, D2D1::RectF(16, 32, w.w - 16, w.h - 38), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        tf->Release();
+    }
+
+    // Attributed author / source (bottom-left) + subtle Copy/Refresh buttons (bottom-right)
+    std::wstring author = !st.subtitle.empty() ? (L"\u2014 " + st.subtitle) : (!st.detail.empty() ? (L"\u2014 " + st.detail) : L"");
+    bool copied = (g_copiedWidgetId == w.id && GetTickCount64() < g_copiedUntil);
+    Txt(dc, br, copied ? L"Copied to clipboard" : author, 11, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
+        D2D1::RectF(16, w.h - 30, w.w - 64, w.h - 10), copied ? accent : muted);
+
+    // Action icons: Copy (x: w-54..w-34) and Refresh (x: w-32..w-12)
+    br->SetColor(dark ? C(1, 1, 1, .10f) : C(0, 0, 0, .06f));
+    dc->FillEllipse(D2D1::Ellipse({ w.w - 46, w.h - 21 }, 10, 10), br);
+    dc->FillEllipse(D2D1::Ellipse({ w.w - 22, w.h - 21 }, 10, 10), br);
+    Txt(dc, br, L"\u29C9", 10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(w.w - 56, w.h - 29, w.w - 36, w.h - 12), muted);
+    Txt(dc, br, L"\u21BB", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(w.w - 32, w.h - 30, w.w - 12, w.h - 12), muted);
+}
+
+void PaintNotionExt(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Widget& w, const wex::State& st, bool dark) {
+    auto ink = dark ? WHITE : C(.10f, .10f, .12f);
+    auto muted = dark ? C(1, 1, 1, .60f) : C(.12f, .12f, .15f, .58f);
+    auto accent = ParseHexColor(st.accent, C(0.04f, 0.52f, 1.f));
+    br->SetColor(g_vidroWidgets ? C(.06f, .07f, .09f, .10f) : dark ? C(.12f, .12f, .15f, .92f) : C(.98f, .98f, .99f, .98f));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, w.w, w.h), WidgetRadius(), WidgetRadius()), br);
+
+    // Header: Accent indicator dot + View Name + subtle badge/offline pill
+    br->SetColor(accent);
+    dc->FillEllipse(D2D1::Ellipse({ 20, 21 }, 4.5f, 4.5f), br);
+    std::wstring hdr = !st.title.empty() ? st.title : (w.ext ? w.ext->title : L"Notion Calendar");
+    Txt(dc, br, hdr, 12.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(30, 12, w.w - 72, 30), ink);
+    std::wstring bdg = st.offline ? L"CACHED" : st.badge;
+    if (!bdg.empty()) {
+        float bw = std::clamp(14.f + bdg.size() * 5.6f, 44.f, 82.f);
+        D2D1_RECT_F brct = D2D1::RectF(w.w - 14 - bw, 12, w.w - 14, 29);
+        br->SetColor(st.offline ? C(1.f, 0.62f, 0.04f, 0.22f) : C(accent.r, accent.g, accent.b, 0.18f));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(brct, 8.5f, 8.5f), br);
+        Txt(dc, br, bdg, 9.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(brct.left, brct.top + 2, brct.right, brct.bottom),
+            st.offline ? C(1.f, 0.68f, 0.18f) : accent);
+    }
+
+    float y = 36.f;
+    // Week-strip variant: compact 7-day bar at top for medium/large
+    if (st.variant == L"week-strip" && w.w > SMALL + 10) {
+        SYSTEMTIME lt{}; GetLocalTime(&lt);
+        static const wchar_t* DOW[7] = { L"S", L"M", L"T", L"W", L"T", L"F", L"S" };
+        float cellW = (w.w - 32.f) / 7.f;
+        FILETIME ft{}; SystemTimeToFileTime(&lt, &ft);
+        ULARGE_INTEGER uiNow{ ft.dwLowDateTime, ft.dwHighDateTime };
+        for (int i = 0; i < 7; i++) {
+            int delta = i - lt.wDayOfWeek;
+            ULARGE_INTEGER uiD{};
+            uiD.QuadPart = uiNow.QuadPart + (LONGLONG)delta * 864000000000LL;
+            FILETIME ftd{ uiD.LowPart, uiD.HighPart }; SYSTEMTIME sd{}; FileTimeToSystemTime(&ftd, &sd);
+            float cx = 16.f + cellW * (i + 0.5f);
+            bool today = (i == lt.wDayOfWeek);
+            Txt(dc, br, DOW[i], 9.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(cx - 14, y, cx + 14, y + 12), today ? accent : muted);
+            if (today) {
+                br->SetColor(accent);
+                dc->FillEllipse(D2D1::Ellipse({ cx, y + 23 }, 10, 10), br);
+            }
+            Txt(dc, br, std::to_wstring(sd.wDay), 11.f, today ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER,
+                D2D1::RectF(cx - 14, y + 15, cx + 14, y + 31), today ? WHITE : ink);
+        }
+        y += 38.f;
+        br->SetColor(dark ? C(1, 1, 1, .10f) : C(0, 0, 0, .08f));
+        dc->FillRectangle(D2D1::RectF(16, y, w.w - 16, y + 1), br);
+        y += 6.f;
+    }
+
+    if (st.items.empty()) {
+        std::wstring emptyMsg = !st.detail.empty() ? st.detail : L"No upcoming items";
+        Txt(dc, br, emptyMsg, 12.f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(16, y + 20, w.w - 16, w.h - 24), muted);
+        return;
+    }
+
+    bool compact = (w.w <= SMALL + 10);
+    float rowH = (w.h > SMALL + 10) ? 36.f : 30.f;
+    int maxRows = std::max(1, (int)((w.h - y - 12.f) / rowH));
+    for (int i = 0; i < (int)st.items.size() && i < maxRows; i++) {
+        const auto& it = st.items[i];
+        bool isDone = (it.status == L"done" || it.status == L"checked");
+        bool isTask = (it.status == L"todo" || isDone || st.variant == L"tasks-focus");
+        float cy = y + rowH * 0.5f;
+        // Subtle card strip background
+        br->SetColor(dark ? C(1, 1, 1, .06f) : C(0, 0, 0, .04f));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(14, y + 2, w.w - 14, y + rowH - 3), 8, 8), br);
+
+        if (isTask) {
+            D2D1_POINT_2F cc{ 27, cy };
+            if (isDone) {
+                br->SetColor(accent);
+                dc->FillEllipse(D2D1::Ellipse(cc, 6.5f, 6.5f), br);
+                Txt(dc, br, L"\u2713", 9.f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(cc.x - 7, cc.y - 6.5f, cc.x + 7, cc.y + 6.5f), WHITE);
+            } else {
+                br->SetColor(accent);
+                dc->DrawEllipse(D2D1::Ellipse(cc, 6.f, 6.f), br, 1.5f);
+            }
+        } else {
+            br->SetColor(accent);
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(19, y + 6, 22.5f, y + rowH - 7), 1.75f, 1.75f), br);
+        }
+
+        float textL = isTask ? 39.f : 29.f;
+        float textR = compact ? (w.w - 18.f) : (w.w - 86.f);
+        Txt(dc, br, it.title, 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
+            D2D1::RectF(textL, y + 4, textR, y + rowH - 12), isDone ? muted : ink);
+        if (!compact && !it.time.empty()) {
+            Txt(dc, br, it.time, 10.f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                D2D1::RectF(w.w - 84.f, y + 6, w.w - 20.f, y + rowH - 6), muted);
+        } else if (compact && !it.time.empty()) {
+            Txt(dc, br, it.time, 9.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+                D2D1::RectF(textL, y + rowH - 14, w.w - 18.f, y + rowH - 2), muted);
+        } else if (!compact && !it.meta.empty()) {
+            Txt(dc, br, it.meta, 9.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+                D2D1::RectF(textL, y + rowH - 15, textR, y + rowH - 3), muted);
+        }
+        y += rowH;
+    }
+}
+
+void PaintVinylDisc(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, ID2D1Bitmap* art, D2D1_POINT_2F c, float rad, float angleDeg, bool playing) {
+    // Outer vinyl record body
+    br->SetColor(C(.06f, .06f, .07f, .98f));
+    dc->FillEllipse(D2D1::Ellipse(c, rad, rad), br);
+    // Concentric micro-grooves
+    for (float f = 0.90f; f >= 0.48f; f -= 0.10f) {
+        br->SetColor(C(1, 1, 1, 0.07f));
+        dc->DrawEllipse(D2D1::Ellipse(c, rad * f, rad * f), br, 0.7f);
+    }
+    // Subtle specular rim highlight
+    br->SetColor(C(1, 1, 1, 0.16f));
+    dc->DrawEllipse(D2D1::Ellipse(c, rad - 0.8f, rad - 0.8f), br, 1.0f);
+
+    // Rotating center artwork label
+    float lblR = rad * 0.42f;
+    D2D1_MATRIX_3X2_F oldTx; dc->GetTransform(&oldTx);
+    dc->SetTransform(D2D1::Matrix3x2F::Rotation(angleDeg, c) * oldTx);
+    if (art) {
+        ID2D1Factory* f = nullptr; dc->GetFactory(&f);
+        ID2D1EllipseGeometry* eg = nullptr; f->CreateEllipseGeometry(D2D1::Ellipse(c, lblR, lblR), &eg);
+        ID2D1Layer* lyr = nullptr; dc->CreateLayer(nullptr, &lyr);
+        dc->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), eg), lyr);
+        DrawCoverBitmap(dc, art, D2D1::RectF(c.x - lblR, c.y - lblR, c.x + lblR, c.y + lblR));
+        dc->PopLayer(); lyr->Release(); eg->Release(); f->Release();
+    } else {
+        br->SetColor(C(0.88f, 0.25f, 0.28f, 0.92f));
+        dc->FillEllipse(D2D1::Ellipse(c, lblR, lblR), br);
+    }
+    // Tiny spinning orientation notch on label so rotation is subtly visible even without art
+    br->SetColor(C(1, 1, 1, 0.45f));
+    dc->FillEllipse(D2D1::Ellipse({ c.x, c.y - lblR * 0.65f }, 1.6f, 1.6f), br);
+    dc->SetTransform(oldTx);
+
+    // Center spindle hole
+    br->SetColor(C(.12f, .12f, .14f, 1.f));
+    dc->FillEllipse(D2D1::Ellipse(c, rad * 0.11f, rad * 0.11f), br);
+    br->SetColor(C(1, 1, 1, 0.25f));
+    dc->DrawEllipse(D2D1::Ellipse(c, rad * 0.11f, rad * 0.11f), br, 0.8f);
+
+    // Subtle tonearm pivoting onto record when playing
+    D2D1_POINT_2F pivot{ c.x + rad * 0.78f, c.y - rad * 0.72f };
+    D2D1_POINT_2F tip = playing ? D2D1_POINT_2F{ c.x + rad * 0.42f, c.y + rad * 0.28f }
+                                : D2D1_POINT_2F{ c.x + rad * 0.88f, c.y + rad * 0.16f };
+    br->SetColor(C(.82f, .84f, .88f, 0.85f));
+    dc->DrawLine(pivot, tip, br, 2.0f);
+    dc->FillEllipse(D2D1::Ellipse(pivot, 4.0f, 4.0f), br);
+}
+
+void PaintVinylExt(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Widget& w, const wex::State& st, bool dark) {
+    auto ink = dark ? WHITE : C(.10f, .10f, .12f);
+    auto muted = dark ? C(1, 1, 1, .64f) : C(.12f, .12f, .15f, .62f);
+    br->SetColor(g_vidroWidgets ? C(.06f, .07f, .09f, .12f) : dark ? C(.11f, .11f, .14f, .93f) : C(.97f, .97f, .99f, .98f));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, w.w, w.h), WidgetRadius(), WidgetRadius()), br);
+
+    ID2D1Bitmap* art = LoadExtArt(dc, w.id, st.art);
+    float angle = st.playing ? g_vinylAngle : 0.f;
+    std::wstring title  = !st.title.empty() ? st.title : L"Nothing Playing";
+    std::wstring artist = !st.subtitle.empty() ? st.subtitle : (!st.detail.empty() ? st.detail : L"Play music or podcasts");
+
+    auto drawSleeve = [&](D2D1_RECT_F r, float rad) {
+        if (art) {
+            ID2D1Factory* f = nullptr; dc->GetFactory(&f);
+            ID2D1RoundedRectangleGeometry* rg = nullptr; f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(r, rad, rad), &rg);
+            ID2D1Layer* lyr = nullptr; dc->CreateLayer(nullptr, &lyr);
+            dc->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), rg), lyr);
+            DrawCoverBitmap(dc, art, r);
+            dc->PopLayer(); lyr->Release(); rg->Release(); f->Release();
+        } else {
+            br->SetColor(dark ? C(1, 1, 1, .12f) : C(0, 0, 0, .08f));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br);
+            Txt(dc, br, L"\u266B", (r.right - r.left) * 0.36f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
+                D2D1::RectF(r.left, (r.top + r.bottom) * 0.5f - 18, r.right, (r.top + r.bottom) * 0.5f + 18), muted);
+        }
+        br->SetColor(C(1, 1, 1, 0.22f));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br, 0.9f);
+    };
+
+    auto drawControls = [&](float cx, float cy, float spread) {
+        br->SetColor(dark ? C(1, 1, 1, .14f) : C(0, 0, 0, .08f));
+        dc->FillEllipse(D2D1::Ellipse({ cx, cy }, 15, 15), br);
+        Txt(dc, br, L"\u23EE", 12.f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(cx - spread - 16, cy - 10, cx - spread + 16, cy + 10), ink);
+        Txt(dc, br, st.playing ? L"\u23F8" : L"\u25B6", 13.f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(cx - 14, cy - 10, cx + 14, cy + 10), ink);
+        Txt(dc, br, L"\u23ED", 12.f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(cx + spread - 16, cy - 10, cx + spread + 16, cy + 10), ink);
+    };
+
+    bool isSmall  = (w.w <= SMALL + 10);
+    bool isLarge  = (w.h > SMALL + 10);
+    if (isSmall) {
+        // Small (170x170): record sleeve left + peeking spinning vinyl right, track title + controls bottom
+        PaintVinylDisc(dc, br, art, { 112, 54 }, 40, angle, st.playing);
+        drawSleeve(D2D1::RectF(16, 14, 96, 94), 10);
+        Txt(dc, br, title, 12.f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(14, 100, w.w - 14, 118), ink);
+        Txt(dc, br, artist, 10.f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(14, 117, w.w - 14, 132), muted);
+        drawControls(w.w * 0.5f, w.h - 21.f, 40.f);
+    } else if (!isLarge) {
+        // Medium (364x170): sleeve + peeking spinning vinyl on left, title/artist/progress/controls on right
+        PaintVinylDisc(dc, br, art, { 132, 85 }, 58, angle, st.playing);
+        drawSleeve(D2D1::RectF(16, 25, 136, 145), 12);
+        float tx = 202.f;
+        Txt(dc, br, st.playing ? L"NOW PLAYING" : L"VINYL PLAYER", 9.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(tx, 18, w.w - 16, 32), muted);
+        Txt(dc, br, title, 15.f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(tx, 34, w.w - 16, 56), ink);
+        Txt(dc, br, artist, 12.f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(tx, 58, w.w - 16, 76), muted);
+        if (st.progress >= 0) {
+            br->SetColor(dark ? C(1, 1, 1, .16f) : C(0, 0, 0, .10f));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tx, 90, w.w - 18, 94), 2, 2), br);
+            if (st.progress > 0) {
+                br->SetColor(ui::Accent());
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tx, 90, tx + (w.w - 18 - tx) * st.progress / 100.f, 94), 2, 2), br);
+            }
+        }
+        drawControls((tx + w.w - 16) * 0.5f, w.h - 32.f, 44.f);
+    } else {
+        // Large (364x356): hero record sleeve + large spinning vinyl top half, rich metadata + controls bottom
+        PaintVinylDisc(dc, br, art, { 242, 118 }, 88, angle, st.playing);
+        drawSleeve(D2D1::RectF(24, 26, 208, 210), 14);
+        Txt(dc, br, title, 17.f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(20, 224, w.w - 20, 248), ink);
+        Txt(dc, br, artist, 13.f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1::RectF(20, 250, w.w - 20, 270), muted);
+        if (st.progress >= 0) {
+            br->SetColor(dark ? C(1, 1, 1, .16f) : C(0, 0, 0, .10f));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(32, 282, w.w - 32, 287), 2.5f, 2.5f), br);
+            if (st.progress > 0) {
+                br->SetColor(ui::Accent());
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(32, 282, 32 + (w.w - 64) * st.progress / 100.f, 287), 2.5f, 2.5f), br);
+            }
+        }
+        drawControls(w.w * 0.5f, w.h - 34.f, 62.f);
+    }
+}
+
 void PaintExtension(ID2D1DeviceContext* dc,ID2D1SolidColorBrush* br,const Widget& w,bool dark) {
     if(!w.ext)return;
     auto state=wex::Current(*w.ext);
+    if (state.tmpl == L"quotes") { PaintQuotesExt(dc, br, w, state, dark); return; }
+    if (state.tmpl == L"notion") { PaintNotionExt(dc, br, w, state, dark); return; }
+    if (state.tmpl == L"vinyl")  { PaintVinylExt(dc, br, w, state, dark); return; }
     auto ink=dark?WHITE:C(.10f,.10f,.12f), muted=dark?C(1,1,1,.65f):C(.1f,.1f,.12f,.65f);
     br->SetColor(g_vidroWidgets?C(.06f,.07f,.09f,.10f):dark?C(.14f,.14f,.17f,.88f):C(.97f,.97f,.99f,.97f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0,0,w.w,w.h),WidgetRadius(),WidgetRadius()),br);
@@ -1056,8 +1422,39 @@ wchar_t TamanhoDe(const Widget& wd) { return wd.h > SMALL + 1 ? L'g' : wd.w > SM
 
 Widget* Of(HWND h) { for (auto& w : g_w) if (w.wnd == h || w.back == h) return &w; return nullptr; }
 
-void Click(Widget& wd) {
-    if(wd.ext){wex::Invoke(*wd.ext);return;}
+void Click(Widget& wd, D2D1_POINT_2F pt = { -1, -1 }) {
+    if (wd.ext) {
+        auto st = wex::Current(*wd.ext);
+        if (st.tmpl == L"quotes" && pt.x >= 0) {
+            if (pt.y >= wd.h - 36 && pt.x >= wd.w - 60 && pt.x < wd.w - 34) {
+                std::wstring txt = L"\"" + (!st.body.empty() ? st.body : st.value) + L"\"";
+                if (!st.subtitle.empty()) txt += L" — " + st.subtitle;
+                ExtCopyClipboard(txt);
+                g_copiedWidgetId = wd.id; g_copiedUntil = GetTickCount64() + 1800ULL;
+                wex::InvokeToken(*wd.ext, L"copy");
+                Paint(wd);
+                return;
+            }
+            wex::InvokeToken(*wd.ext, L"refresh");
+            return;
+        }
+        if (st.tmpl == L"vinyl" && pt.x >= 0) {
+            bool isSmall = (wd.w <= SMALL + 10), isLarge = (wd.h > SMALL + 10);
+            float cx = isSmall ? wd.w * 0.5f : (!isLarge ? (202.f + wd.w - 16.f) * 0.5f : wd.w * 0.5f);
+            float cy = isSmall ? wd.h - 21.f : (!isLarge ? wd.h - 32.f : wd.h - 34.f);
+            float sp = isSmall ? 40.f : (!isLarge ? 44.f : 62.f);
+            if (fabsf(pt.y - cy) <= 24.f) {
+                if (fabsf(pt.x - (cx - sp)) <= 22.f) { SendMediaVk(VK_MEDIA_PREV_TRACK); wex::InvokeToken(*wd.ext, L"prev"); return; }
+                if (fabsf(pt.x - cx) <= 22.f) { SendMediaVk(VK_MEDIA_PLAY_PAUSE); wex::InvokeToken(*wd.ext, L"play_pause"); return; }
+                if (fabsf(pt.x - (cx + sp)) <= 22.f) { SendMediaVk(VK_MEDIA_NEXT_TRACK); wex::InvokeToken(*wd.ext, L"next"); return; }
+            }
+            SendMediaVk(VK_MEDIA_PLAY_PAUSE);
+            wex::InvokeToken(*wd.ext, L"play_pause");
+            return;
+        }
+        wex::Invoke(*wd.ext);
+        return;
+    }
     const wchar_t* target = nullptr;
     std::wstring url;
     switch (wd.kind) {
@@ -1705,7 +2102,11 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 if(d->rc>=0){SaveCell(*d);AnimateTo(*d,CellPx(GridNow(d->wnd),*d,d->rc,d->row));}
                 else Reflow();
                 Animate(true);
-            } else if (m == WM_LBUTTONUP) Click(*d);
+            } else if (m == WM_LBUTTONUP) {
+                POINT c{}; GetCursorPos(&c); ScreenToClient(d->wnd, &c);
+                float sc = d->renderScale > 0 ? d->renderScale : 1.f;
+                Click(*d, { (float)c.x / sc, (float)c.y / sc });
+            }
         }
         return 0;
     case WM_RBUTTONUP:
@@ -1818,11 +2219,37 @@ LRESULT CALLBACK TimerProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         bool below = false;
         if (checkZ) for (auto& w : g_w) if (w.on) { below = BelowDesktop(w); break; }
+        bool anyVinylPlaying = false;
         for (auto& w : g_w) {
             if (!w.on || w.rc<0) continue;
             if (below) PlaceAtDesktop(w);
-            if (all || w.kind == K_CLOCK || w.kind == K_WORLD || (w.ext && tick%5==0)) Paint(w);
+            if (w.ext) {
+                auto st = wex::Current(*w.ext);
+                if (st.tmpl == L"vinyl" && st.playing && w.wnd && IsWindowVisible(w.wnd)) anyVinylPlaying = true;
+            }
+            if (all || w.kind == K_CLOCK || w.kind == K_WORLD || w.ext) Paint(w);
         }
+        if (anyVinylPlaying && !g_vinylSpinOn) {
+            g_vinylSpinOn = true; g_vinylLastTick = GetTickCount64();
+            SetTimer(h, 3, 33, nullptr);
+        } else if (!anyVinylPlaying && g_vinylSpinOn) {
+            g_vinylSpinOn = false;
+            KillTimer(h, 3);
+        }
+        return 0;
+    }
+    if (m == WM_TIMER && wp == 3) {
+        ULONGLONG now = GetTickCount64();
+        float dt = std::min(0.1f, (now - g_vinylLastTick) / 1000.f);
+        g_vinylLastTick = now;
+        g_vinylAngle = fmodf(g_vinylAngle + dt * 36.f, 360.f);
+        bool stillPlaying = false;
+        for (auto& w : g_w) {
+            if (!w.on || w.rc < 0 || !w.ext || !w.wnd || !IsWindowVisible(w.wnd)) continue;
+            auto st = wex::Current(*w.ext);
+            if (st.tmpl == L"vinyl" && st.playing) { Paint(w); stillPlaying = true; }
+        }
+        if (!stillPlaying) { g_vinylSpinOn = false; KillTimer(h, 3); }
         return 0;
     }
     if (m == WM_TIMER && wp == 2) { Fetch(); return 0; }
