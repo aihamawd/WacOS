@@ -1,5 +1,5 @@
 #pragma once
-// WEX1: declarative, same-user extensions. No DLLs, scripts, commands or URLs.
+// WEX1 + WEXSTATE1/2/3: declarative, same-user extensions. No DLLs, scripts, commands or URLs.
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -11,6 +11,7 @@
 namespace wex {
 namespace fs=std::filesystem;
 struct Def { std::wstring id,name,kind,sizes,title,value,detail,action; fs::path file; };
+struct Item { std::wstring status,time,title,meta; };
 inline fs::path Root(){
     wchar_t p[32768]; DWORD n=GetEnvironmentVariableW(L"APPDATA",p,32768);
     return n&&n<32768?fs::path(p)/L"Shell"/L"extensions":fs::path();
@@ -51,7 +52,7 @@ inline std::vector<Def> Read(){
         }
         std::sort(files.begin(),files.end());
         for(auto& p:files){
-            if(out.size()>=16)break;
+            if(out.size()>=32)break;
             if(fs::file_size(p,ec)>8192||ec)continue;
             auto stem=p.stem().wstring();if(!Token(stem))continue;
             std::ifstream f(p,std::ios::binary);std::string line;
@@ -67,7 +68,6 @@ inline std::vector<Def> Read(){
     }catch(...){}
     return out;
 }
-// Widget definitions are freshly read independently from the startup control catalogue.
 inline bool SameDefinition(const Def& a,const Def& b){
     return a.id==b.id&&a.name==b.name&&a.kind==b.kind&&a.sizes==b.sizes&&
         a.title==b.title&&a.value==b.value&&a.detail==b.detail&&a.action==b.action&&a.file==b.file;
@@ -77,12 +77,12 @@ inline std::vector<Def> WidgetCatalog(){
     defs.erase(std::remove_if(defs.begin(),defs.end(),[](const Def& d){return d.kind!=L"widget"&&d.kind!=L"both";}),defs.end());
     return defs;
 }
-inline std::vector<Def>& MutableCatalog(){static auto defs=[](){auto v=Read();v.reserve(16);return v;}();return defs;}
+inline std::vector<Def>& MutableCatalog(){static auto defs=[](){auto v=Read();v.reserve(32);return v;}();return defs;}
 inline const std::vector<Def>& Catalog(){return MutableCatalog();}
 inline bool RefreshCatalog(){
     auto& defs=MutableCatalog();bool changed=false;
     for(auto& d:Read()){
-        if(defs.size()>=16)break;
+        if(defs.size()>=32)break;
         if(std::none_of(defs.begin(),defs.end(),[&](const Def& old){return old.id==d.id;})){
             defs.push_back(std::move(d));changed=true;
         }
@@ -90,16 +90,66 @@ inline bool RefreshCatalog(){
     return changed;
 }
 inline const Def* Find(const std::wstring& id){for(auto& d:Catalog())if(d.id==id)return &d;return nullptr;}
-struct State{std::wstring value,detail;bool active=false,live=false;int progress=-1;};
+struct State{
+    std::wstring value,detail;
+    bool active=false,live=false;
+    int progress=-1;
+    // WEXSTATE3 rich declarative fields (optional)
+    std::wstring tmpl,title,subtitle,badge,body,accent,art,variant;
+    bool playing=false,offline=false;
+    std::vector<Item> items;
+};
 inline State ReadState(const Def& d){
     State s{d.value,d.detail,false,false};
     try{
         auto p=d.file;p.replace_extension(L".state");std::error_code ec;
-        if(!PlainFile(p)||fs::file_size(p,ec)>4096||ec)return s;
+        if(!PlainFile(p)||fs::file_size(p,ec)>32768||ec)return s;
         auto age=fs::file_time_type::clock::now()-fs::last_write_time(p,ec);
-        if(ec||age>std::chrono::seconds(180)||age< -std::chrono::seconds(30))return {L"--",L"Provider offline",false,false};
         std::ifstream f(p,std::ios::binary);std::string line;
         if(!std::getline(f,line))return s;if(!line.empty()&&line.back()=='\r')line.pop_back();
+        if(line=="WEXSTATE3"){
+            State r{}; r.live=true;
+            // WEXSTATE3 allows cached snapshots even if provider hasn't refreshed in >180s (marked offline=true)
+            if(ec||age>std::chrono::seconds(300)||age< -std::chrono::seconds(60)) r.offline=true;
+            while(std::getline(f,line)){
+                if(!line.empty()&&line.back()=='\r')line.pop_back();
+                if(line.empty())continue;
+                size_t eq=line.find('=');
+                if(eq==std::string::npos||eq==0)continue;
+                std::string k=line.substr(0,eq), val=line.substr(eq+1);
+                if(k=="item"){
+                    if(r.items.size()>=12)continue;
+                    auto cols=Fields(val);
+                    Item it{};
+                    if(cols.size()>=1)it.status=cols[0].substr(0,24);
+                    if(cols.size()>=2)it.time=cols[1].substr(0,32);
+                    if(cols.size()>=3)it.title=cols[2].substr(0,96);
+                    if(cols.size()>=4)it.meta=cols[3].substr(0,64);
+                    r.items.push_back(std::move(it));
+                    continue;
+                }
+                std::wstring wv=Decode(val);
+                if(k=="template")r.tmpl=wv.substr(0,24);
+                else if(k=="variant")r.variant=wv.substr(0,32);
+                else if(k=="title")r.title=wv.substr(0,96);
+                else if(k=="subtitle")r.subtitle=wv.substr(0,96);
+                else if(k=="badge")r.badge=wv.substr(0,32);
+                else if(k=="body")r.body=wv.substr(0,360);
+                else if(k=="value")r.value=wv.substr(0,64);
+                else if(k=="detail")r.detail=wv.substr(0,128);
+                else if(k=="accent")r.accent=wv.substr(0,16);
+                else if(k=="art")r.art=wv.substr(0,260);
+                else if(k=="active")r.active=(wv==L"1"||wv==L"true");
+                else if(k=="playing")r.playing=(wv==L"1"||wv==L"true");
+                else if(k=="offline")r.offline=r.offline||(wv==L"1"||wv==L"true");
+                else if(k=="progress"&&!wv.empty()&&wv.size()<=3&&wv.find_first_not_of(L"0123456789")==std::wstring::npos){
+                    int pr=std::stoi(wv);if(pr>=0&&pr<=100)r.progress=pr;
+                }
+            }
+            if(r.title.empty())r.title=d.title;
+            return r;
+        }
+        if(ec||age>std::chrono::seconds(180)||age< -std::chrono::seconds(30))return {L"--",L"Provider offline",false,false};
         bool v2=line=="WEXSTATE2";if((!v2&&line!="WEXSTATE1")||!std::getline(f,line))return s;
         auto v=Fields(line);
         if(v.size()==(v2?4:3)&&v[0].size()<=32&&v[1].size()<=96&&(v[2]==L"0"||v[2]==L"1")){
@@ -112,20 +162,20 @@ inline State ReadState(const Def& d){
     return s;
 }
 inline State Current(const Def& d){
-    // Rendering can run at compositor frame rate. Read at most once a second per extension.
     struct Entry{ULONGLONG at=0;State state;};
     static std::map<std::wstring,Entry> cache;
     auto& entry=cache[d.id];auto now=GetTickCount64();
     if(!entry.at||now-entry.at>=1000){entry.state=ReadState(d);entry.at=now;}
     return entry.state;
 }
-inline bool Invoke(const Def& d){
-    if(!Token(d.action)||d.action==L"none"||!PlainFile(d.file))return false;
+inline bool InvokeToken(const Def& d,const std::wstring& tok){
+    if(!Token(tok)||tok==L"none"||!PlainFile(d.file))return false;
     auto p=d.file;p.replace_extension(L".action");
-    HANDLE h=CreateFileW(p.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    HANDLE h=CreateFileW(p.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(h==INVALID_HANDLE_VALUE)return false;
-    std::string a;for(auto c:d.action)a.push_back(static_cast<char>(c));a+="\n";DWORD n=0;
+    std::string a;for(auto c:tok)a.push_back(static_cast<char>(c));a+="\n";DWORD n=0;
     bool ok=WriteFile(h,a.data(),(DWORD)a.size(),&n,nullptr)&&n==a.size();CloseHandle(h);
     if(!ok)DeleteFileW(p.c_str());return ok;
 }
+inline bool Invoke(const Def& d){ return InvokeToken(d,d.action); }
 }
