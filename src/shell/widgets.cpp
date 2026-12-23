@@ -698,8 +698,8 @@ void PaintSun(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, ID2D1StrokeStyle
 struct ExtArtCache {
     std::wstring path;
     FILETIME mtime{};
-    ID2D1DeviceContext* dc = nullptr;
-    ID2D1Bitmap* bmp = nullptr;
+    UINT w = 0, h = 0;
+    std::vector<BYTE> px;
 };
 std::map<std::wstring, ExtArtCache> g_extArt;
 float g_vinylAngle = 0.f;
@@ -717,36 +717,37 @@ D2D1_COLOR_F ParseHexColor(const std::wstring& hex, D2D1_COLOR_F fb) {
     return fb;
 }
 
-ID2D1Bitmap* LoadExtArt(ID2D1DeviceContext* dc, const std::wstring& wid, const std::wstring& path) {
+ID2D1Bitmap* CreateExtArtBitmap(ID2D1DeviceContext* dc, const std::wstring& wid, const std::wstring& path) {
     if (!dc || path.empty()) return nullptr;
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return nullptr;
     auto& e = g_extArt[wid];
-    if (e.bmp && e.dc == dc && e.path == path &&
-        e.mtime.dwLowDateTime == fad.ftLastWriteTime.dwLowDateTime &&
-        e.mtime.dwHighDateTime == fad.ftLastWriteTime.dwHighDateTime)
-        return e.bmp;
-    if (e.bmp) { e.bmp->Release(); e.bmp = nullptr; }
-    e.path = path; e.mtime = fad.ftLastWriteTime; e.dc = dc;
-    IWICImagingFactory* f = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)))) {
-        IWICBitmapDecoder* dec = nullptr; IWICBitmapFrameDecode* fr = nullptr; IWICFormatConverter* cv = nullptr;
-        if (SUCCEEDED(f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) &&
-            SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(f->CreateFormatConverter(&cv)) &&
-            SUCCEEDED(cv->Initialize(fr, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
-            UINT w = 0, h = 0; cv->GetSize(&w, &h);
-            if (w > 0 && h > 0 && w <= 4096 && h <= 4096) {
-                std::vector<BYTE> px((size_t)w * h * 4);
-                if (SUCCEEDED(cv->CopyPixels(nullptr, w * 4, (UINT)px.size(), px.data()))) {
-                    D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-                    dc->CreateBitmap(D2D1::SizeU(w, h), px.data(), w * 4, bp, &e.bmp);
+    if (e.px.empty() || e.path != path ||
+        e.mtime.dwLowDateTime != fad.ftLastWriteTime.dwLowDateTime ||
+        e.mtime.dwHighDateTime != fad.ftLastWriteTime.dwHighDateTime) {
+        e.px.clear(); e.w = 0; e.h = 0; e.path = path; e.mtime = fad.ftLastWriteTime;
+        IWICImagingFactory* f = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)))) {
+            IWICBitmapDecoder* dec = nullptr; IWICBitmapFrameDecode* fr = nullptr; IWICFormatConverter* cv = nullptr;
+            if (SUCCEEDED(f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) &&
+                SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(f->CreateFormatConverter(&cv)) &&
+                SUCCEEDED(cv->Initialize(fr, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
+                UINT w = 0, h = 0; cv->GetSize(&w, &h);
+                if (w > 0 && h > 0 && w <= 4096 && h <= 4096) {
+                    e.px.resize((size_t)w * h * 4);
+                    if (SUCCEEDED(cv->CopyPixels(nullptr, w * 4, (UINT)e.px.size(), e.px.data()))) { e.w = w; e.h = h; }
+                    else e.px.clear();
                 }
             }
+            if (cv) cv->Release(); if (fr) fr->Release(); if (dec) dec->Release();
+            f->Release();
         }
-        if (cv) cv->Release(); if (fr) fr->Release(); if (dec) dec->Release();
-        f->Release();
     }
-    return e.bmp;
+    if (!e.w || !e.h || e.px.size() != (size_t)e.w * e.h * 4) return nullptr;
+    ID2D1Bitmap* bmp = nullptr;
+    auto bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (FAILED(dc->CreateBitmap(D2D1::SizeU(e.w, e.h), e.px.data(), e.w * 4, bp, &bmp))) return nullptr;
+    return bmp;
 }
 
 void DrawCoverBitmap(ID2D1DeviceContext* dc, ID2D1Bitmap* bmp, D2D1_RECT_F dst) {
@@ -981,7 +982,7 @@ void PaintVinylExt(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Widge
     br->SetColor(g_vidroWidgets ? C(.06f, .07f, .09f, .12f) : dark ? C(.11f, .11f, .14f, .93f) : C(.97f, .97f, .99f, .98f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, w.w, w.h), WidgetRadius(), WidgetRadius()), br);
 
-    ID2D1Bitmap* art = LoadExtArt(dc, w.id, st.art);
+    ID2D1Bitmap* art = CreateExtArtBitmap(dc, w.id, st.art);
     float angle = st.playing ? g_vinylAngle : 0.f;
     std::wstring title  = !st.title.empty() ? st.title : L"Nothing Playing";
     std::wstring artist = !st.subtitle.empty() ? st.subtitle : (!st.detail.empty() ? st.detail : L"Play music or podcasts");
@@ -1054,6 +1055,7 @@ void PaintVinylExt(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Widge
         }
         drawControls(w.w * 0.5f, w.h - 34.f, 62.f);
     }
+    if (art) art->Release();
 }
 
 void PaintExtension(ID2D1DeviceContext* dc,ID2D1SolidColorBrush* br,const Widget& w,bool dark) {
