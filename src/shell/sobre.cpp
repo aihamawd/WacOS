@@ -24,7 +24,7 @@ const float W = 280;
 // Mac OS X Leopard (About This Mac do 10.5): 280 × 384, janela cinza 232 com a barra de 22, maçã prateada, "Mac OS X",
 // a versão, "Atualização de Software…", Processador / Memória / Disco de Inicialização, "Mais Informações…" e o rodapé
 #define LEO (liquid::Leopard())
-#define H (LEO ? 384.f : (GG && ModoPC()) ? 535.f : GG ? 487.f : ModoPC() ? 550.f : 474.f)
+#define H (LEO ? 384.f : (GG && ModoPC()) ? 512.f : GG ? 487.f : ModoPC() ? 512.f : 474.f)
 const float LIGHT_PITCH = 23, LIGHT_R = 7;  // padrão do projeto (o do Monitor de Atividade)
 // Tahoe (guia macOS26-Theme-Reference, seção 9.1): janela só com título = cantos de 16 e o 1º botão em x 9, y 9
 // (centro 16, 16); Sequoia: cantos de 10, centro em 19, 14
@@ -37,11 +37,11 @@ const float YEAR_CY = 262;
 #define ROW0_CY (GG ? 285.5f : 295.7f)
 #define ROW_PITCH (GG ? 16.f : 15.2f)
 const float COL_SPLIT = 119, COL_GAP = 10;
-#define BTN_TOP ((GG && ModoPC()) ? 426.f : GG ? 376.5f : ModoPC() ? 446.f : 370.4f)
-#define BTN_H (GG ? 24.f : 20.f)
-#define REG_CY ((GG && ModoPC()) ? 470.f : GG ? 422.f : ModoPC() ? 487.f : 411.f)
-#define TM_CY ((GG && ModoPC()) ? 485.f : GG ? 437.f : ModoPC() ? 501.f : 425.f)
-#define RIGHTS_CY ((GG && ModoPC()) ? 499.f : GG ? 451.f : ModoPC() ? 515.4f : 439.4f)
+#define BTN_TOP ((GG && ModoPC()) ? 412.f : GG ? 376.5f : ModoPC() ? 412.f : 370.4f)
+#define BTN_H (GG || liquid::On() ? 24.f : 20.f)
+#define REG_CY ((GG && ModoPC()) ? 452.f : GG ? 422.f : ModoPC() ? 452.f : 411.f)
+#define TM_CY ((GG && ModoPC()) ? 462.f : GG ? 437.f : ModoPC() ? 462.f : 425.f)
+#define RIGHTS_CY ((GG && ModoPC()) ? 476.f : GG ? 451.f : ModoPC() ? 476.f : 439.4f)
 
 HWND g_wnd, g_back;
 bool g_glass, g_active;
@@ -127,8 +127,8 @@ const PcInfo& Pc() {
         fac->Release();
         if (!i.gpu.empty() && bestVram >= (1ull << 20)) {
             wchar_t vb[32];
-            if (bestVram >= (1ull << 30)) swprintf_s(vb, L" %llu GB", (unsigned long long)((bestVram + (1ull << 29)) >> 30));
-            else swprintf_s(vb, L" %llu MB", (unsigned long long)((bestVram + (1ull << 19)) >> 20));
+            if (bestVram >= (1ull << 30)) swprintf_s(vb, L" %llu\u00A0GB", (unsigned long long)((bestVram + (1ull << 29)) >> 30));
+            else swprintf_s(vb, L" %llu\u00A0MB", (unsigned long long)((bestVram + (1ull << 19)) >> 20));
             i.gpu += vb;
         }
     }
@@ -138,7 +138,7 @@ const PcInfo& Pc() {
             if (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) { i.gpu = dd.DeviceString; break; }
     }
     ULONGLONG kb = 0;
-    if (GetPhysicallyInstalledSystemMemory(&kb)) { swprintf_s(b, L"%llu GB", (kb + 512 * 1024) / (1024 * 1024)); i.ram = b; }
+    if (GetPhysicallyInstalledSystemMemory(&kb)) { swprintf_s(b, L"%llu\u00A0GB", (kb + 512 * 1024) / (1024 * 1024)); i.ram = b; }
     else i.ram = Memoria();
     // Append real RAM speed & DDR type from SMBIOS Type 17 (e.g. "16 GB 3200 MHz DDR4")
     if (UINT smSz = GetSystemFirmwareTable('RSMB', 0, nullptr, 0); smSz > 8) {
@@ -169,7 +169,7 @@ const PcInfo& Pc() {
             }
             const wchar_t* ddr = bestType == 0x1A ? L"DDR4" : bestType == 0x22 ? L"DDR5" : bestType == 0x18 ? L"DDR3" :
                                  bestType == 0x1E ? L"LPDDR4" : bestType == 0x23 ? L"LPDDR5" : bestType == 0x1D ? L"LPDDR3" : L"";
-            if (bestSpeed > 0) { swprintf_s(b, L" %u MHz", bestSpeed); i.ram += b; }
+            if (bestSpeed > 0) { swprintf_s(b, L" %u\u00A0MHz", bestSpeed); i.ram += b; }
             if (ddr[0]) { i.ram += L" "; i.ram += ddr; }
         }
     }
@@ -224,7 +224,7 @@ void Text(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const std::wstring& 
             tf->SetTextAlignment(al);
     } else tf = ui::Format(size, wgt, false, al);
     if (!tf) return;
-    tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    tf->SetParagraphAlignment(wrap ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     tf->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
     // texto mais largo que o espaço (nomes de placa de vídeo, processador...): corta com "…"
     IDWriteInlineObject* dots = nullptr;
@@ -391,9 +391,8 @@ void Paint() {
         if (g_glass) backdrop::Fade(g_back, mo.fade, mo.scale, wpx / 2.f, hpx / 2.f);
         return;
     }
-    if (!g_glass || (liquid::On()&&!GG)) {
-        // Tahoe utility panel must not inherit the clear-glass user tint setting.
-        br->SetColor(dark ? D2D1::ColorF(0.145f, 0.145f, 0.15f) : D2D1::ColorF(liquid::On()&&!GG?.95f:.93f, liquid::On()&&!GG?.95f:.93f, liquid::On()&&!GG?.96f:.94f));
+    if (!g_glass) {
+        br->SetColor(dark ? D2D1::ColorF(0.145f, 0.145f, 0.15f) : D2D1::ColorF(0.95f, 0.95f, 0.96f));
         dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, W, H), RADIUS, RADIUS), br);
     }
     // borda: linha clara por dentro (escuro) / escura (claro)
@@ -439,7 +438,7 @@ void Paint() {
         if (!GG) Text(dc, br, L"2025", 11, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(0, YEAR_CY - 8, W, YEAR_CY + 8), text2);  // macOS 27: sem o ano
     }
 
-    const wchar_t* macVer = GG ? L"Golden Gate 27.2.1" : liquid::On() ? L"Tahoe 26.7.2" : L"Sequoia 15.3";
+    const wchar_t* macVer = GG ? L"Golden Gate 27.2.1" : liquid::On() ? L"Tahoe 26.7.5" : L"Sequoia 15.3";
     std::wstring rows[6][2] = {
         { L"Chip", L"Apple M4 Max" },
         { Tr(L"Memória"), Tr(L"128 GB") },
@@ -448,75 +447,85 @@ void Paint() {
     };
     int nrows = 4;
     if (pc) {
+        std::wstring diskLbl = Tr(L"Disco de Inicialização");
+        if (diskLbl == L"Startup Disk") diskLbl = L"Startup disk";
         rows[0][0] = Tr(L"Processador");            rows[0][1] = info.cpu;
         rows[1][0] = Tr(L"Gráficos");               rows[1][1] = info.gpu;
         rows[2][0] = Tr(L"Memória");                rows[2][1] = info.ram;
-        rows[3][0] = Tr(L"Disco de Inicialização"); rows[3][1] = info.disco;
+        rows[3][0] = diskLbl;                       rows[3][1] = info.disco;
         rows[4][0] = Tr(L"Número de série");        rows[4][1] = g_serial;
         rows[5][0] = L"macOS";                      rows[5][1] = macVer;
         nrows = 6;
     }
-    float row0 = ROW0_CY + (pc && GG ? 6.f : 0.f);  // macOS 27: abaixo da linha do fabricante
-    float split = pc ? 96.f : COL_SPLIT;  // este PC: nomes de processador e placa de vídeo mais longos
-    const bool tahoe=liquid::On()&&!GG;
-    float nextY=row0-8;
+    float row0 = ROW0_CY + (pc && GG ? 6.f : 0.f);
+    float split = pc ? 104.f : COL_SPLIT;
+    const float rightMargin = 22.f;
+    const bool tahoe = liquid::On() && !GG;
+    float nextY = row0 - 7.f;
     for (int i = 0; i < nrows; i++) {
         float cy = row0 + i * ROW_PITCH;
-        float rowH=16;
-        if(pc&&tahoe){
-            // Keep all hardware rows within the information area, expanding long values
-            // only as far as the existing More Info button permits.
-            const float available=BTN_TOP-6-nextY-(nrows-i-1)*ROW_PITCH;
-            IDWriteTextFormat* fmt=ui::Format(11,DWRITE_FONT_WEIGHT_NORMAL);
-            if(fmt){
+        float rowH = 16.f;
+        if (pc && tahoe) {
+            const float available = BTN_TOP - 10.f - nextY - (nrows - i - 1) * ROW_PITCH;
+            IDWriteTextFormat* fmt = ui::Format(11, DWRITE_FONT_WEIGHT_NORMAL);
+            if (fmt) {
                 fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                IDWriteTextLayout* lay=nullptr;
-                if(SUCCEEDED(ui::dw->CreateTextLayout(rows[i][1].c_str(),(UINT32)rows[i][1].size(),fmt,W-8-split-COL_GAP,80,&lay))){
-                    DWRITE_TEXT_METRICS m{};if(SUCCEEDED(lay->GetMetrics(&m)))rowH=std::max(16.f,std::min(m.height+2,std::max(16.f,available)));
+                IDWriteTextLayout* lay = nullptr;
+                if (SUCCEEDED(ui::dw->CreateTextLayout(rows[i][1].c_str(), (UINT32)rows[i][1].size(), fmt, W - rightMargin - split - COL_GAP, 80, &lay))) {
+                    DWRITE_TEXT_METRICS m{};
+                    if (SUCCEEDED(lay->GetMetrics(&m))) rowH = std::max(16.f, std::min(std::ceil(m.height) + 3.f, std::max(16.f, available)));
                     lay->Release();
                 }
                 fmt->Release();
             }
-            cy=nextY+8;nextY+=rowH;
+            cy = nextY + 7.f;
+            nextY += rowH;
         }
-        Text(dc, br, rows[i][0], 11, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, D2D1::RectF(0, cy - 8, split, cy + 8), text);
-        Text(dc, br, rows[i][1], 11, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(split + COL_GAP, cy - 8, W - 8, cy - 8 + rowH),
-             dark ? D2D1::ColorF(1, 1, 1, 0.80f) : D2D1::ColorF(0, 0, 0, 0.75f),false,false,pc&&tahoe);
+        Text(dc, br, rows[i][0], 11, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, D2D1::RectF(20.f, cy - 7.f, split, cy + 7.f), text);
+        Text(dc, br, rows[i][1], 11, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(split + COL_GAP, cy - 7.f, W - rightMargin, cy - 7.f + rowH),
+             dark ? D2D1::ColorF(1, 1, 1, 0.78f) : D2D1::ColorF(0, 0, 0, 0.75f), false, false, pc && tahoe);
     }
 
-    // botão "Mais Informações…": cinza translúcido, largura do texto
+    // botão "Mais Informações…": pílula translúcida limpa (macOS Tahoe)
     std::wstring more = Tr(L"Mais Informações…");
-    IDWriteTextFormat* tb = ui::Format(13, DWRITE_FONT_WEIGHT_NORMAL);
-    float tw = tb ? ui::TextWidth(tb, more) : 110;
+    IDWriteTextFormat* tb = ui::Format(12, DWRITE_FONT_WEIGHT_MEDIUM);
+    float tw = tb ? ui::TextWidth(tb, more) : 88;
     if (tb) tb->Release();
-    float bw = std::ceil(tw + 24);
+    float bw = std::ceil(tw + 26);
     g_btn = D2D1::RectF((W - bw) / 2, BTN_TOP, (W + bw) / 2, BTN_TOP + BTN_H);
     bool down = g_press == 1 && g_hover == 1;
-    br->SetColor(dark ? D2D1::ColorF(1, 1, 1, down ? 0.36f : 0.24f) : D2D1::ColorF(0, 0, 0, down ? 0.16f : 0.08f));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(g_btn, 6, 6), br);
+    float btnRad = tahoe ? (BTN_H / 2.f) : 6.f;
+    br->SetColor(dark ? D2D1::ColorF(1, 1, 1, down ? 0.28f : 0.15f) : D2D1::ColorF(0, 0, 0, down ? 0.16f : 0.08f));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(g_btn, btnRad, btnRad), br);
     if (!dark) {
         br->SetColor(D2D1::ColorF(0, 0, 0, 0.10f));
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(g_btn.left + 0.5f, g_btn.top + 0.5f, g_btn.right - 0.5f, g_btn.bottom - 0.5f), 5.5f, 5.5f), br, 1);
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(g_btn.left + 0.5f, g_btn.top + 0.5f, g_btn.right - 0.5f, g_btn.bottom - 0.5f), btnRad - 0.5f, btnRad - 0.5f), br, 1);
     }
-    Text(dc, br, more, 13, DWRITE_FONT_WEIGHT_NORMAL, C, g_btn, text);
+    Text(dc, br, more, 12, DWRITE_FONT_WEIGHT_MEDIUM, C, g_btn, text);
 
-    // rodapé
-    std::wstring reg = Tr(L"Certificação Regulatória");
-    IDWriteTextFormat* tr = ui::Format(11, DWRITE_FONT_WEIGHT_NORMAL);
-    float rw = tr ? ui::TextWidth(tr, reg) : 120;
-    if (tr) tr->Release();
-    g_reg = D2D1::RectF((W - rw) / 2 - 2, REG_CY - 8, (W + rw) / 2 + 2, REG_CY + 8);
-    Text(dc, br, reg, 11, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(0, REG_CY - 8, W, REG_CY + 8),
-         g_hover == 2 ? text : text2, true);
-    Text(dc, br, Tr(L"™ e © 1983-2025 Apple Inc."), 11, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(0, TM_CY - 8, W, TM_CY + 8), text2);
-    Text(dc, br, Tr(L"Todos os direitos reservados."), 11, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(0, RIGHTS_CY - 8, W, RIGHTS_CY + 8), text2);
+    // rodapé (Tahoe: sem link "Regulatory Certification", apenas copyright 1983-2026)
+    if (!tahoe) {
+        std::wstring reg = Tr(L"Certificação Regulatória");
+        IDWriteTextFormat* tr = ui::Format(11, DWRITE_FONT_WEIGHT_NORMAL);
+        float rw = tr ? ui::TextWidth(tr, reg) : 120;
+        if (tr) tr->Release();
+        g_reg = D2D1::RectF((W - rw) / 2 - 2, REG_CY - 8, (W + rw) / 2 + 2, REG_CY + 8);
+        Text(dc, br, reg, 11, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(0, REG_CY - 8, W, REG_CY + 8),
+             g_hover == 2 ? text : text2, true);
+    } else {
+        g_reg = {};
+    }
+    std::wstring copyLine = Tr(L"™ e © 1983-2025 Apple Inc.");
+    if (size_t p = copyLine.find(L"2025"); p != std::wstring::npos) copyLine.replace(p, 4, L"2026");
+    if (size_t p = copyLine.find(L"1983-2026"); p != std::wstring::npos) copyLine.replace(p, 9, L"1983\u20132026");
+    Text(dc, br, copyLine, 10.5f, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(0, TM_CY - 8, W, TM_CY + 8), text2);
+    Text(dc, br, Tr(L"Todos os direitos reservados."), 10.5f, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(0, RIGHTS_CY - 8, W, RIGHTS_CY + 8), text2);
 
     br->Release();
     ui::GpuEnd(g_s);
-    // vidro fosco de janela do Mac: bem desfocado mesmo com a "Transparência do vidro" no mínimo (antes dava
-    // para ler o que estava atrás); a cor do papel de parede passa, o desenho não
+    // Subtle macOS vibrancy wallpaper leak behind the dark/light frosted About This Mac panel
     if (g_glass) backdrop::SetPieces(g_back, (float)wpx, (float)hpx, { { D2D1::RectF(0, 0, (float)wpx, (float)hpx), RADIUS * sc } },
-                                     dark ? D2D1::ColorF(0.12f, 0.12f, 0.13f, tahoe?.88f:.72f) : D2D1::ColorF(tahoe?.96f:.93f, tahoe?.96f:.93f, tahoe?.97f:.94f, tahoe?.90f:.55f), tahoe?40.f:30.f);
+                                     dark ? D2D1::ColorF(0.10f, 0.105f, 0.125f, tahoe ? 0.78f : 0.72f) : D2D1::ColorF(tahoe ? 0.95f : 0.93f, tahoe ? 0.95f : 0.93f, tahoe ? 0.96f : 0.94f, tahoe ? 0.82f : 0.55f), tahoe ? 38.f : 30.f);
     anim::Panel mo = anim::PanelIn(anim::Now() - g_openAt);  // aparece com a mola comum, em volta do centro
     ui::GpuMotion(g_s, mo.scale, wpx / 2.f, hpx / 2.f, mo.fade);
     if (g_glass) backdrop::Fade(g_back, mo.fade, mo.scale, wpx / 2.f, hpx / 2.f);
