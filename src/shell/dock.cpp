@@ -856,10 +856,13 @@ std::vector<BYTE> Jail(UINT w, UINT h, const std::vector<BYTE>& src, bool dark) 
         float cov = std::clamp(0.5f - d, 0.f, 1.f);
         if (cov <= 0) continue;
         float t = py / Hh;  // degradê de cima para baixo
-        float c = dark ? (0.30f - 0.08f * t) : (0.96f - 0.10f * t);
-        BYTE v = (BYTE)std::lround(c * 255 * cov), al = (BYTE)std::lround(255 * cov);
+        float c = dark ? (0.175f - 0.095f * t) : (0.96f - 0.10f * t);
+        BYTE vr = (BYTE)std::lround(c * 255 * cov);
+        BYTE vg = vr;
+        BYTE vb = (BYTE)std::lround(std::min(1.f, c + (dark ? 0.008f : 0.f)) * 255 * cov);
+        BYTE al = (BYTE)std::lround(255 * cov);
         BYTE* o = &out[((size_t)y * w + x) * 4];
-        o[0] = o[1] = o[2] = v; o[3] = al;
+        o[0] = vb; o[1] = vg; o[2] = vr; o[3] = al;
     }
     float s = 0.70f, ox = W * (1 - s) / 2, oy = Hh * (1 - s) / 2;
     for (UINT y = 0; y < h; y++) for (UINT x = 0; x < w; x++) {
