@@ -10,6 +10,7 @@ inline constexpr std::wstring_view Name(std::wstring_view id){
         {L"com.apple.finder",L"Finder"},{L"com.apple.mobilephone",L"Phone"},
         {L"com.apple.helpviewer",L"Tips"},{L"com.apple.tips",L"Tips"},
         {L"com.apple.mobilesms",L"Messages"},{L"com.apple.dt.xcode",L"Xcode"},
+        {L"com.apple.iphonesimulator",L"Simulator"},
         {L"com.apple.safari",L"Safari"},{L"com.apple.mail",L"Mail"},
         {L"com.apple.facetime",L"FaceTime"},{L"com.apple.appstore",L"App Store"},
         {L"com.apple.activitymonitor",L"Activity Monitor"},{L"com.apple.addressbook",L"Contacts"},
