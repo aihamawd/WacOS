@@ -259,13 +259,13 @@ static bool V14RefractGlyphs(ID2D1DeviceContext* dc, ID2D1Image* mask, ID2D1Bitm
         // Real macOS Tahoe Lock Screen clock: softly diffused, vividly hue-tinted frosted vibrancy
         // (luminous lavender over dark purple, warm frosted crimson over red, airy white over sky).
         bgBlur->SetInput(0, bg);
-        bgBlur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, capsule ? 4.f : 12.f);
+        bgBlur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, capsule ? 4.f : 5.0f);
         bgBlur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
         sat->SetInputEffect(0, bgBlur);
         sat->SetValue(D2D1_SATURATION_PROP_SATURATION, capsule ? 1.05f : 1.55f);
         warp->SetInputEffect(0, sat);
         warp->SetInputEffect(1, map);
-        warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_SCALE, capsule ? 8.f : 20.f);
+        warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_SCALE, capsule ? 8.f : 28.f);
         warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT, D2D1_CHANNEL_SELECTOR_R);
         warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT, D2D1_CHANNEL_SELECTOR_G);
 
@@ -275,11 +275,11 @@ static bool V14RefractGlyphs(ID2D1DeviceContext* dc, ID2D1Image* mask, ID2D1Bitm
             tone._44 = 1.f;
             tone._51 = 0.28f; tone._52 = 0.29f; tone._53 = 0.30f;
         } else {
-            // Vibrant frosted lift (0.58x saturated diffused wallpaper + 0.44 luminous frost floor):
-            // never flat opaque grey and never dark/hollow over black wallpapers.
-            tone._11 = tone._22 = tone._33 = 0.58f;
+            // Balanced Tahoe molded crystal glass (0.62x refracted diffused wallpaper + 0.38 luminous lift)
+            // so the digits feel genuinely glassy & translucent while staying bright over dark wallpapers.
+            tone._11 = tone._22 = tone._33 = 0.62f;
             tone._44 = 1.f;
-            tone._51 = 0.44f; tone._52 = 0.45f; tone._53 = 0.47f;
+            tone._51 = 0.38f; tone._52 = 0.39f; tone._53 = 0.42f;
         }
         body->SetInputEffect(0, warp);
         ok = ok && SUCCEEDED(body->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, tone));
@@ -365,13 +365,13 @@ static void V14GlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx,
             bevel->SetInput(0, mask);
             bevel->SetInputEffect(1, soft);
             bevel->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_IN);
-            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.08f * a), nullptr);
+            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.14f * a), nullptr);
             dc->DrawImage(bevel);
             dc->PopLayer();
         }
     }
 
-    // Whisper-thin, delicate glass edge sheen (no thick/bright white outline).
+    // Razor-sharp 1px molded crystal catchlight (matching zoomed macOS Tahoe 9:04): crisp top-left + subtle bottom-right.
     if (mask) {
         ID2D1Effect *shift = nullptr, *edge = nullptr, *edgeBlur = nullptr;
         if (SUCCEEDED(dc->CreateEffect(CLSID_D2D12DAffineTransform, &shift)) &&
@@ -382,11 +382,11 @@ static void V14GlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx,
             edge->SetInputEffect(1, shift);
             edge->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_DESTINATION_OUT);
             edgeBlur->SetInputEffect(0, edge);
-            edgeBlur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 0.35f);
+            edgeBlur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 0.25f);
             for (int side = 0; side < 2; ++side) {
                 shift->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
-                    D2D1::Matrix3x2F::Translation(side ? -0.65f : 0.75f, side ? -0.70f : 0.85f));
-                dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), (side ? 0.08f : 0.18f) * a), nullptr);
+                    D2D1::Matrix3x2F::Translation(side ? -0.85f : 1.00f, side ? -0.90f : 1.05f));
+                dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), (side ? 0.34f : 0.55f) * a), nullptr);
                 dc->DrawImage(edgeBlur);
                 dc->PopLayer();
             }
