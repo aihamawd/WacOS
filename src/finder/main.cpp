@@ -5,6 +5,7 @@
 //   Arquivos.exe [pasta]
 
 #include "finder.h"
+#include "picker-parity-local.h"
 #include "../comum/mackeys-local.h"
 #include "../comum/localvolumes.h"
 #include "../comum/bidi-local.h"
@@ -16,6 +17,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <map>
+#include <sstream>
 #include <wincodec.h>
 #include <shellapi.h>
 #include <dbt.h>  // WM_DEVICECHANGE: pendrive/HD externo conectado ou tirado
@@ -47,6 +49,8 @@
 #include "../comum/vidro.h"
 #include "pastacor.h"  // Personalizar Pasta: cor e símbolo
 #include "../comum/fileprogress.h"
+#include "../comum/ajustes_arquivo.h"
+#include "../comum/official-app-routing-local.h"
 #include "../comum/abrircom.h"  // áudio abre no Música
 #include "../comum/semaforo.h"
 #include "../comum/leopard.h"  // tema Mac OS X Leopard: barra metálica unificada
@@ -145,6 +149,21 @@ void ExePath(wchar_t* out, DWORD n) {
     if (g_finderNativo || g_finderEmbutido) { wcsncpy_s(out, n, (g_dirNativo + L"\\WacOSFinder.exe").c_str(), _TRUNCATE); return; }
     GetModuleFileNameW(nullptr, out, n);
 }
+static std::wstring OfficialArchiveExe(){
+    wchar_t exe[MAX_PATH]{};ExePath(exe,MAX_PATH);PathRemoveFileSpecW(exe);
+    return std::wstring(exe)+L"\\WacOSArchiveUtility.exe";
+}
+static bool UseArchiveUtility(){
+    PWSTR p=nullptr;std::map<std::wstring,std::wstring> m;
+    if(FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData,0,nullptr,&p)))return false;
+    std::wstring file=std::wstring(p)+L"\\Shell\\ajustes.txt";CoTaskMemFree(p);
+    return ajarq::Ler(file,m)&&(m.count(L"usar_arquivador")==0||m[L"usar_arquivador"]==L"1")&&officialapps::FileExists(OfficialArchiveExe());
+}
+static bool LaunchArchive(HWND owner,officialapps::ArchiveAction action,const std::vector<std::wstring>& paths,const std::wstring& dir){
+    if(!UseArchiveUtility())return false;
+    auto args=officialapps::Arguments(action,paths);
+    return !args.empty()&&officialapps::Launch(owner,OfficialArchiveExe(),args,dir);
+}
 static bool g_reserva;  // Finder escondido de reserva (mantido pelo Shell), esperando um pedido
 
 static std::wstring g_folder;  // vazio quando a "pasta" aberta é uma etiqueta
@@ -153,8 +172,10 @@ const int VIEW_COMPUTER = tags::COUNT;  // g_tagView especial: "Este Computador"
 static bool ComputerGrid(){return g_tagView==VIEW_COMPUTER;}
 const int VIEW_TRASH = tags::COUNT + 1;  // g_tagView especial: a Lixeira (do Windows), dentro do Finder
 const int VIEW_SMART = tags::COUNT + 2;  // Leopard, "Buscar por": VIEW_SMART + 0..5 (search::Smart)
+const int VIEW_NETWORK = VIEW_SMART + 6; // native Network namespace, not a filesystem folder
 const wchar_t* SMART_NAMES[6] = { L"Hoje", L"Ontem", L"Semana Passada", L"Todas as Imagens", L"Todos os Filmes", L"Todos os Documentos" };
 static std::wstring VirtualName(int v) {
+    if(v==VIEW_NETWORK)return TrPick(L"Rede",L"Network");
     if (v >= VIEW_SMART && v < VIEW_SMART + 6) return Tr(SMART_NAMES[v - VIEW_SMART]);
     return v == VIEW_COMPUTER ? TrPick(L"Computador",L"Computer") : v == VIEW_TRASH ? Tr(L"Lixeira") : Tr(tags::names[v]);
 }
@@ -218,7 +239,7 @@ static bool PickerShows(bool dir, const std::wstring& name) {
     if (g_pick.types.empty()) return true;
     std::wstring spec = g_pick.types[std::clamp(g_pick.type, 0, (int)g_pick.types.size() - 1)].second;
     if (spec.empty() || spec == L"*.*" || spec == L"*") return true;
-    return PathMatchSpecExW(name.c_str(), spec.c_str(), PMSF_MULTIPLE) == S_OK;
+    return PickerParity::Matches(name,spec);
 }
 static bool g_searching;
 static std::wstring CurrentTitle();
@@ -862,7 +883,12 @@ static bool SearchExpanded() { return g_searchFocus || !g_search.text.empty() ||
 // Tahoe: um botão só para a visão (ícone da atual + ⌃⌄), como no macOS 26
 static bool Golden();
 // macOS 27 Golden Gate: os quatro modos de visualização voltam a ficar abertos numa cápsula (se couber)
-static bool WideToolbar() { return Golden() ? ClientDip().width - Lay::SIDEBAR_W >= 560 : !g_tahoe && ClientDip().width - Lay::SIDEBAR_W >= 650; }  // estreita: seletor de visão vira um botão (650 = botões da direita + voltar/avançar + um pedaço do título)
+static bool WideToolbar() {
+    float available=ClientDip().width-Lay::SIDEBAR_W;
+    if(Golden())return available>=560;
+    if(g_tahoe)return available>=(SearchExpanded()?870.f:650.f);
+    return available>=650;
+}  // estreita: seletor de visão vira um botão (650 = botões da direita + voltar/avançar + um pedaço do título)
 
 static D2D1_RECT_F ToolRect(int k) {
     auto s = ClientDip();
@@ -933,7 +959,11 @@ static D2D1_RECT_F ToolRect(int k) {
         if (k == TB_SHARE) return share;
         D2D1_RECT_F group = bx(share.left - G, B);
         if (k == TB_GROUP) return group;
-        if (k == TB_V_ICONS) return bx(group.left - G, B);
+        if (!WideToolbar()) return k == TB_V_ICONS ? bx(group.left - G,B) : D2D1_RECT_F{0,0,0,0};
+        if (k >= TB_V_ICONS && k <= TB_V_GALLERY) {
+            float x=group.left-G-4*B+(k-TB_V_ICONS)*B;
+            return D2D1_RECT_F{x,cy-B/2,x+B,cy+B/2};
+        }
         return { 0, 0, 0, 0 };
     }
     auto box = [&](float right, float w) { return D2D1_RECT_F{ right - w, cy - h, right, cy + h }; };
@@ -989,6 +1019,7 @@ static D2D1_POINT_2F LightCenter(int k) {
 
 static int HitLight(D2D1_POINT_2F p) {
     for (int k = 0; k < 3; k++) {
+        if(g_pick.on&&k==1)continue;
         auto c = LightCenter(k);
         if (std::fabs(p.x - c.x) <= 8 && std::fabs(p.y - c.y) <= 8) return k;
     }
@@ -1426,6 +1457,17 @@ static void RefreshTagView() {
 }
 
 static void NavigateTag(int t) {
+    if(t==VIEW_NETWORK){
+        // Explorer owns discovery, SMB authentication and network namespace.
+        // No port scanning, credential dialogs or discovery-policy changes here.
+        wchar_t windows[MAX_PATH]{};
+        GetWindowsDirectoryW(windows,MAX_PATH);
+        std::wstring explorer=std::wstring(windows)+L"\\explorer.exe";
+        auto r=ShellExecuteW(g_hwnd,L"open",explorer.c_str(),L"shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",nullptr,SW_SHOWNORMAL);
+        Log(L"network namespace handoff: %ls (%lld)",reinterpret_cast<INT_PTR>(r)>32?L"ok":L"failed",(long long)reinterpret_cast<INT_PTR>(r));
+        if(reinterpret_cast<INT_PTR>(r)<=32)Flash(TrPick(L"Nao foi possivel abrir Rede",L"Could not open Network"));
+        return;
+    }
     if (g_renameIdx >= 0) EndRename(false);
     if (!g_folder.empty()) { g_back.push_back(g_folder); g_fwd.clear(); }
     if (g_notifyId) { SHChangeNotifyDeregister(g_notifyId); g_notifyId = 0; }
@@ -1638,6 +1680,7 @@ static void Open(int i) {
         DWORD a = t.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(t.c_str());
         if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) { Navigate(t); return; }
     }
+    if (LaunchArchive(g_hwnd,officialapps::ArchiveAction::Open,{e.path},g_folder)) return;
     if (AbrirNoAppMac(e.path)) return;  // áudio: no Música (como no Mac), não no Media Player
     ShellExecuteW(g_hwnd, nullptr, e.path.c_str(), nullptr, g_folder.c_str(), SW_SHOWNORMAL);
 }
@@ -1935,7 +1978,10 @@ static Palette ColorsBase();
 static Palette Colors() {  // Tahoe: o fundo da janela leva 10 % da cor do papel de parede (tahoe::Tint)
     Palette p = ColorsBase();
     if (g_tahoe && tahoe::Golden()) p.content = g_dark ? D2D1::ColorF(30 / 255.f, 30 / 255.f, 30 / 255.f, 1) : D2D1::ColorF(1, 1, 1, 1);  // Golden Gate: branco puro (medido)
-    else if (g_tahoe) p.content = tahoe::Tint(p.content);
+    else if (g_tahoe) {
+        p.content = g_dark ? D2D1::ColorF(.13f,.13f,.135f,1) : D2D1::ColorF(1,1,1,1);
+        p.side = g_dark ? D2D1::ColorF(.125f,.14f,.16f,.97f) : D2D1::ColorF(.94f,.96f,.98f,.97f);
+    }
     p.accent = tahoe::Accent(false);  // Ajustes > Aparência > Cor de destaque (seleção, ícones da barra lateral...)
     if (!g_tahoe && tahoe::Leopard()) p.side = leopard::Sidebar(g_winActive, g_dark);  // Leopard: barra lateral azul-acinzentada, opaca
     return p;
@@ -2444,6 +2490,10 @@ static void DrawLights(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br) {
     ID2D1Factory* f = nullptr; dc->GetFactory(&f);
     for (int k = 0; k < 3; k++) {
         auto c = LightCenter(k);
+        if(g_pick.on&&k==1){
+            br->SetColor(g_dark?D2D1::ColorF(.24f,.24f,.25f):D2D1::ColorF(.839f,.839f,.839f));
+            dc->FillEllipse(D2D1::Ellipse(c,7,7),br);continue;
+        }
         if (lit) br->SetColor(fill[k]);
         else br->SetColor(g_dark ? D2D1::ColorF(0.24f, 0.24f, 0.25f) : D2D1::ColorF(0.839f, 0.839f, 0.839f));  // inativa: cinza
         dc->FillEllipse(D2D1::Ellipse(c, 7, 7), br);
@@ -2491,6 +2541,145 @@ static D2D1_RECT_F SidePanelRect() {
 }
 
 static float g_sideClipTop = Lay::SIDE_TOP;  // Tahoe (cena): a lista rola até o alto do painel, por baixo dos botões
+// Tahoe sidebar symbols: native D2D vector strokes, independent of system accent.
+// Reuse installed SF Symbol outlines. Cache geometry, never the accent color.
+static bool DrawSideSF(ID2D1DeviceContext* dc,const wchar_t* name,float x,float y,ID2D1SolidColorBrush* br){
+    if(!name)return false;
+    struct Symbol{ID2D1PathGeometry* g=nullptr;D2D1_RECT_F bounds{};};
+    static std::map<std::wstring,Symbol> cache;
+    auto it=cache.find(name);
+    if(it==cache.end()){
+        Symbol sym;
+        wchar_t exe[MAX_PATH]{};ExePath(exe,MAX_PATH);PathRemoveFileSpecW(exe);PathRemoveFileSpecW(exe);
+        std::wstring path=std::wstring(exe)+L"\\icones\\simbolos\\"+name+L".svg";
+        // In an isolated build only, locate the installed read-only asset pack.
+        if(GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES){
+            wchar_t local[MAX_PATH]{};GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH);
+            path=std::wstring(local)+L"\\Programs\\WacOS\\icones\\simbolos\\"+name+L".svg";
+        }
+        HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+        if(file!=INVALID_HANDLE_VALUE){
+            DWORD n=GetFileSize(file,nullptr),got=0;
+            if(n>0&&n<262144){
+                std::string xml(n,' ');ReadFile(file,xml.data(),n,&got,nullptr);xml.resize(got);
+                auto start=xml.find(" d='");
+                if(start!=std::string::npos){
+                    start+=4;auto end=xml.find('\'',start);
+                    if(end!=std::string::npos){
+                        auto data=xml.substr(start,end-start);std::replace(data.begin(),data.end(),',',' ');
+                        std::istringstream in(data);ID2D1Factory* factory=nullptr;dc->GetFactory(&factory);
+                        ID2D1GeometrySink* sink=nullptr;
+                        if(factory&&SUCCEEDED(factory->CreatePathGeometry(&sym.g))&&SUCCEEDED(sym.g->Open(&sink))){
+                            sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+                            bool figure=false,valid=true;char cmd;
+                            auto point=[&](){D2D1_POINT_2F p{};if(!(in>>p.x>>p.y))valid=false;return p;};
+                            while(in>>cmd){
+                                if(cmd=='M'){if(figure)sink->EndFigure(D2D1_FIGURE_END_OPEN);auto q=point();if(!valid)break;sink->BeginFigure(q,D2D1_FIGURE_BEGIN_FILLED);figure=true;}
+                                else if(cmd=='L'&&figure){auto q=point();if(!valid)break;sink->AddLine(q);}
+                                else if(cmd=='Q'&&figure){auto q=point(),r=point();if(!valid)break;sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(q,r));}
+                                else if(cmd=='C'&&figure){auto q=point(),r=point(),s=point();if(!valid)break;sink->AddBezier(D2D1::BezierSegment(q,r,s));}
+                                else if(cmd=='Z'&&figure){sink->EndFigure(D2D1_FIGURE_END_CLOSED);figure=false;}
+                                else{valid=false;break;}
+                            }
+                            if(figure)sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            HRESULT hr=sink->Close();sink->Release();
+                            if(!valid||FAILED(hr)||FAILED(sym.g->GetBounds(nullptr,&sym.bounds))||sym.bounds.right<=sym.bounds.left||sym.bounds.bottom<=sym.bounds.top){sym.g->Release();sym.g=nullptr;}
+                        }else if(sym.g){sym.g->Release();sym.g=nullptr;}
+                        if(factory)factory->Release();
+                    }
+                }
+            }
+            CloseHandle(file);
+        }
+        it=cache.emplace(name,sym).first;
+    }
+    const auto& sym=it->second;if(!sym.g)return false;
+    auto b=sym.bounds;
+    float k=std::min(17.5f/(b.right-b.left),16.f/(b.bottom-b.top));
+    D2D1_MATRIX_3X2_F prev{};dc->GetTransform(&prev);
+    dc->SetTransform(D2D1::Matrix3x2F::Translation(-(b.left+b.right)*.5f,-(b.top+b.bottom)*.5f)*D2D1::Matrix3x2F::Scale(k,-k)*D2D1::Matrix3x2F::Translation(x,y)*prev);
+    dc->FillGeometry(sym.g,br);dc->DrawGeometry(sym.g,br,1.f);
+    dc->SetTransform(prev);return true;
+}
+// Native masks are immutable CPU data, safe across D2D target recreation.
+#include "finder-native-sidebar-local.h"
+static bool DrawNativeSidebarMask(ID2D1DeviceContext* dc,wchar_t glyph,float x,float y,ID2D1SolidColorBrush* br){
+    const auto m=FinderNativeSidebar::Get(glyph);
+    if(!m.a)return false;
+    std::vector<unsigned char> bgra(size_t(m.w)*m.h*4,0);
+    for(size_t i=0;i<size_t(m.w)*m.h;++i)bgra[i*4+3]=m.a[i];
+    ID2D1Bitmap* mask=nullptr;ID2D1RenderTarget* rt=dc;
+    const auto props=D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),96.f,96.f);
+    if(FAILED(rt->CreateBitmap(D2D1::SizeU(m.w,m.h),bgra.data(),m.w*4,props,&mask)))return false;
+    auto old=rt->GetAntialiasMode();rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    auto dst=D2D1::RectF(x-m.dw*.5f,y-m.dh*.5f,x+m.dw*.5f,y+m.dh*.5f);
+    rt->FillOpacityMask(mask,br,D2D1_OPACITY_MASK_CONTENT_GRAPHICS,&dst,nullptr);
+    rt->SetAntialiasMode(old);mask->Release();return true;
+}
+static void DrawMacSideIcon(ID2D1DeviceContext* dc,const SideEntry& e,float x,float y,ID2D1SolidColorBrush* br){
+    // Computer/drive location rows retain their own icons; Favorites use
+    // native masks in all modern themes and the existing accent brush.
+    if(e.tag!=VIEW_COMPUTER&&e.tag!=VIEW_TRASH&&!e.cosmetic&&DrawNativeSidebarMask(dc,e.glyph,x,y,br))return;
+    const wchar_t* symbol=nullptr;
+    if(e.tag==VIEW_TRASH)symbol=L"trash";
+    else if(e.tag==VIEW_COMPUTER)symbol=L"desktopcomputer";
+    else if(e.tag==VIEW_NETWORK)symbol=L"network";
+    else if(e.cosmetic||e.label==L"AirDrop")symbol=nullptr;
+    else switch(e.glyph){
+        case 0xE7F4:symbol=L"display";break;
+        case 0xE896:symbol=L"arrow.down.circle.fill";break;
+        case 0xE8D6:symbol=L"music.note";break;
+        case 0xE91B:symbol=L"photo.on.rectangle";break;
+        case 0xE753:symbol=L"icloud";break;
+        case 0xEDA2:symbol=L"internaldrive.fill";break;
+        case 0xE88E:symbol=L"externaldrive.fill";break;
+        case 0xE8B7:symbol=L"folder";break;
+        default:break;
+    }
+    if(DrawSideSF(dc,symbol,x,y,br))return;
+    auto l=[&](float a,float b,float c,float d){Line(dc,br,x+a,y+b,x+c,y+d,1.35f);};
+    auto rr=[&](float a,float b,float c,float d,float r=1.3f){dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x+a,y+b,x+c,y+d),r,r),br,1.35f);};
+    auto el=[&](float a,float b,float r){dc->DrawEllipse(D2D1::Ellipse({x+a,y+b},r,r),br,1.35f);};
+    auto dot=[&](float a,float b,float r){dc->FillEllipse(D2D1::Ellipse({x+a,y+b},r,r),br);};
+    auto path=[&](std::initializer_list<D2D1_POINT_2F> pts,bool close=false){
+        if(pts.size()<2)return;auto it=pts.begin();auto prev=*it++;
+        const auto start=prev;for(;it!=pts.end();++it){l(prev.x,prev.y,it->x,it->y);prev=*it;}if(close)l(prev.x,prev.y,start.x,start.y);
+    };
+    if(e.label==L"AirDrop"){
+        for(float r:{3.7f,6.1f,8.5f})for(int j=0;j<30;++j){
+            float a=(35.f+290.f*j/30.f)*.01745329252f,b=(35.f+290.f*(j+1)/30.f)*.01745329252f;
+            l(r*sinf(a),1+r*cosf(a),r*sinf(b),1+r*cosf(b));
+        }
+        dot(0,1,1.3f);return;
+    }
+    if(e.tag==VIEW_TRASH){rr(-5,-5,5,8,1);l(-7,-5,7,-5);l(-2,-8,2,-8);l(-2,-2,-2,5);l(2,-2,2,5);return;}
+    if(e.tag==VIEW_COMPUTER){rr(-9,-7,9,4,1);l(0,4,0,7);l(-5,8,5,8);return;}
+    if(e.tag==VIEW_NETWORK){el(0,0,8);dc->DrawEllipse(D2D1::Ellipse({x,y},3.6f,8),br,1.35f);l(-7.7f,0,7.7f,0);l(-6,-4,6,-4);l(-6,4,6,4);return;}
+    switch(e.glyph){
+    case 0xE823: el(0,0,7.7f);l(0,-4.5f,0,0);l(0,0,3,0);break;
+    case 0xE902: rr(-9,-6,6,7,1.3f);l(-8,-3,-3,-3);el(6,-5,2.1f);l(3,0,9,0);break;
+    case 0xE71D: l(-6.5f,7,1.5f,-8);l(-1.5f,-8,6.5f,7);l(-8,2,8,2);break;
+    case 0xE7F4: rr(-9,-7,9,7,1.5f);l(-7,-3,7,-3);break;
+    case 0xE8A5: path({{-5,-8},{2,-8},{7,-3},{7,8},{-5,8}},true);path({{2,-8},{2,-3},{7,-3}});break;
+    case 0xE896: el(0,0,7.7f);l(0,-4,0,4);path({{-3,1},{0,4},{3,1}});break;
+    case 0xE714: rr(-9,-7,9,7,1);l(-5,-7,-5,7);l(5,-7,5,7);for(float yy:{-3.f,3.f}){l(-9,yy,-5,yy);l(5,yy,9,yy);}break;
+    case 0xE8D6: l(-1,4,-1,-7);l(-1,-7,7,-9);l(7,-9,7,1);l(-1,-3,7,-5);dot(-3,5,2.7f);dot(5,2,2.7f);break;
+    case 0xE91B: rr(-9,-7,9,7,1.5f);dot(-4,-2,1.5f);path({{-8,5},{-3,0},{0,3},{4,-2},{8,3}});break;
+    case 0xE80F: path({{-9,-1},{0,-8},{9,-1}});path({{-6,-3},{-6,8},{-1,8},{-1,2},{2,2},{2,8},{6,8},{6,-3}});break;
+    case 0xE753: {
+        ID2D1Factory* fac=nullptr;dc->GetFactory(&fac);ID2D1PathGeometry* g=nullptr;ID2D1GeometrySink* s=nullptr;
+        if(fac&&SUCCEEDED(fac->CreatePathGeometry(&g))&&SUCCEEDED(g->Open(&s))){
+            s->BeginFigure({x-5,y+6},D2D1_FIGURE_BEGIN_HOLLOW);
+            s->AddBezier(D2D1::BezierSegment({x-12,y+6},{x-11,y-2},{x-6,y-2}));
+            s->AddBezier(D2D1::BezierSegment({x-4,y-10},{x+5,y-10},{x+6,y-2}));
+            s->AddBezier(D2D1::BezierSegment({x+13,y-2},{x+12,y+6},{x+5,y+6}));
+            s->EndFigure(D2D1_FIGURE_END_CLOSED);s->Close();dc->DrawGeometry(g,br,1.35f,g_round);
+        }if(s)s->Release();if(g)g->Release();if(fac)fac->Release();break;
+    }
+    case 0xEDA2: case 0xE88E: path({{-8,2},{-5,-6},{5,-6},{8,2}});rr(-9,2,9,7,1.4f);dot(5,4.5f,.75f);break;
+    default: if(!DrawSideSF(dc,L"folder",x,y,br))path({{-9,-5},{-3,-5},{-1,-3},{9,-3},{9,7},{-9,7}},true);break;
+    }
+}
 static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br) {
     const float dx = g_tahoe ? 4.f : 0.f;  // Tahoe: conteúdo um pouco para dentro do painel
     dc->PushAxisAlignedClip(D2D1::RectF(0, g_sideClipTop, Lay::SIDEBAR_W, ClientDip().height - (g_tahoe && !Golden() ? 9 : 0)), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -2581,7 +2770,7 @@ static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
             dc->FillEllipse(D2D1::Ellipse({ 24.7f + dx, y + Lay::SIDE_ROW_H / 2 }, 5, 5), br);
         } else {
             // os ícones da barra lateral na cor de destaque (Ajustes > Aparência), mais clara no escuro, como no Mac
-            br->SetColor(tahoe::Accent(g_dark));
+            br->SetColor(g_tahoe && !Golden() && !cur ? pal.text : tahoe::Accent(g_dark));
             // Leopard: as pastinhas azuis coloridas do 10.5 (16 px); o resto em cinza-azulado
             bool pasta = s.glyph == 0xE7F4 || s.glyph == 0xE8A5 || s.glyph == 0xE896 || s.glyph == 0xE91B || s.glyph == 0xE8D6 ||
                          s.glyph == 0xE714 || s.glyph == 0xE80F || s.glyph == 0xE8B7;
@@ -2589,6 +2778,7 @@ static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
             const wchar_t* leoIcon = nullptr;  // Leopard: o ícone colorido do item, como na barra lateral do 10.5
             if (leoSide) {
                 if (s.tag == VIEW_COMPUTER) leoIcon = L"side computador";
+                else if(s.tag==VIEW_NETWORK)leoIcon=L"side rede";
                 else if (s.tag >= VIEW_SMART && s.tag < VIEW_SMART + 6) leoIcon = s.tag < VIEW_SMART + 3 ? L"side recentes" : L"side inteligente";
                 else switch (s.glyph) {
                     case 0xE823: leoIcon = L"side recentes"; break;   case 0xE71D: leoIcon = L"side aplicativos"; break;
@@ -2600,24 +2790,10 @@ static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
                     default: leoIcon = L"side pasta"; break;
                 }
             }
-            if(s.cosmetic){
-                // AirDrop symbol: concentric open arcs and central point.
-                float cx=24.7f+dx, ay=cy+1.f;
-                for(float radius:{3.6f,5.9f,8.0f}){
-                    for(int j=0;j<24;++j){
-                        float a=(35.f+290.f*j/24.f)*.01745329252f;
-                        float b=(35.f+290.f*(j+1)/24.f)*.01745329252f;
-                        Line(dc,br,cx+radius*sinf(a),ay+radius*cosf(a),
-                            cx+radius*sinf(b),ay+radius*cosf(b),1.f);
-                    }
-                }
-                dc->FillEllipse(D2D1::Ellipse({cx,ay},1.25f,1.25f),br);
-            }
-            else if (leoIcon && DrawLeoPng(dc, leoIcon, D2D1::RectF(16.7f + dx, cy - 8, 32.7f + dx, cy + 8))) {}
-            else if (leoSide && pasta) DrawFolder(dc, D2D1::RectF(16.7f + dx, cy - 8, 32.7f + dx, cy + 8), s.glyph == 0xE8B7 ? 0 : s.glyph, br);
+            if(leoIcon && DrawLeoPng(dc,leoIcon,D2D1::RectF(16.7f+dx,cy-8,32.7f+dx,cy+8))) {}
             else {
-                if (leoSide) br->SetColor(cur ? D2D1::ColorF(1, 1, 1, 1) : D2D1::ColorF(96 / 255.f, 110 / 255.f, 128 / 255.f, 1));
-                DrawGlyph(dc, s.glyph, D2D1::RectF(15.7f + dx, y, 33.7f + dx, y + Lay::SIDE_ROW_H), br);
+                if(leoSide)br->SetColor(cur?D2D1::ColorF(1,1,1,1):D2D1::ColorF(96/255.f,110/255.f,128/255.f,1));
+                DrawMacSideIcon(dc,s,24.7f+dx,cy,br);
             }
         }
         br->SetColor(g_tahoe && cur ? tahoe::Accent(g_dark) : leoSide && cur ? D2D1::ColorF(1, 1, 1, 1) : pal.text);
@@ -2628,7 +2804,7 @@ static void DrawSidebar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
 }
 
 static float TextWidth(const std::wstring& s, IDWriteTextFormat* tf);  // mais abaixo
-static void DrawToolbar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br) {
+static void DrawToolbar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br, bool opticalScene) {
     D2D1_COLOR_F dim = g_dark ? D2D1::ColorF(1, 1, 1, 0.16f) : D2D1::ColorF(0, 0, 0, 0.18f);
     D2D1_COLOR_F icon = g_dark ? D2D1::ColorF(1, 1, 1, 0.78f) : D2D1::ColorF(0, 0, 0, 0.68f);
     int selCount = SelCount();
@@ -2683,7 +2859,8 @@ static void DrawToolbar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
             if (r.right <= r.left) return;
             r.left -= padX; r.right += padX;
             r.top = Lay::TOOL_CY - half; r.bottom = Lay::TOOL_CY + half;
-            tahoe::Capsule(dc, br, r, -1, g_dark);
+            if(!opticalScene||!tahoe::ToolbarGlass(dc,br,r,g_dark))
+                tahoe::Capsule(dc,br,r,-1,g_dark);
             // ponteiro em cima: o brilho especular acende e a luz vem do lado dele (guia, seções 3.2 e 29.1)
             if (g_hoverTool >= 0 && g_toolMouse.x >= r.left && g_toolMouse.x < r.right && g_toolMouse.y >= r.top && g_toolMouse.y < r.bottom) {
                 float lpx = g_toolLuz.x >= 0 ? g_toolLuz.x : g_toolMouse.x, lpy = g_toolLuz.y >= 0 ? g_toolLuz.y : g_toolMouse.y;
@@ -2774,15 +2951,22 @@ static void DrawToolbar(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
     if (g_hoverTitle) DrawFolder(dc, D2D1::RectF(tx, Lay::TOOL_CY - 9, tx + 18, Lay::TOOL_CY + 9), 0, br);
     std::wstring title = CurrentTitle();
     float titleRight = ToolRect(TB_V_ICONS).left - 12;
-    br->SetColor(pal.text);
-    dc->DrawTextW(title.c_str(), (UINT32)title.size(), g_tfTitle, D2D1::RectF(tx + (g_hoverTitle ? 25 : 0), Lay::TOOL_CY - 13, titleRight, Lay::TOOL_CY + 13), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    auto titleRect=D2D1::RectF(tx+(g_hoverTitle?25:0),Lay::TOOL_CY-13,titleRight,Lay::TOOL_CY+13);
+    const bool shaded=g_tahoe&&!Golden()&&g_scroll>8.f;
+    if(shaded&&!g_dark){
+        auto shadow=titleRect;shadow.top+=.65f;shadow.bottom+=.65f;
+        br->SetColor(D2D1::ColorF(0,0,0,.30f));
+        dc->DrawTextW(title.c_str(),(UINT32)title.size(),g_tfTitle,shadow,br,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    br->SetColor(shaded?D2D1::ColorF(1,1,1,1):pal.text);
+    dc->DrawTextW(title.c_str(),(UINT32)title.size(),g_tfTitle,titleRect,br,D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
     if (!SearchExpanded()) return;
     auto sr = ToolRect(TB_SEARCH);  // campo de busca aberto
     if (g_tahoe) {
         D2D1_RECT_F cr{ sr.left, Lay::TOOL_CY - 18, sr.right, Lay::TOOL_CY + 18 };
-        tahoe::Capsule(dc, br, cr, -1, g_dark);
+        if(!opticalScene||!tahoe::ToolbarGlass(dc,br,cr,g_dark))tahoe::Capsule(dc,br,cr,-1,g_dark);
         if (g_searchFocus) {
             br->SetColor(D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, 0.55f));
             dc->DrawRoundedRectangle(D2D1::RoundedRect(Inflate(cr, 1.5f), 19.5f, 19.5f), br, 3);
@@ -4657,6 +4841,7 @@ static void Render() {
     dc->Clear(D2D1::ColorF(0, 0, 0, 0));
     float winR = g_tahoe ? tahoe::Radius(g_hwnd) : 0;
     bool winClip = g_tahoe && tahoe::PushWindowClip(dc, s, winR);
+    bool opticalScene=false;
     if (Golden()) {
         pal.bar = pal.content;
         tahoe::SetPanel(g_hwnd, D2D1::RectF(0, 0, 0, 0), 0);
@@ -4665,29 +4850,11 @@ static void Render() {
         br->SetColor(pal.content);
         dc->FillRectangle(D2D1::RectF(Lay::SIDEBAR_W, 0, s.width, s.height), br);
     } else if (g_tahoe) {
-        // Tahoe: a janela inteira na cor do conteúdo, com a barra lateral num painel de vidro flutuante
-        // (o desfoque da janela aparece só dentro dele); barras de cima e de baixo sem faixa nem divisa
-        pal.bar = pal.content;
-        D2D1_RECT_F panel = SidePanelRect();
-        tahoe::SetPanel(g_hwnd, panel, SidePanelR());
-        ID2D1Factory* f = nullptr; dc->GetFactory(&f);
-
-        ID2D1RectangleGeometry* all = nullptr; ID2D1PathGeometry* hole = nullptr; ID2D1PathGeometry* rest = nullptr;
-        f->CreateRectangleGeometry(D2D1::RectF(0, 0, s.width, s.height), &all);
-        hole = tahoe::Squircle(f, panel, SidePanelR());  // canto contínuo
-        f->CreatePathGeometry(&rest);
-        ID2D1GeometrySink* sk = nullptr;
-        if (all && hole && rest && SUCCEEDED(rest->Open(&sk))) {
-            all->CombineWithGeometry(hole, D2D1_COMBINE_MODE_EXCLUDE, nullptr, sk);
-            sk->Close(); sk->Release();
-            br->SetColor(pal.content);
-            dc->FillGeometry(rest, br);
-        }
-        if (rest) rest->Release();
-        if (all) all->Release();
-        f->Release();
-        br->SetColor(g_dark ? D2D1::ColorF(0, 0, 0, 0.10f) : D2D1::ColorF(1, 1, 1, 0.18f));  // tinta do painel
-        if (hole) { dc->FillGeometry(hole, br); hole->Release(); }
+        // Full window base. The sidebar is painted later, on top of the veil.
+        pal.bar=pal.content;
+        tahoe::SetPanel(g_hwnd,D2D1::RectF(0,0,0,0),0);
+        br->SetColor(pal.content);
+        dc->FillRectangle(D2D1::RectF(0,0,s.width,s.height),br);
     } else {
         br->SetColor(pal.side);
         dc->FillRectangle(D2D1::RectF(0, 0, Lay::SIDEBAR_W, s.height), br);
@@ -4696,12 +4863,22 @@ static void Render() {
     }
     ID2D1DeviceContext* idc = g_tahoe ? tahoe::SceneBegin(dc, 0, s, g_dpi) : nullptr;
     if (idc) {  // Tahoe: o conteúdo rola por baixo da barra de ferramentas, desfocado e sumindo (sem faixa opaca)
+        if(!Golden())idc->Clear(pal.content);
         g_itemsScene = true;
         DrawItems(idc, pal, br);
         g_itemsScene = false;
-        tahoe::SceneEnd(0);
+        const bool sceneReady=tahoe::SceneEnd(0);
         { static int n; if (n++ < 2) Log(L"cena: conteúdo %.2f %.2f %.2f %.2f", pal.content.r, pal.content.g, pal.content.b, pal.content.a); }
-        tahoe::SceneDraw(dc, 0, D2D1::RectF(Lay::SIDEBAR_W, 0, s.width, s.height - Lay::FOOTER_H), Lay::TOOLBAR_H + 10, D2D1::ColorF(pal.content.r, pal.content.g, pal.content.b, 0.9f));
+        const float scrollAlpha = std::clamp(g_scroll / 16.f, 0.f, 1.f);
+        const auto toolbarVeil = Golden() ? D2D1::ColorF(pal.content.r, pal.content.g, pal.content.b, .9f) :
+            (g_dark ? D2D1::ColorF(0.04f, 0.04f, 0.05f, 0.22f * scrollAlpha) : D2D1::ColorF(0.04f, 0.05f, 0.07f, 0.23f * scrollAlpha));
+        const float band = Lay::TOOLBAR_H + (Golden() ? 10.f : 2.f);
+        // The feather begins just inside the adjoining edge, then reaches full strength outside the sidebar.
+        const float fadeLeft = Golden() ? Lay::SIDEBAR_W : std::max(0.f, SidePanelRect().right - 12.f);
+        const auto sceneArea = D2D1::RectF(fadeLeft, 0, s.width, s.height - Lay::FOOTER_H);
+        tahoe::SceneDraw(dc, 0, sceneArea, band, toolbarVeil);
+        // ToolbarGlass directly refracts g_scenes[0] without a redundant double-blurred offscreen pass.
+        opticalScene = sceneReady && !Golden() && !tahoe::Reduced();
         if (g_view == View::List) DrawListHeader(dc, pal, br);
     } else {
     DrawItems(dc, pal, br);
@@ -4721,7 +4898,26 @@ static void Render() {
         dc->DrawLine({ Lay::SIDEBAR_W + 0.5f, Lay::TOOLBAR_H }, { Lay::SIDEBAR_W + 0.5f, s.height }, br, 1);
     } else if (Golden()) {
     } else if (g_tahoe) {
-        tahoe::Panel(dc, br, SidePanelRect(), SidePanelR(), g_dark);
+        // The sidebar floats ABOVE the full-width scroll veil.
+        auto panel=SidePanelRect();
+        ID2D1Factory* factory=nullptr;dc->GetFactory(&factory);
+        auto* shape=factory?tahoe::Squircle(factory,panel,SidePanelR()):nullptr;
+        if(factory)factory->Release();
+        // One neutral sidebar body, translucent only over the window's
+        // upper scroll shadow. No separate wallpaper/backdrop sampling.
+        auto top=pal.side, bottom=pal.side;
+        top.a=tahoe::Reduced()?1.f:(g_dark?0.96f:0.98f);bottom.a=1.f;
+        D2D1_GRADIENT_STOP stops[]={{0,top},{1,bottom}};
+        ID2D1GradientStopCollection* collection=nullptr;
+        ID2D1LinearGradientBrush* body=nullptr;
+        if(SUCCEEDED(dc->CreateGradientStopCollection(stops,2,&collection)))
+            dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0,panel.top},{0,Lay::TOOLBAR_H}),collection,&body);
+        br->SetColor(bottom);
+        ID2D1Brush* material=body?static_cast<ID2D1Brush*>(body):static_cast<ID2D1Brush*>(br);
+        if(shape){dc->FillGeometry(shape,material);shape->Release();}
+        else dc->FillRoundedRectangle(D2D1::RoundedRect(panel,SidePanelR(),SidePanelR()),material);
+        if(body)body->Release();if(collection)collection->Release();
+        tahoe::Panel(dc,br,panel,SidePanelR(),g_dark);
     } else {
         br->SetColor(g_dark ? D2D1::ColorF(0, 0, 0, 0.6f) : D2D1::ColorF(0, 0, 0, 0.12f));  // divisas escuras
         dc->DrawLine({ Lay::SIDEBAR_W + 0.5f, 0 }, { Lay::SIDEBAR_W + 0.5f, s.height }, br, 1);
@@ -4731,18 +4927,36 @@ static void Render() {
     if (ID2D1DeviceContext* sdc = g_tahoe ? tahoe::SceneBegin(dc, 1, s, g_dpi) : nullptr) {
         // Tahoe: a lista lateral rola por baixo dos botões da janela, desfocada
         D2D1_RECT_F panel = SidePanelRect();
+        if(!Golden())sdc->Clear(D2D1::ColorF(0,0,0,0));
         g_sideClipTop = panel.top;
         DrawSidebar(sdc, pal, br);
         g_sideClipTop = Lay::SIDE_TOP;
         tahoe::SceneEnd(1);
-        tahoe::SceneDraw(dc, 1, panel, Lay::SIDE_TOP + 4 - panel.top);
+        if(Golden()){
+            tahoe::SceneDraw(dc,1,panel,Lay::SIDE_TOP+4-panel.top,D2D1::ColorF(0,0,0,0));
+        }else{
+            // The same continuous-corner family as the sidebar panel.
+            // Inset by one DIP to leave the existing specular rim intact.
+            auto inside=Inflate(panel,-1.f);
+            ID2D1Factory* factory=nullptr;dc->GetFactory(&factory);
+            auto* clip=factory?tahoe::Squircle(factory,inside,std::max(0.f,SidePanelR()-1.f)):nullptr;
+            if(factory)factory->Release();
+            if(clip){
+                dc->PushLayer(D2D1::LayerParameters1(inside,clip,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),nullptr);
+                tahoe::SceneDraw(dc,1,inside,std::min(30.f,Lay::SIDE_TOP+4-inside.top),D2D1::ColorF(pal.side.r,pal.side.g,pal.side.b,.16f));
+                dc->PopLayer();clip->Release();
+            }else{
+                // Never paint a rectangular fade over the rounded corner.
+                DrawSidebar(dc,pal,br);
+            }
+        }
         DrawLights(dc, br);
     } else {
     DrawLights(dc, br);
     DrawSidebar(dc, pal, br);
     }
     if (CoverFlowH() > 0) DrawCoverFlow(dc, br);  // Leopard: o painel de capas em cima da lista
-    DrawToolbar(dc, pal, br);
+    DrawToolbar(dc,pal,br,opticalScene);
     DrawScrollbar(dc, pal, br);
     DrawRenameField(dc, pal, br);
 
@@ -5004,6 +5218,7 @@ static IShellItemArray* ItemArray(const std::vector<std::wstring>& paths) {
 static const UINT WM_APP_ZIPDONE = WM_APP + 30;  // lParam: std::wstring* (o .zip), wParam: 1 = deu certo
 static void CompressItems(const std::vector<std::wstring>& paths) {
     if (paths.empty()) return;
+    if (LaunchArchive(g_hwnd,officialapps::ArchiveAction::Compress,paths,Parent(paths[0]))) return;
     std::wstring folder = Parent(paths[0]);
     std::wstring base = paths.size() == 1 ? paths[0].substr(paths[0].find_last_of(L'\\') + 1) : Tr(L"Arquivo");
     std::wstring zip = Join(folder, FreeName(folder, base, L".zip"));
@@ -5088,7 +5303,7 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
     std::vector<IAssocHandler*> handlers;
     enum { M_OPEN = 1, M_OPENTAB, M_TRASH, M_INFO, M_RENAME, M_ZIP, M_DUP, M_ALIAS, M_QL, M_COPY, M_SHARE, M_MORE, M_NEWFOLDER, M_PASTE,
            M_VIEWOPTS, M_TERMINAL, M_TAGNONE, M_RUNPS, M_RUNADMIN, M_COPYPATH, M_HIDDEN, M_WALLPAPER, M_TAG0 = 40, M_SORT0 = 60, M_OTHER = 99, M_WITH0 = 100,
-           M_PCOLOR0 = 200, M_PEMOJI0 = 220, M_PRESET = 260 };
+           M_PCOLOR0 = 200, M_PEMOJI0 = 220, M_PRESET = 260, M_COMPRESS_AS = 300, M_EXPAND_HERE = 301, M_EXPAND_TO = 302 };
     if (!paths.empty()) {
         bool allDirs = true;
         for (auto& p : paths) if (!(GetFileAttributesW(p.c_str()) & FILE_ATTRIBUTE_DIRECTORY)) allDirs = false;
@@ -5143,6 +5358,13 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
         items.push_back(I(Tr(L"Obter Informações"), M_INFO, L"", 0xE946));
         if (paths.size() == 1) items.push_back(I(Tr(L"Renomear"), M_RENAME, L"", 0xE8AC));
         items.push_back(I(paths.size() == 1 ? Tr(L"Comprimir “") + one + L"”" : Tr(L"Comprimir ") + std::to_wstring(paths.size()) + Tr(L" Itens"), M_ZIP, L"", 0xF012));
+        if(UseArchiveUtility()){
+            items.push_back(I(TrPick(L"Comprimir Como...",L"Compress As..."), M_COMPRESS_AS));
+            if(paths.size()==1&&officialapps::IsArchive(paths[0])){
+                items.push_back(I(TrPick(L"Expandir Aqui",L"Expand Here"), M_EXPAND_HERE));
+                items.push_back(I(TrPick(L"Expandir Para...",L"Expand To..."), M_EXPAND_TO));
+            }
+        }
         items.push_back(I(Tr(L"Duplicar"), M_DUP, L"", 0xF413));
         items.push_back(I(Tr(L"Criar Atalho"), M_ALIAS, L"", 0xE71B));
         if (paths.size() == 1) items.push_back(I(Tr(L"Visualização Rápida de “") + one + L"”", M_QL, L"", 0xE890));
@@ -5256,6 +5478,9 @@ static void ShowMacMenu(POINT screen, const std::wstring& folder, const std::vec
     case M_INFO: GetInfo(paths.empty() ? std::vector<std::wstring>{ folder } : paths); break;
     case M_RENAME: for (int i = 0; i < (int)g_items.size(); i++) if (SamePath(g_items[i].path, paths[0])) { StartRename(i); break; } break;
     case M_ZIP: CompressItems(paths); break;
+    case M_COMPRESS_AS: if(!LaunchArchive(g_hwnd,officialapps::ArchiveAction::CompressAs,paths,base)) Flash(TrPick(L"Nao foi possivel abrir o Arquivador",L"Could not open Archive Utility")); break;
+    case M_EXPAND_HERE: if(!LaunchArchive(g_hwnd,officialapps::ArchiveAction::ExpandHere,paths,base)) Flash(TrPick(L"Nao foi possivel abrir o Arquivador",L"Could not open Archive Utility")); break;
+    case M_EXPAND_TO: if(!LaunchArchive(g_hwnd,officialapps::ArchiveAction::ExpandTo,paths,base)) Flash(TrPick(L"Nao foi possivel abrir o Arquivador",L"Could not open Archive Utility")); break;
     case M_DUP: DuplicateItems(paths); break;
     case M_ALIAS: MakeAlias(paths); break;
     case M_QL: QlToggle(); break;
@@ -6213,9 +6438,10 @@ static void PickerAccept(int clicked) {
     } else {
         if (clicked >= 0) {
             if (g_items[clicked].dir && g_pick.mode != 2) { Navigate(g_items[clicked].path); return; }
-            out.push_back(g_items[clicked].path);
+            out=PickerParity::Chosen(g_items,clicked,g_pick.multi,g_pick.mode==2);
+            if(out.empty()){MessageBeep(MB_ICONWARNING);return;}
         } else {
-            for (auto& e : g_items) if (e.sel && (g_pick.mode == 2 ? e.dir : !e.dir)) out.push_back(e.path);
+            out=PickerParity::Chosen(g_items,-1,g_pick.multi,g_pick.mode==2);
             if (out.empty()) {
                 if (g_pick.mode == 2 && !g_folder.empty()) out.push_back(g_folder);  // a pasta aberta
                 else if (g_focus >= 0 && g_items[g_focus].dir) { Navigate(g_items[g_focus].path); return; }  // Enter numa pasta entra nela
@@ -6367,6 +6593,7 @@ static bool HandleKey(UINT vk,int command=-1) {
             }
         }
     }
+    if (ctrl && shift && vk == 'K') { NavigateTag(VIEW_NETWORK); return true; }
     if (ctrl && !shift && vk == 'L') { GoOpen(true); return true; }  // a barra de endereço do Windows (Ctrl+L): Ir para a Pasta
     if (ctrl && vk == 'V') { if (g_folder.empty()) Flash(Tr(L"Abra uma pasta para colar")); else if (FAILED(PasteInto(g_hwnd, g_folder))) Flash(Tr(L"Nada para colar")); return true; }
     if (ctrl && shift && vk == 'N') { NewFolder(); return true; }
@@ -6555,6 +6782,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (ctxmenu::ForwardOwnerMsg(m, w, l, &r)) return r;
         break;
     }
+    case WM_SYSCOMMAND:
+        if(PickerParity::BlockMinimize(g_pick.on,w))return 0;
+        break;
     case WM_NCCALCSIZE:
         if (w) {  // sem barra de título do Windows: a área cliente ocupa a janela toda
             if (IsZoomed(h)) {
@@ -6868,7 +7098,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             ReleaseCapture();
             if (HitLight(p) == k) {
                 if (k == 0) PostMessageW(h, WM_CLOSE, 0, 0);
-                else if (k == 1) ShowWindow(h, SW_MINIMIZE);
+                else if (k == 1) {if(!g_pick.on)ShowWindow(h, SW_MINIMIZE);}
                 else ampliacao::Alternar(h);
             }
             return 0;
@@ -7023,7 +7253,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case T_TAHOE:  // Tema mudou nos Ajustes do Sistema: troca Sequoia/Tahoe sem reabrir
-            if (tahoe::Reload()) { g_tahoe = tahoe::On(); g_dark = IsDarkMode(); ApplyWindowTheme(); shadow::Update(); Invalidate(); }
+            if (tahoe::Reload()) { g_tahoe = tahoe::On(); g_dark = IsDarkMode(); ApplyWindowTheme(); BuildSidebar(); shadow::Update(); Invalidate(); }
             return 0;
         case T_SLOWRENAME:
             KillTimer(h, T_SLOWRENAME);
@@ -7302,6 +7532,7 @@ static void BuildSidebar() {
         return f.label;
     };
     const bool leoSide = !g_tahoe && tahoe::Leopard();
+    auto addNetwork=[&](){SideEntry e{TrPick(L"Rede",L"Network"),L"",0xE968,false};e.tag=VIEW_NETWORK;g_side.push_back(e);};
     auto devices = [&](const std::wstring& title) {
         g_side.push_back({ title, L"", 0, true });
         { SideEntry pc{ TrPick(L"Computador",L"Computer"), L"", 0xE7F4, false }; pc.tag = VIEW_COMPUTER; g_side.push_back(pc); }
@@ -7315,6 +7546,7 @@ static void BuildSidebar() {
             std::wstring label = DisplayName(root);
             g_side.push_back({ label, root, (wchar_t)(type == DRIVE_REMOVABLE ? 0xE88E : 0xEDA2), false });
         }
+        addNetwork();
     };
     if (leoSide) {
         // Leopard (como na foto de referência do usuário): FAVORITOS, DISPOSITIVOS, COMPARTILHADO e BUSCAR POR (o do
@@ -7331,6 +7563,44 @@ static void BuildSidebar() {
         g_side.push_back({ Tr(L"Buscar Por"), L"", 0, true });
         const wchar_t smartGlyph[6] = { 0xE823, 0xE823, 0xE823, 0xE91B, 0xE714, 0xE8A5 };  // relógio ×3, imagem, filme, documento
         for (int k = 0; k < 6; k++) { SideEntry e{ Tr(SMART_NAMES[k]), L"", smartGlyph[k], false }; e.tag = VIEW_SMART + k; g_side.push_back(e); }
+    } else if(g_tahoe) {
+        if(!g_recentFolder.empty())g_side.push_back({Tr(L"Recentes"),g_recentFolder,0xE823,false});
+        // Shared = actual Windows Public folder, not a fabricated iCloud service.
+        auto shared=KnownFolder(FOLDERID_Public);
+        if(!shared.empty())g_side.push_back({TrPick(L"Compartilhado",L"Shared"),shared,0xE902,false});
+        g_side.push_back({Tr(L"Favoritos"),L"",0,true});
+        auto home=KnownFolder(FOLDERID_Profile);
+        // Defaults are ordered to match Tahoe. A saved custom list retains its order.
+        std::vector<int> order;for(int i=0;i<(int)g_favs.size();++i)order.push_back(i);
+        if(GetFileAttributesW(FavoritesFile().c_str())==INVALID_FILE_ATTRIBUTES){
+            auto rank=[](wchar_t g){switch(g){case 0xE71D:return 0;case 0xE7F4:return 1;case 0xE8A5:return 2;case 0xE896:return 3;case 0xE714:return 4;case 0xE8D6:return 5;case 0xE91B:return 6;default:return 7;}};
+            std::stable_sort(order.begin(),order.end(),[&](int a,int b){return rank(g_favs[a].glyph)<rank(g_favs[b].glyph);});
+        }
+        for(int i:order){
+            auto& f=g_favs[i];
+            if((!g_recentFolder.empty()&&SamePath(f.path,g_recentFolder))||(!home.empty()&&SamePath(f.path,home))||(!oneDrive.empty()&&SamePath(f.path,oneDrive)))continue;
+            SideEntry e{favoriteLabel(f),f.path,f.glyph,false};e.fav=i;g_side.push_back(e);
+        }
+        if(g_sideDrives||g_sideCloud){
+            g_side.push_back({Tr(L"Locais"),L"",0,true});
+            auto cloud=ICloudDriveFolder();
+            if(g_sideCloud&&!cloud.empty())g_side.push_back({L"iCloud Drive",cloud,0xE753,false});
+            if(g_sideDrives){
+                if(!home.empty())g_side.push_back({home.substr(home.find_last_of(L'\\')+1),home,0xE80F,false});
+                wchar_t computer[MAX_COMPUTERNAME_LENGTH+1]{};DWORD len=_countof(computer);
+                SideEntry pc{GetComputerNameW(computer,&len)?std::wstring(computer):std::wstring(TrPick(L"Computador",L"Computer")),L"",0xE7F4,false};
+                pc.tag=VIEW_COMPUTER;g_side.push_back(pc);
+                DWORD drives=GetLogicalDrives();
+                for(int d=0;d<26;++d){if(!(drives&(1u<<d)))continue;std::wstring root=std::wstring(1,(wchar_t)(L'A'+d))+L":\\";
+                    UINT type=GetDriveTypeW(root.c_str());if(type!=DRIVE_FIXED&&type!=DRIVE_REMOVABLE&&type!=DRIVE_REMOTE)continue;
+                    g_side.push_back({DisplayName(root),root,(wchar_t)(type==DRIVE_REMOVABLE?0xE88E:0xEDA2),false});
+                }
+                addNetwork();
+                SideEntry air{L"AirDrop",L"",0,false};air.cosmetic=true;g_side.push_back(air);
+                SideEntry trash{TrPick(L"Lixeira",L"Trash"),L"",0,false};trash.tag=VIEW_TRASH;g_side.push_back(trash);
+            }
+        }
+        if(g_sideTags){g_side.push_back({Tr(L"Etiquetas"),L"",0,true});for(int k=0;k<tags::COUNT;++k){SideEntry e{Tr(tags::names[k]),L"",0,false};e.tagColor=tags::colors[k];e.tag=k;g_side.push_back(e);}}
     } else {
     g_side.push_back({ Tr(L"Favoritos"), L"", 0, true });
     for (int i = 0; i < (int)g_favs.size(); i++) {
@@ -7361,6 +7631,7 @@ static void BuildSidebar() {
         std::wstring label = DisplayName(root);
         g_side.push_back({ label, root, (wchar_t)(type == DRIVE_REMOVABLE ? 0xE88E : 0xEDA2), false });
     }
+    addNetwork();
     }
 
     if (g_sideTags) {
@@ -7873,8 +8144,8 @@ static LRESULT OnLaunchRequest(const COPYDATASTRUCT* cd) {
 // terminar para devolver o mesmo código de saída. Custa só abrir e fechar este processo.
 static int ForwardToReserve() {
     std::wstring cmd = GetCommandLineW();
-    if (cmd.find(L"--reserva") != std::wstring::npos || cmd.find(L"--marcar") != std::wstring::npos || cmd.find(L"--padrao") != std::wstring::npos ||
-        cmd.find(L"--info-admin") != std::wstring::npos) return -1;  // administrador: nunca a reserva (ela não é elevada)
+    if (cmd.find(L"--sidebar-test") != std::wstring::npos || cmd.find(L"--reserva") != std::wstring::npos || cmd.find(L"--marcar") != std::wstring::npos || cmd.find(L"--padrao") != std::wstring::npos ||
+        cmd.find(L"--info-admin") != std::wstring::npos || cmd.find(L"--info-arquivo") != std::wstring::npos) return -1;  // administrador: nunca a reserva (ela não é elevada)
     HWND spare = FindWindowW(L"ArquivosJanela", RESERVA_TITLE);
     if (!spare) return -1;
     DWORD pid = 0; GetWindowThreadProcessId(spare, &pid);
@@ -7908,14 +8179,20 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
 
     int argc; wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int a = 1; a < argc; a++) {  // Obter Informações como administrador (cadeado das permissões): só essa janela
-        if (_wcsicmp(argv[a], L"--info-admin") || a + 1 >= argc) continue;
+        bool admin = !_wcsicmp(argv[a], L"--info-admin");
+        if ((!admin && _wcsicmp(argv[a], L"--info-arquivo")) || a + 1 >= argc) continue;
         std::wstring path = argv[a + 1];
         int x = a + 3 < argc ? _wtoi(argv[a + 2]) : (-2147483647 - 1), y = a + 3 < argc ? _wtoi(argv[a + 3]) : 0;
         LocalFree(argv);
         DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&gfx::dw);
         std::wstring fam = PickFamily({ L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI" });
-        Log(L"info como administrador: %ls", path.c_str());
-        info::Show(path, nullptr, fam, IsDarkMode(), true, x, y);
+        Log(admin?L"info como administrador: %ls":L"info arquivo: %ls", path.c_str());
+        if(GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES){if(g_log)fclose(g_log);return 1;}
+        if(admin)info::Show(path,nullptr,fam,IsDarkMode(),true,x,y);
+        else info::ShowStandalone(path,fam,IsDarkMode(),x,y);
+        bool ready=false;
+        for(HWND w=FindWindowW(L"ArquivosInfo",nullptr);w;w=FindWindowExW(nullptr,w,L"ArquivosInfo",nullptr)){DWORD pid=0;GetWindowThreadProcessId(w,&pid);if(pid==GetCurrentProcessId()){ready=true;break;}}
+        if(!ready){if(g_log)fclose(g_log);return 1;}
         MSG msg;
         while (GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
         if (g_log) fclose(g_log);

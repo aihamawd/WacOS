@@ -125,6 +125,12 @@ const PcInfo& Pc() {
             ad->Release();
         }
         fac->Release();
+        if (!i.gpu.empty() && bestVram >= (1ull << 20)) {
+            wchar_t vb[32];
+            if (bestVram >= (1ull << 30)) swprintf_s(vb, L" %llu GB", (unsigned long long)((bestVram + (1ull << 29)) >> 30));
+            else swprintf_s(vb, L" %llu MB", (unsigned long long)((bestVram + (1ull << 19)) >> 20));
+            i.gpu += vb;
+        }
     }
     if (i.gpu.empty()) {
         DISPLAY_DEVICEW dd{ sizeof(dd) };
@@ -134,6 +140,39 @@ const PcInfo& Pc() {
     ULONGLONG kb = 0;
     if (GetPhysicallyInstalledSystemMemory(&kb)) { swprintf_s(b, L"%llu GB", (kb + 512 * 1024) / (1024 * 1024)); i.ram = b; }
     else i.ram = Memoria();
+    // Append real RAM speed & DDR type from SMBIOS Type 17 (e.g. "16 GB 3200 MHz DDR4")
+    if (UINT smSz = GetSystemFirmwareTable('RSMB', 0, nullptr, 0); smSz > 8) {
+        std::vector<BYTE> sm(smSz);
+        if (GetSystemFirmwareTable('RSMB', 0, sm.data(), smSz) == smSz) {
+            UINT off = 8;
+            UINT bestSpeed = 0;
+            BYTE bestType = 0;
+            while (off + 4 <= smSz) {
+                BYTE type = sm[off], len = sm[off + 1];
+                if (len < 4 || off + len > smSz) break;
+                if (type == 17 && len >= 0x17) {
+                    WORD szMb = *(const WORD*)&sm[off + 0x0C];
+                    if (szMb > 0 && szMb != 0xFFFF) {
+                        BYTE mt = sm[off + 0x12];
+                        WORD spd = *(const WORD*)&sm[off + 0x15];
+                        if (len >= 0x22) {
+                            WORD cfg = *(const WORD*)&sm[off + 0x20];
+                            if (cfg > 0 && cfg != 0xFFFF) spd = cfg;
+                        }
+                        if (spd > bestSpeed && spd < 20000) bestSpeed = spd;
+                        if (!bestType && mt >= 0x12) bestType = mt;
+                    }
+                }
+                off += len;
+                while (off + 1 < smSz && !(sm[off] == 0 && sm[off + 1] == 0)) off++;
+                off += 2;
+            }
+            const wchar_t* ddr = bestType == 0x1A ? L"DDR4" : bestType == 0x22 ? L"DDR5" : bestType == 0x18 ? L"DDR3" :
+                                 bestType == 0x1E ? L"LPDDR4" : bestType == 0x23 ? L"LPDDR5" : bestType == 0x1D ? L"LPDDR3" : L"";
+            if (bestSpeed > 0) { swprintf_s(b, L" %u MHz", bestSpeed); i.ram += b; }
+            if (ddr[0]) { i.ram += L" "; i.ram += ddr; }
+        }
+    }
     wchar_t vol[64] = {};
     if (GetVolumeInformationW(L"C:\\", vol, 64, nullptr, nullptr, nullptr, nullptr, 0) && vol[0]) i.disco = vol;
     else i.disco = L"Macintosh HD";
@@ -392,11 +431,9 @@ void Paint() {
     auto C = DWRITE_TEXT_ALIGNMENT_CENTER;
     const PcInfo& info = Pc();
     if (pc) {
-        // Hackintosh-style header: Mac Studio / MacBook Pro title with actual PC model underneath
+        // Clean macOS header: Mac Studio / MacBook Pro only (no motherboard line underneath)
         std::wstring title = info.laptop ? L"MacBook Pro" : L"Mac Studio";
-        std::wstring sub = (info.modelo.empty() || info.modelo == L"PC") ? L"2025" : info.modelo;
         Text(dc, br, title, 21.5f, DWRITE_FONT_WEIGHT_BOLD, C, D2D1::RectF(14, TITLE_CY - 16, W - 14, TITLE_CY + 16), text, false, true);
-        Text(dc, br, sub, 11, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(14, (GG ? TITLE_CY + 19 : YEAR_CY) - 8, W - 14, (GG ? TITLE_CY + 19 : YEAR_CY) + 8), text2);
     } else {
         Text(dc, br, L"Mac Studio", 21.5f, DWRITE_FONT_WEIGHT_BOLD, C, D2D1::RectF(0, TITLE_CY - 16, W, TITLE_CY + 16), text, false, true);
         if (!GG) Text(dc, br, L"2025", 11, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(0, YEAR_CY - 8, W, YEAR_CY + 8), text2);  // macOS 27: sem o ano
