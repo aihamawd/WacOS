@@ -785,7 +785,7 @@ void PaintQuotesExt(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Widg
     auto ink = dark ? WHITE : C(.11f, .11f, .13f);
     auto muted = dark ? C(1, 1, 1, .62f) : C(.12f, .12f, .15f, .60f);
     auto accent = ParseHexColor(st.accent, ui::Accent());
-    br->SetColor(g_vidroWidgets ? C(.06f, .07f, .09f, .10f) : dark ? C(.13f, .13f, .16f, .92f) : C(.98f, .975f, .96f, .98f));
+    br->SetColor(g_vidroWidgets ? C(.06f, .07f, .09f, .06f) : dark ? C(.12f, .12f, .14f, 1.0f) : C(.98f, .975f, .96f, 1.0f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, w.w, w.h), WidgetRadius(), WidgetRadius()), br);
 
     // Subtle editorial opening quotation mark
@@ -830,7 +830,7 @@ void PaintNotionExt(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Widg
     auto ink = dark ? WHITE : C(.10f, .10f, .12f);
     auto muted = dark ? C(1, 1, 1, .60f) : C(.12f, .12f, .15f, .58f);
     auto accent = ParseHexColor(st.accent, C(0.04f, 0.52f, 1.f));
-    br->SetColor(g_vidroWidgets ? C(.06f, .07f, .09f, .10f) : dark ? C(.12f, .12f, .15f, .92f) : C(.98f, .98f, .99f, .98f));
+    br->SetColor(g_vidroWidgets ? C(.06f, .07f, .09f, .06f) : dark ? C(.11f, .11f, .13f, 1.0f) : C(.98f, .98f, .99f, 1.0f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, w.w, w.h), WidgetRadius(), WidgetRadius()), br);
 
     // Header: Accent indicator dot + View Name + subtle badge/offline pill
@@ -979,7 +979,7 @@ void PaintVinylDisc(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, ID2D1Bitma
 void PaintVinylExt(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Widget& w, const wex::State& st, bool dark) {
     auto ink = dark ? WHITE : C(.10f, .10f, .12f);
     auto muted = dark ? C(1, 1, 1, .64f) : C(.12f, .12f, .15f, .62f);
-    br->SetColor(g_vidroWidgets ? C(.06f, .07f, .09f, .12f) : dark ? C(.11f, .11f, .14f, .93f) : C(.97f, .97f, .99f, .98f));
+    br->SetColor(g_vidroWidgets ? C(.06f, .07f, .09f, .07f) : dark ? C(.10f, .10f, .12f, 1.0f) : C(.97f, .97f, .99f, 1.0f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, w.w, w.h), WidgetRadius(), WidgetRadius()), br);
 
     ID2D1Bitmap* art = CreateExtArtBitmap(dc, w.id, st.art);
@@ -1065,7 +1065,7 @@ void PaintExtension(ID2D1DeviceContext* dc,ID2D1SolidColorBrush* br,const Widget
     if (state.tmpl == L"notion") { PaintNotionExt(dc, br, w, state, dark); return; }
     if (state.tmpl == L"vinyl")  { PaintVinylExt(dc, br, w, state, dark); return; }
     auto ink=dark?WHITE:C(.10f,.10f,.12f), muted=dark?C(1,1,1,.65f):C(.1f,.1f,.12f,.65f);
-    br->SetColor(g_vidroWidgets?C(.06f,.07f,.09f,.10f):dark?C(.14f,.14f,.17f,.88f):C(.97f,.97f,.99f,.97f));
+    br->SetColor(g_vidroWidgets?C(.06f,.07f,.09f,.06f):dark?C(.12f,.12f,.14f,1.0f):C(.97f,.97f,.99f,1.0f));
     dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0,0,w.w,w.h),WidgetRadius(),WidgetRadius()),br);
     Txt(dc,br,w.ext->title,13,DWRITE_FONT_WEIGHT_SEMI_BOLD,DWRITE_TEXT_ALIGNMENT_LEADING,D2D1::RectF(16,12,w.w-16,38),muted);
     Txt(dc,br,state.value,32,DWRITE_FONT_WEIGHT_SEMI_BOLD,DWRITE_TEXT_ALIGNMENT_LEADING,D2D1::RectF(16,44,w.w-16,w.h-42),ink);
@@ -1096,12 +1096,12 @@ void Paint(Widget& wd) {
     const bool tahoe=liquid::On()&&!liquid::Golden();
     const bool glassDark=WidgetGlassDark(est);
     bool dark = g_dark || g_vidroWidgets || (tahoe&&est==L"escuro");
-    const bool opaqueTahoe=tahoe&&!g_vidroWidgets&&wd.kind!=K_EXTENSION&&wd.kind!=K_CLOCK&&wd.kind!=K_WEATHER&&wd.kind!=K_SUN;
+    const bool opaqueTahoe=tahoe&&!g_vidroWidgets&&wd.kind!=K_CLOCK;
     if(br&&tahoe&&!g_vidroWidgets&&dark&&wd.kind==K_WEATHER){
-        br->SetColor(C(.035f,.10f,.17f,.90f));
+        br->SetColor(C(.035f,.10f,.17f,1.0f));
         dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0,0,wd.w,wd.h),WidgetRadius(),WidgetRadius()),br);
     }
-    if(br&&opaqueTahoe){
+    if(br&&opaqueTahoe&&wd.kind!=K_WEATHER&&wd.kind!=K_SUN&&wd.kind!=K_EXTENSION){
         auto face=dark?C(.10f,.10f,.12f):C(.95f,.95f,.97f);
         br->SetColor(face);
         dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0,0,wd.w,wd.h),WidgetRadius(),WidgetRadius()),br);
@@ -1115,8 +1115,10 @@ void Paint(Widget& wd) {
         case K_SUN: PaintSun(dc, br, st, wd.w, wd.h, tahoe&&!g_vidroWidgets?false:dark); break;
         case K_EXTENSION: PaintExtension(dc,br,wd,dark);break;
         }
-        if (liquid::On()&&!opaqueTahoe) liquid::Rim(dc,D2D1::RectF(0,0,wd.w,wd.h),WidgetRadius(),dark,g_vidroWidgets?1.0f:(tahoe?.65f:.9f),g_vidroWidgets?1.25f:1.f);  // Tahoe: contorno especular
-        else if (dark) {  // borda clarinha do vidro
+        // When Liquid Glass backdrop is active on Clear/Tinted widgets, backdrop::SpecFor already renders
+        // the razor-sharp 45-deg Tahoe chamfer rim — do NOT stack a second muddy D2D rim on top.
+        if (liquid::On()&&!opaqueTahoe&&!(g_vidroWidgets&&backdrop::Liquid())) liquid::Rim(dc,D2D1::RectF(0,0,wd.w,wd.h),WidgetRadius(),dark,g_vidroWidgets?1.0f:(tahoe?.65f:.9f),g_vidroWidgets?1.25f:1.f);
+        else if (dark&&!g_vidroWidgets) {  // subtle hairline on opaque dark cards
             br->SetColor(C(1, 1, 1, 0.10f));
             dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, wd.w - 0.5f, wd.h - 0.5f), WidgetRadius() - 0.5f, WidgetRadius() - 0.5f), br, 1);
         }
@@ -1126,9 +1128,9 @@ void Paint(Widget& wd) {
     ui::GpuEnd(wd.s);
     D2D1_COLOR_F tint = dark ? C(0.10f, 0.10f, 0.11f, 0.38f)
                       : wd.kind == K_CLOCK ? C(0.96f, 0.95f, 1.0f, 0.30f) : C(1, 1, 1, 0);
-    if (g_vidroWidgets) {  // Exact same Clear & Tinted optical glass tint as Notification Center widgets
-        if (est == L"tingido") { D2D1_COLOR_F a = ui::Accent(); tint = C(a.r * 0.65f, a.g * 0.65f, a.b * 0.65f, 0.22f); }
-        else tint = C(0.055f, 0.065f, 0.08f, glassDark ? 0.24f : 0.12f);
+    if (g_vidroWidgets) {  // Clean Tahoe Clear & Tinted optical glass tint
+        if (est == L"tingido") { D2D1_COLOR_F a = ui::Accent(); tint = C(a.r * 0.58f, a.g * 0.58f, a.b * 0.58f, 0.20f); }
+        else tint = C(0.05f, 0.06f, 0.08f, glassDark ? 0.18f : 0.08f);
     }
     if(opaqueTahoe)tint=dark?C(.10f,.10f,.12f,1):C(.95f,.95f,.97f,1);
     if(tahoe&&!g_vidroWidgets&&wd.kind==K_CLOCK)tint=C(.96f,.95f,1.f,.30f);
