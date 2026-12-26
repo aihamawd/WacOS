@@ -514,8 +514,8 @@ void Apply(Entry& e) {
             shapes.Append(s);
             e.rimGeo.push_back({ g, inset });
         };
-        // borda escura bem fina por fora para separar o contorno especular de fundos claros
-        add(0.5f * px, 1 * px, g_comp.CreateColorBrush(Col(0, 0, 0, e.real ? (dark ? 0.18f : 0.08f) : (dark ? 0.38f : 0.10f))));
+        // vidro real: a borda da Apple é só luz (sem contorno preto que escurece no modo escuro)
+        if (!e.real) add(0.5f * px, 1 * px, g_comp.CreateColorBrush(Col(0, 0, 0, dark ? 0.38f : 0.10f)));
         // When real glass is active, SpecFor() renders the full directional -45°/+135° 3D bevel specular;
         // do not overlay a second vertical top/bottom line that fills in the perpendicular dead zones.
         if (!e.real) {
@@ -1553,8 +1553,8 @@ ID2D1Bitmap* SpecFor(int w, int h, float rad, float px, bool dark,int material=0
     float gain = dark ? 0.78f : 0.84f;
     if (material == 1) gain = dark ? 0.92f : 0.96f;
     else if (material == 2) gain = 0.54f;
-    else if (material == 3) gain = dark ? 0.36f : 0.44f;
-    const float amb = (material == 3) ? 0.24f : (material == 1) ? 0.04f : 0.03f;
+    else if (material == 3) gain = dark ? 0.44f : 0.52f;
+    const float amb = (material == 3) ? 0.28f : (material == 1) ? 0.04f : 0.03f;
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             float px_ = x + 0.5f - hx, py = y + 0.5f - hy;

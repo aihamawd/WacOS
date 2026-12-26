@@ -542,16 +542,18 @@ void Layout() {
         }
         return st;
     };
-    float xRef = mx;
+    float xMin = left0 + PAD_X + slot * 0.5f;
+    float xMax = left0 + base - PAD_X - slot * 0.5f;
+    float xRef = std::clamp(mx, xMin, std::max(xMin, xMax));
     if (g_magnify && mx >= 0 && g_magAmt > 0.001f && !g_dragging && !g_items.empty()) {
         // Fixed-point solve for the rest-Dock coordinate xRef whose final magnified X equals mx,
-        // ensuring the icon directly under the cursor is always the exact peak of the magnification wave.
+        // clamped cleanly to [xMin, xMax] so Finder (first) and Trash (last) never overshoot or jump.
         for (int iter = 0; iter < 4; iter++) {
             evalMagnify(xRef, wv, total);
             float st = calcStart(total);
             float rx = left0 + PAD_X, mxPos = st + PAD_X, xMag = mx;
             if (xRef <= rx) {
-                xMag = mxPos - (rx - xRef);
+                xMag = mxPos;
             } else {
                 bool mapped = false;
                 for (size_t i = 0; i < g_items.size(); i++) {
@@ -565,11 +567,11 @@ void Layout() {
                     rx += rw;
                     mxPos += wv[i];
                 }
-                if (!mapped) xMag = mxPos + (xRef - rx);
+                if (!mapped) xMag = mxPos;
             }
-            float err = mx - xMag;
+            float err = std::clamp(mx - xMag, -slot, slot);
             if (std::fabs(err) < 0.05f) break;
-            xRef += err * 0.75f;
+            xRef = std::clamp(xRef + err * 0.6f, xMin, std::max(xMin, xMax));
         }
     }
     evalMagnify(xRef, wv, total);
@@ -695,7 +697,45 @@ std::wstring VariantAppName(const App& a){
 }
 // Dock artwork only: keep original pixels, adapt a copied bitmap.
 void StyleDockIcon(UINT w,UINT h,std::vector<BYTE>& px,const std::wstring& st,bool finder=false){
-    if (finder && st == L"escuro") return; ui::StyleIcon(w, h, px, st);
+    if (finder && st == L"escuro") return;
+    if (st == L"escuro" && w > 0 && h > 0 && px.size() >= (size_t)w * h * 4) {
+        // Detect light-background plates (including iconnorm light plates 0.94 -> 0.81) and map them
+        // cleanly onto the Tahoe dark obsidian gradient (dark bottom, subtle top highlight) without
+        // leaving a washed-out grey bottom half.
+        double sum = 0; int n = 0;
+        auto at = [&](UINT x, UINT y) {
+            const BYTE* q = &px[((size_t)y * w + x) * 4];
+            if (q[3] < 200) return;
+            sum += (0.2126 * q[2] + 0.7152 * q[1] + 0.0722 * q[0]) / q[3]; n++;
+        };
+        UINT m = std::max(2u, w * 14 / 100);
+        for (UINT k = m; k + m < w; k++) { at(k, m); at(k, h - 1 - m); }
+        for (UINT k = m; k + m < h; k++) { at(m, k); at(w - 1 - m, k); }
+        if (n > 0 && sum / n > 0.58) {
+            for (UINT y = 0; y < h; y++) {
+                float vy = (float)y / std::max(1u, h - 1);
+                float plate = 0.185f - 0.095f * vy;
+                for (UINT x = 0; x < w; x++) {
+                    BYTE* p = &px[((size_t)y * w + x) * 4];
+                    float a = p[3] / 255.f;
+                    if (a <= 0.f) continue;
+                    float b = p[0] / (255.f * a), g = p[1] / (255.f * a), r = p[2] / (255.f * a);
+                    float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                    float mx = std::max({ r, g, b }), mn = std::min({ r, g, b }), sat = mx > 0.f ? (mx - mn) / mx : 0.f;
+                    float bg = std::clamp((l - 0.50f) / 0.24f, 0.f, 1.f) * std::clamp(1.f - sat / 0.28f, 0.f, 1.f);
+                    if (bg <= 0.f) continue;
+                    float nr = r + (plate - r) * bg;
+                    float ng = g + (plate - g) * bg;
+                    float nb = b + (std::min(1.f, plate + 0.008f) - b) * bg;
+                    p[0] = (BYTE)std::lround(std::clamp(nb, 0.f, 1.f) * a * 255.f);
+                    p[1] = (BYTE)std::lround(std::clamp(ng, 0.f, 1.f) * a * 255.f);
+                    p[2] = (BYTE)std::lround(std::clamp(nr, 0.f, 1.f) * a * 255.f);
+                }
+            }
+            return;
+        }
+    }
+    ui::StyleIcon(w, h, px, st);
 }
 // Ícone do pacote do Sequoia por nome (Downloads, Lixeira), em cache por render target.
 void EnsureSpecular(UINT w,UINT h,std::vector<BYTE>& px){

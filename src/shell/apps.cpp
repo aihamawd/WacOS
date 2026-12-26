@@ -904,7 +904,7 @@ void apps::EnsureIcon(App& a, int px) {
     }
     std::wstring png = PackIconFor(a);
     if (!png.empty() && ui::LoadPng(png, a.iw, a.ih, a.icon)) {
-        if(!liquid::Leopard()&&!a.finder)iconnorm::Normalize(a.iw,a.ih,a.icon,liquid::Golden()||ui::Dark(),true);
+        if(!liquid::Leopard()&&!a.finder)iconnorm::Normalize(a.iw,a.ih,a.icon,liquid::Golden()||ui::Dark()||ui::IconStyle()==L"escuro",true);
         a.mac = true; return;
     }
     if (a.finder) return;
@@ -912,7 +912,7 @@ void apps::EnsureIcon(App& a, int px) {
         if (!ui::ShellImage(a.launch, px, a.iw, a.ih, a.icon, false) && !a.exe.empty())
             ui::ShellImage(a.exe, px, a.iw, a.ih, a.icon, true);
     if (!a.icon.empty()) {
-        if(!liquid::Leopard()&&iconnorm::Normalize(a.iw,a.ih,a.icon,liquid::Golden()||ui::Dark()))a.mac=true;
+        if(!liquid::Leopard()&&iconnorm::Normalize(a.iw,a.ih,a.icon,liquid::Golden()||ui::Dark()||ui::IconStyle()==L"escuro"))a.mac=true;
         else ui::TrimToSquare(a.iw,a.ih,a.icon);
     }
 }
