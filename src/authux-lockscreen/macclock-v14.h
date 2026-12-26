@@ -255,26 +255,27 @@ static bool V14RefractGlyphs(ID2D1DeviceContext* dc, ID2D1Image* mask, ID2D1Bitm
         map->SetInputEffect(1, green);
         map->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_PLUS);
 
-        // macOS Liquid Glass clock: luminous frosted crystal that preserves vivid refracted
-        // wallpaper color through the edges while staying bright and airy over dark or bright scenes.
+        // macOS Tahoe Liquid Glass clock: true translucent crystal body where vividly refracted
+        // wallpaper colors bend through every numeral, framed by a bright 3D glass bevel & catchlight.
         sat->SetInput(0, bg);
-        sat->SetValue(D2D1_SATURATION_PROP_SATURATION, capsule ? 0.95f : 1.28f);
+        sat->SetValue(D2D1_SATURATION_PROP_SATURATION, capsule ? 1.05f : 1.55f);
         warp->SetInputEffect(0, sat);
         warp->SetInputEffect(1, map);
-        warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_SCALE, capsule ? 10.f : 34.f);
+        warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_SCALE, capsule ? 12.f : 42.f);
         warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT, D2D1_CHANNEL_SELECTOR_R);
         warp->SetValue(D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT, D2D1_CHANNEL_SELECTOR_G);
 
         D2D1_MATRIX_5X4_F tone{};
         if (capsule) {
-            tone._11 = tone._22 = tone._33 = 0.48f;
+            tone._11 = tone._22 = tone._33 = 0.56f;
             tone._44 = 1.f;
-            tone._51 = 0.32f; tone._52 = 0.34f; tone._53 = 0.32f;
+            tone._51 = 0.24f; tone._52 = 0.25f; tone._53 = 0.26f;
         } else {
-            // High-opacity luminous frosted-crystal body: crisp legibility over dark scenes + vivid edge refraction.
-            tone._11 = tone._22 = tone._33 = 0.28f;
+            // True translucent Liquid Glass (0.72x refracted wallpaper + 0.22 glass mist) instead of
+            // flat opaque grey, so dark wallpapers show rich refracted depth + gleaming specular edges.
+            tone._11 = tone._22 = tone._33 = 0.72f;
             tone._44 = 1.f;
-            tone._51 = 0.72f; tone._52 = 0.74f; tone._53 = 0.77f;
+            tone._51 = 0.21f; tone._52 = 0.22f; tone._53 = 0.25f;
         }
         body->SetInputEffect(0, warp);
         ok = ok && SUCCEEDED(body->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, tone));
@@ -328,9 +329,9 @@ static void V14GlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx,
 
     if (shadow) {
         shadow->SetInput(0, mask);
-        shadow->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, 4.f);
-        shadow->SetValue(D2D1_SHADOW_PROP_COLOR, D2D1::Vector4F(0, 0, 0, 0.065f * a));
-        dc->DrawImage(shadow, D2D1::Point2F(0, 1.0f));
+        shadow->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, 8.f);
+        shadow->SetValue(D2D1_SHADOW_PROP_COLOR, D2D1::Vector4F(0, 0, 0, 0.26f * a));
+        dc->DrawImage(shadow, D2D1::Point2F(0, 3.0f));
     }
 
     const bool refracted = V14RefractGlyphs(dc, mask, vib, 0.98f * a);
@@ -360,7 +361,7 @@ static void V14GlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx,
             bevel->SetInput(0, mask);
             bevel->SetInputEffect(1, soft);
             bevel->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_IN);
-            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.22f * a), nullptr);
+            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.34f * a), nullptr);
             dc->DrawImage(bevel);
             dc->PopLayer();
         }
@@ -377,11 +378,11 @@ static void V14GlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx,
             edge->SetInputEffect(1, shift);
             edge->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_DESTINATION_OUT);
             edgeBlur->SetInputEffect(0, edge);
-            edgeBlur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 0.55f);
+            edgeBlur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 0.50f);
             for (int side = 0; side < 2; ++side) {
                 shift->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
-                    D2D1::Matrix3x2F::Translation(side ? -0.95f : 1.35f, side ? -1.05f : 1.55f));
-                dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), (side ? 0.30f : 0.72f) * a), nullptr);
+                    D2D1::Matrix3x2F::Translation(side ? -1.05f : 1.45f, side ? -1.15f : 1.65f));
+                dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), (side ? 0.48f : 0.92f) * a), nullptr);
                 dc->DrawImage(edgeBlur);
                 dc->PopLayer();
             }
