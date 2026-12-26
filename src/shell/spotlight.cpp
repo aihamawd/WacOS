@@ -2953,7 +2953,9 @@ void Close(bool restore = false) {
     KillTimer(g_wnd, T_REGRAB);
     // fechado pelo Esc ou pelo atalho: o app de antes volta para a frente (senão o Windows escolhia outro,
     // e o Notas sumia atrás do Chrome)
-    if (restore && g_prevFg && IsWindow(g_prevFg) && GetForegroundWindow() == g_wnd) Grab(g_prevFg);
+    bool restoreWsm = g_prevFg && IsWindow(g_prevFg) && GetPropW(g_prevFg, L"WSM.WacOS.MenuBridge.v1") != nullptr;
+    if ((restore || restoreWsm) && g_prevFg && IsWindow(g_prevFg) && GetForegroundWindow() == g_wnd) Grab(g_prevFg);
+    menubar::Update();
     g_closedAt = GetTickCount(); g_closeAt = anim::Now();
     ++g_gen;
     KillTimer(g_wnd, T_SEARCH);

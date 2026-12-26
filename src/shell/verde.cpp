@@ -259,7 +259,7 @@ LRESULT CALLBACK SubProc(HWND h,UINT m,WPARAM w,LPARAM l){
     case WM_PAINT:{PAINTSTRUCT ps;BeginPaint(h,&ps);EndPaint(h,&ps);PaintSub();return 0;}
     case WM_MOUSEMOVE:{POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)};ClientToScreen(h,&p);int k=SubHit(p);if(k!=g_subHover){g_subHover=k;PaintSub();}return 0;}
     case WM_LBUTTONDOWN:{POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)};ClientToScreen(h,&p);g_pressed=100+SubHit(p);return 0;}
-    case WM_LBUTTONUP:{POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)};ClientToScreen(h,&p);int k=SubHit(p);if(SubEnabled(k)&&g_pressed==100+k){int id=SubId(k);Hide();Do(id);}g_pressed=-1;return 0;}
+    case WM_LBUTTONUP:{POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)};ClientToScreen(h,&p);int k=SubHit(p);if(SubEnabled(k)&&(g_pressed==100+k||g_pressed<0)){int id=SubId(k);Hide();Do(id);}g_pressed=-1;return 0;}
     }
     return DefWindowProcW(h,m,w,l);
 }
@@ -276,7 +276,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             bool inside=InMenu(p),down=(GetAsyncKeyState(VK_LBUTTON)&0x8000)||(GetAsyncKeyState(VK_RBUTTON)&0x8000);
             bool escape=(GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0;
             HWND fg=GetAncestor(GetForegroundWindow(),GA_ROOT);
-            if((escape&&!g_escape)||(down&&!g_down&&!inside)||(fg!=g_target&&fg!=g_wnd&&fg!=g_subWnd)){Hide();return 0;}
+            if((escape&&!g_escape)||(down&&!g_down&&!inside)||(!inside&&fg&&fg!=g_target&&fg!=g_wnd&&fg!=g_subWnd&&!apps::IsShellWindow(fg))){Hide();return 0;}
             g_down=down;g_escape=escape;
             if(inside)g_outsideAt=0;
             else if(!g_outsideAt)g_outsideAt=GetTickCount64();
@@ -297,7 +297,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         float sc = ui::Scale(h);
         int k = HitAt({ (short)LOWORD(l) / sc, (short)HIWORD(l) / sc });
         if (k == 8) { FullScreenSub(); return 0; }
-        if (k >= 0&&g_pressed==k) { int id = IcoAt(k).id; Hide(); Do(id); } g_pressed=-1;
+        if (k >= 0 && (g_pressed == k || g_pressed < 0)) { int id = IcoAt(k).id; Hide(); Do(id); } g_pressed=-1;
         return 0;
     }
     case WM_KEYDOWN: if (w == VK_ESCAPE) Hide(); return 0;
@@ -605,10 +605,14 @@ void Executar(HWND target,int id){
         picker::Show(target,id);return;
     }
     if(id==40){
+        HWND curFg = GetForegroundWindow();
+        DWORD ft = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0, tt = GetWindowThreadProcessId(target, nullptr), me = GetCurrentThreadId();
+        bool a1 = ft && ft != me && AttachThreadInput(me, ft, TRUE);
+        bool a2 = tt && tt != me && tt != ft && AttachThreadInput(me, tt, TRUE);
         SetForegroundWindow(target);
-        if(GetAncestor(GetForegroundWindow(),GA_ROOT)!=target)return;
+        if (a2) AttachThreadInput(me, tt, FALSE);
+        if (a1) AttachThreadInput(me, ft, FALSE);
         if(mesas::QueueZoom(target))return;
-        // Ordinary maximize fallback only when the managed transaction was not accepted.
         if(!mesas::Managed(target))ShowWindowAsync(target,SW_MAXIMIZE);
         return;
     }

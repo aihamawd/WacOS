@@ -131,6 +131,7 @@ enum HitId { H_WIFI_BTN, H_WIFI, H_BT_BTN, H_BT, H_AIRDROP, H_FOCUS, H_MISSION, 
              H_FOCUS_TEXT, H_DET_PANEL, H_DET_SWITCH, H_DET_ROW, H_DET_SET, H_NIGHT };  // Tahoe: módulos expandidos
 struct Hit { HitId id; D2D1_RECT_F r; int arg = -1; };  // arg: H_REMOVE/H_EXTRA = índice no layout
 std::vector<Hit> g_hits;
+HWND g_prevFg = nullptr;
 int g_drag = -1;  // H_BRIGHT ou H_VOLUME sendo arrastado
 D2D1_RECT_F g_dragTrack{};
 // Tahoe: o botão dos controles Tela e Som é o mesmo do menu de som: pílula branca em repouso; arrastando,
@@ -2588,6 +2589,12 @@ void Close() {
     if (g_editing) { Log(L"central: fechando durante a edição (foco em %p)", GetForegroundWindow()); g_editing = false; gal::Hide(); }
     g_open = false;
     g_detail = D_NONE;  // da próxima vez abre na grade
+    if (g_prevFg && IsWindow(g_prevFg) && IsWindowVisible(g_prevFg) && !IsIconic(g_prevFg) &&
+        GetForegroundWindow() == g_wnd) {
+        AllowSetForegroundWindow(ASFW_ANY);
+        SetForegroundWindow(g_prevFg);
+    }
+    menubar::Update();
     menubar::SoundChanged(false);  // a cápsula do ícone da barra sai
     g_closedAt = GetTickCount();
     g_drag = -1;
@@ -2983,6 +2990,8 @@ void central::Toggle() {
         { std::lock_guard<std::mutex> l(g_mx); g_st.bright = b; }
         if (g_wnd) PostMessageW(g_wnd, WM_CC_UPDATE, 0, 0);
     }).detach();
+    HWND curFg = GetForegroundWindow();
+    g_prevFg = (curFg && !apps::IsShellWindow(curFg)) ? curFg : nullptr;
     g_open = true;
     menubar::SoundChanged(false);  // o ícone da barra ganha a cápsula do Tahoe
     g_closing = false;

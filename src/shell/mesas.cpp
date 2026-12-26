@@ -588,10 +588,18 @@ void RestoreSpaceFrame(HWND h,const RECT& saved,bool hasSaved){
         DwmSetWindowAttribute(h,DWMWA_WINDOW_CORNER_PREFERENCE,&corner,sizeof(corner));
     }
     if(IsIconic(h))return;
-    if(IsZoomed(h)){ShowWindowAsync(h,SW_RESTORE);return;}
-    if(hadProp&&hasSaved&&saved.right-saved.left>=160&&saved.bottom-saved.top>=120){
-        SetWindowPos(h,nullptr,saved.left,saved.top,saved.right-saved.left,saved.bottom-saved.top,
-                     SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
+    if(IsZoomed(h))ShowWindow(h,SW_RESTORE);
+    HMONITOR hm=MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST);
+    RECT work=shell::WorkAreaFor(hm);
+    RECT r=saved;
+    bool useRect=hadProp&&hasSaved&&r.right-r.left>=160&&r.bottom-r.top>=120;
+    if(!useRect&&GetWindowRect(h,&r)&&(r.top<work.top))useRect=true;
+    if(useRect&&work.right>work.left&&work.bottom>work.top){
+        LONG w=std::min<LONG>(r.right-r.left,work.right-work.left);
+        LONG hh=std::min<LONG>(r.bottom-r.top,work.bottom-work.top);
+        LONG x=std::clamp<LONG>(r.left,work.left,std::max<LONG>(work.left,work.right-w));
+        LONG y=std::clamp<LONG>(r.top,work.top,std::max<LONG>(work.top,work.bottom-hh));
+        SetWindowPos(h,nullptr,x,y,w,hh,SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_FRAMECHANGED|SWP_ASYNCWINDOWPOS);
     }else if(hadProp){
         ShowWindowAsync(h,SW_RESTORE);
     }
@@ -1236,7 +1244,7 @@ void CleanupSpaces(){
   if(Same(s.window,s.pid)&&(!a.pub||FAILED(a.pub->GetWindowDesktopId(s.window,&movedTo))||!IsEqualGUID(movedTo,s.origin))){
    defer();Free(m,d);return;
   }
-  if(cleanup.front().cleanupSwitchAttempts++>=1||!AnimatedSwitch(m,d[to])){
+  if(cleanup.front().cleanupSwitchAttempts++>=4||!AnimatedSwitch(m,d[to])){
    cleanup.erase(cleanup.begin());Log(L"spaces: vacant Space retained after switch failure");
   }
   lastSwitch=GetTickCount64();Free(m,d);return;

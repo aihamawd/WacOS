@@ -1216,8 +1216,9 @@ static void CheckFullscreen() {
     lastFull=maxbar?fg:nullptr;
     if(!maxbar)fm=nullptr;
     std::vector<std::pair<HMONITOR,HWND>> monitors;for(auto& [hm,h]:full)monitors.emplace_back(hm,h);
+    bool managedFs = maxbar && fm == dock::MonitorHandle() && (mesas::Managed(fg) || GetPropW(fg, L"WacOS.SpaceFrame.v1"));
     dock::SetFullscreen(locked||full.count(dock::MonitorHandle())!=0||
-                        (wsmFullscreen&&fm==dock::MonitorHandle()));
+                        (wsmFullscreen&&fm==dock::MonitorHandle())||managedFs);
     menubar::SetFullscreenMonitors(locked||maxbar,fm,fg,monitors);
     ilha::SetFullscreen(locked);
 }

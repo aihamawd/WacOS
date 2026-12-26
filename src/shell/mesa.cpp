@@ -2820,6 +2820,65 @@ void mesa::WallpaperNow(const std::wstring& path) {
     if (g_ctl) PostMessageW(g_ctl, WM_MS_WALLNOW, 0, 0);
 }
 
+std::wstring mesa::NeighborFile(const std::wstring& path, int dx, int dy) {
+    if (path.empty() || (dx == 0 && dy == 0)) return {};
+    // 1. Spatial neighbor on WacOS desktop icon grid (col counts from right, row from top)
+    int cur = -1;
+    for (int i = 0; i < (int)g_items.size(); i++) {
+        if (!g_items[i].stack && _wcsicmp(g_items[i].path.c_str(), path.c_str()) == 0) { cur = i; break; }
+    }
+    if (cur >= 0 && g_items[cur].col >= 0) {
+        auto posOf = [](const Item& it) -> std::pair<float, float> {
+            return { -it.col * 96.f + it.ox, it.row * 104.f + it.oy };
+        };
+        auto [cx, cy] = posOf(g_items[cur]);
+        int best = -1;
+        float bestScore = 1e30f;
+        for (int i = 0; i < (int)g_items.size(); i++) {
+            if (i == cur || g_items[i].stack || g_items[i].col < 0) continue;
+            auto [ix, iy] = posOf(g_items[i]);
+            float vx = ix - cx, vy = iy - cy;
+            float primary = dx != 0 ? vx * dx : vy * dy;
+            float cross   = dx != 0 ? fabsf(vy) : fabsf(vx);
+            if (primary <= 1.f) continue;
+            float score = primary + cross * 2.5f;
+            if (score < bestScore) { bestScore = score; best = i; }
+        }
+        if (best >= 0) {
+            for (auto& it : g_items) it.sel = false;
+            g_items[best].sel = true;
+            if (!g_mons.empty() && g_mons[0].h) InvalidateRect(g_mons[0].h, nullptr, FALSE);
+            return g_items[best].path;
+        }
+        return {};
+    }
+    // 2. Fallback for files outside Desktop (e.g. Finder/Downloads): directory order neighbor
+    size_t sl = path.find_last_of(L"\\/");
+    if (sl == std::wstring::npos) return {};
+    std::wstring dir = path.substr(0, sl);
+    std::vector<std::wstring> siblings;
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+            siblings.push_back(dir + L"\\" + fd.cFileName);
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    std::sort(siblings.begin(), siblings.end(), [](const std::wstring& a, const std::wstring& b) {
+        return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE, a.c_str(), -1, b.c_str(), -1, nullptr, nullptr, 0) == CSTR_LESS_THAN;
+    });
+    int idx = -1;
+    for (int i = 0; i < (int)siblings.size(); i++)
+        if (_wcsicmp(siblings[i].c_str(), path.c_str()) == 0) { idx = i; break; }
+    if (idx < 0 || siblings.size() < 2) return {};
+    int step = (dx > 0 || dy > 0) ? 1 : -1;
+    int next = (idx + step + (int)siblings.size()) % (int)siblings.size();
+    return siblings[next];
+}
+
 void mesa::NeedExplorer(const std::wstring& aumid) {
     { std::lock_guard<std::mutex> lk(g_uwpMx); g_uwpPending = aumid; }
     if (!g_uwpWant.exchange(true)) Log(L"mesa: %ls precisa do Explorador; abrindo ele escondido", aumid.c_str());

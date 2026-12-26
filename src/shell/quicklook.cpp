@@ -1315,6 +1315,19 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == VK_ESCAPE && g_full) { g_full = false; ZoomReset(); Place(); Paint(); SyncBack(); return 0; }
         if (w == VK_ESCAPE || w == VK_SPACE) { quicklook::Close(); return 0; }
         if (w == VK_RETURN) { std::wstring p = g_path; quicklook::Close(); OpenPath(p); return 0; }
+        if (w == VK_LEFT || w == VK_RIGHT || w == VK_UP || w == VK_DOWN) {
+            bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            bool scrollText = !g_text.empty() && (w == VK_UP || w == VK_DOWN) && !alt;
+            if (!scrollText) {
+                int dx = (w == VK_RIGHT) ? 1 : (w == VK_LEFT) ? -1 : 0;
+                int dy = (w == VK_DOWN)  ? 1 : (w == VK_UP)   ? -1 : 0;
+                std::wstring next = mesa::NeighborFile(g_path, dx, dy);
+                if (!next.empty() && _wcsicmp(next.c_str(), g_path.c_str()) != 0) {
+                    quicklook::Toggle(next, true);
+                    return 0;
+                }
+            }
+        }
         if (!g_text.empty()) {  // texto: setas, Page Up/Down, Home/End rolam
             RECT cr; GetClientRect(h, &cr);
             float pg = std::max(60.f, cr.bottom / Sc() - BAR - 40);

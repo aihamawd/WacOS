@@ -98,17 +98,21 @@ struct State{
     std::wstring tmpl,title,subtitle,badge,body,accent,art,variant;
     bool playing=false,offline=false;
     std::vector<Item> items;
+    uint64_t rev=0;
 };
 inline State ReadState(const Def& d){
     State s{d.value,d.detail,false,false};
     try{
         auto p=d.file;p.replace_extension(L".state");std::error_code ec;
         if(!PlainFile(p)||fs::file_size(p,ec)>32768||ec)return s;
-        auto age=fs::file_time_type::clock::now()-fs::last_write_time(p,ec);
+        auto mtime=fs::last_write_time(p,ec);
+        auto fsz=fs::file_size(p,ec);
+        uint64_t rev=(uint64_t)mtime.time_since_epoch().count() ^ ((uint64_t)fsz<<16);
+        auto age=fs::file_time_type::clock::now()-mtime;
         std::ifstream f(p,std::ios::binary);std::string line;
         if(!std::getline(f,line))return s;if(!line.empty()&&line.back()=='\r')line.pop_back();
         if(line=="WEXSTATE3"){
-            State r{}; r.live=true;
+            State r{}; r.live=true; r.rev=rev;
             // WEXSTATE3 allows cached snapshots even if provider hasn't refreshed in >180s (marked offline=true)
             if(ec||age>std::chrono::seconds(300)||age< -std::chrono::seconds(60)) r.offline=true;
             while(std::getline(f,line)){
@@ -156,7 +160,9 @@ inline State ReadState(const Def& d){
             int progress=-1;
             if(v2){if(v[3].empty()||v[3].size()>3||v[3].find_first_not_of(L"0123456789")!=std::wstring::npos)return s;
                 progress=std::stoi(v[3]);if(progress>100)return s;}
-            return {v[0],v[1],v[2]==L"1",true,progress};
+            State out{v[0],v[1],v[2]==L"1",true,progress};
+            out.rev=rev;
+            return out;
         }
     }catch(...){}
     return s;

@@ -1317,7 +1317,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (in.press < 0 && BotaoEm(in, lp) == 2 && (in.fsSpace || (in.estilo & WS_MAXIMIZEBOX))) {
                 auto geom = ggframe::Get(in.theme, false, false, false, in.propria);
                 float sc = Sc(alvo);
-                POINT pt{ in.r.left + (LONG)std::lround(ggframe::Center(geom, 2) * sc), in.r.bottom };
+                POINT pt{ in.r.left + (LONG)std::lround(ggframe::Center(geom, 2) * sc), in.r.bottom - 2 };
                 static UINT menuVerde = RegisterWindowMessageW(L"ShellMenuVerde");
                 HWND msg = FindWindowExW(nullptr, nullptr, L"ShellMensagens", nullptr);
                 if (msg && menuVerde) PostMessageW(msg, menuVerde, (WPARAM)alvo, MAKELPARAM(pt.x, pt.y));

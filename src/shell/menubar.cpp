@@ -1103,9 +1103,11 @@ void Render() {
             DrawLogo(rt, br, x + 17, H / 2);
     }
     x += 34;
-    const bool wsmMenu = !menubar::Embaixo() && g_fg &&
+    const bool shellOverlayOpen = central::IsOpen() || spotlight::IsOpen();
+    const bool wsmActive = !menubar::Embaixo() && g_fg &&
         GetPropW(g_fg, L"WSM.WacOS.MenuBridge.v1") &&
         MonitorFromWindow(g_fg, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST);
+    const bool wsmMenu = wsmActive && !shellOverlayOpen;
     if (float w = ui::TextWidth(tfB, g_appName) + 20; !wsmMenu && x + w <= limE) {
         add(D2D1::RectF(x, 0, x + w, H), K_APP, 0);
         br->SetColor(litNow ? D2D1::ColorF(1, 1, 1) : fgc);
@@ -1452,7 +1454,7 @@ void Render() {
         SetPropW(bar, L"WacOS.WSM.MenuInk.v1", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(std::lround(fgc.r * 255) + 1)));
         SetPropW(bar, L"WacOS.WSM.MenuTarget.v1", g_fg);
     } else {
-        RemovePropW(bar, L"WacOS.WSM.MenuTarget.v1");
+        if (!wsmActive) RemovePropW(bar, L"WacOS.WSM.MenuTarget.v1");
         for (int i = 0; i < (int)g_titles.size(); i++) {
             float w = ui::TextWidth(tfN, g_titles[i]) + 20;
             if (x + w > std::min(r - 8, limE)) break;
@@ -2105,7 +2107,8 @@ void RenderAll() {
 void RenderIfChanged() {
     static std::wstring last;
     std::wstring sig = g_appName + L"|" + ClockText() + L"|" + std::to_wstring(ui::Dark()) + L"|" + std::to_wstring(g_titles.size());
-    sig += L"|" + std::to_wstring(g_fg && GetPropW(g_fg, L"WSM.WacOS.MenuBridge.v1") ? reinterpret_cast<UINT_PTR>(g_fg) : 0);
+    sig += L"|" + std::to_wstring(g_fg && GetPropW(g_fg, L"WSM.WacOS.MenuBridge.v1") ? reinterpret_cast<UINT_PTR>(g_fg) : 0)
+         + L"|" + std::to_wstring((central::IsOpen() ? 1 : 0) | (spotlight::IsOpen() ? 2 : 0));
     for (auto& t : g_titles) sig += t;
     wchar_t b[128];
     swprintf_s(b, L"|%d%d%d%d%d%d%d|%d|%d|%p|%d", g_st.wlan, g_st.wifiOn, g_st.batt, g_st.charging, g_st.bt, g_st.sound, g_st.muted,
@@ -2491,23 +2494,15 @@ void SchedulePush(){
 void TickPush(){
     if(g_revAnimActive||!g_pushWindow||!g_pushTries||(int)(GetTickCount()-g_pushAt)<0)return;
     g_pushTries--;g_pushAt=GetTickCount()+65;
-    if(g_nativeMaxReserve&&g_fsMon){
-        MONITORINFO mi{sizeof(mi)};if(GetMonitorInfoW(g_fsMon,&mi)){
-            int target=mi.rcMonitor.top+((g_revelada&&g_revealMon==g_fsMon)?menubar::HeightOn(g_fsMon):0);
-            FitPushTop(g_pushWindow,target);
-            RECT r{};if(FAILED(DwmGetWindowAttribute(g_pushWindow,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r))))GetWindowRect(g_pushWindow,&r);
-            if(g_waitPush&&r.top>=target-2){
-                g_waitPush=false;
-                std::vector<HWND> bars{g_bar};bars.insert(bars.end(),g_extras.begin(),g_extras.end());
-                auto alheias=shell::AlheiasNoTopo();
-                for(auto b:bars)if(MonitorFromWindow(b,MONITOR_DEFAULTTONEAREST)==g_fsMon){
-                    ShowWindow(b,SW_SHOWNOACTIVATE);SetWindowPos(b,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);SyncVidro(b);
-                }
-                shell::DevolveAlheias(alheias);
-                Render();
-            }
-            else if(g_waitPush&&!g_pushTries){g_waitPush=false;g_revelada=false;FitPushTop(g_pushWindow,mi.rcMonitor.top);}
+    if(g_nativeMaxReserve&&g_fsMon&&g_waitPush){
+        g_waitPush=false;
+        std::vector<HWND> bars{g_bar};bars.insert(bars.end(),g_extras.begin(),g_extras.end());
+        auto alheias=shell::AlheiasNoTopo();
+        for(auto b:bars)if(MonitorFromWindow(b,MONITOR_DEFAULTTONEAREST)==g_fsMon){
+            ShowWindow(b,SW_SHOWNOACTIVATE);SetWindowPos(b,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);SyncVidro(b);
         }
+        shell::DevolveAlheias(alheias);
+        Render();
     }
 }
 static HWND FullWindow(HMONITOR hm){
@@ -2568,8 +2563,7 @@ static void TickFsSlide() {
     int barBottom = mi.rcMonitor.top + (int)std::lround(g_revCur * barH);
     int yBar = barBottom - barH;
 
-    FitPushTop(g_pushWindow, barBottom);
-
+    // Overlay the menu bar smoothly on top of the fullscreen app without fighting its frame geometry.
     auto alheias = shell::AlheiasNoTopo();
     SetWindowPos(bar, HWND_TOPMOST, mi.rcMonitor.left, yBar, monW, barH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     int clipBarTop = std::max(0, (int)mi.rcMonitor.top - yBar);
@@ -2581,9 +2575,7 @@ static void TickFsSlide() {
         bool revealing = g_revTo > 0.5f;
         g_revAnimActive = false;
         if (g_bar) ui::FrameClock(g_bar, WM_BAR_REVEAL_FRAME, false);
-        FitPushTop(g_pushWindow, revealing ? (mi.rcMonitor.top + barH) : mi.rcMonitor.top);
-        g_pushAt = GetTickCount() + 45;
-        g_pushTries = 3;
+        g_pushTries = 0;
         if (!revealing) {
             ShowWindow(bar, SW_HIDE);
             SetWindowRgn(bar, nullptr, FALSE);
@@ -2720,11 +2712,15 @@ void menubar::SetFullscreenMonitors(bool on,HMONITOR mon,HWND foreground,const s
     bool reserve=on&&mon&&revela&&foreground&&!menubar::Embaixo()&&PushableMaximized(foreground);
     HWND previous=g_pushWindow;
     bool pushChanged=reserve!=g_nativeMaxReserve||(reserve&&(mon!=g_fsMon||foreground!=previous));
-    if(pushChanged&&previous&&previous!=foreground&&PushableMaximized(previous)){
+    if(pushChanged&&previous&&IsWindow(previous)&&IsWindowVisible(previous)&&!IsIconic(previous)&&
+       (!reserve||previous!=foreground)&&!GetPropW(previous,L"WSM.WacOS.Fullscreen.v1")){
         HMONITOR pm=MonitorFromWindow(previous,MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi{sizeof(mi)};
-        if(GetMonitorInfoW(pm,&mi))FitPushTop(previous,mi.rcMonitor.top+
-            (GetPropW(previous,L"WSM.WacOS.Fullscreen.v1")?0:menubar::HeightOn(pm)));
+        if(GetMonitorInfoW(pm,&mi)){
+            RECT wr{};
+            if(GetWindowRect(previous,&wr)&&wr.top<mi.rcMonitor.top+menubar::HeightOn(pm))
+                FitPushTop(previous,mi.rcMonitor.top+menubar::HeightOn(pm));
+        }
     }
     g_pushWindow=reserve?foreground:nullptr;
     bool changed=on!=g_fsOn||mon!=g_fsMon||revela!=g_fsRevela||g_fsMonitors!=full;
@@ -2742,10 +2738,6 @@ void menubar::SetFullscreenMonitors(bool on,HMONITOR mon,HWND foreground,const s
     }
     if(pushChanged){
         g_waitPush=false;
-        if(reserve&&g_pushWindow&&g_fsMon){
-            MONITORINFO mi{sizeof(mi)};
-            if(GetMonitorInfoW(g_fsMon,&mi))FitPushTop(g_pushWindow,mi.rcMonitor.top);
-        }
         SchedulePush();g_pushAt=GetTickCount()+50;
     }
     if(!changed&&!pushChanged)return;

@@ -490,6 +490,7 @@ bool TopColor(int barPx, float& r, float& g, float& b, bool baixo = false);
 bool Papel(void*& key, int& w, int& h, RECT& tela, std::vector<BYTE>& px);
 bool Standalone();                      // sem Explorador agora (qualquer thread)
 void WallpaperNow(const std::wstring& path);  // o Ajustes escolheu este papel de parede: mostra já
+std::wstring NeighborFile(const std::wstring& path, int dx, int dy);  // Quick Look spatial arrow navigation
 void DepoisDoJogo();                    // modo jogo acabou: refaz a mesa se a tela mudou durante o jogo
 // App antigo da Loja (UWP: Segurança do Windows...) não abre sem o Explorador (a janela dele vem de uma peça
 // que vive no explorer.exe). Abre o Explorador escondido, abre o app de novo e, sem nenhum desses apps

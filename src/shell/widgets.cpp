@@ -1133,11 +1133,17 @@ void Paint(Widget& wd) {
     if(opaqueTahoe)tint=dark?C(.10f,.10f,.12f,1):C(.95f,.95f,.97f,1);
     if(tahoe&&!g_vidroWidgets&&wd.kind==K_CLOCK)tint=C(.96f,.95f,1.f,.30f);
     if (wd.glass) {
-        if (g_vidroWidgets && liquid::On()) {
-            std::vector<backdrop::Piece> pcs = { { 0.f, 0.f, (float)wpx, (float)hpx, WidgetRadius() * sc } };
-            backdrop::SetPiecesStable(wd.back, (float)wpx, (float)hpx, pcs, tint, 18.f, true);
-        } else {
-            backdrop::Set(wd.back, (float)wpx, (float)hpx, WidgetRadius() * sc, tint);
+        struct BdKey { int w = 0, h = 0; bool vidro = false, dark = false; std::wstring est; };
+        static std::map<HWND, BdKey> bdCache;
+        auto& bk = bdCache[wd.back];
+        if (bk.w != wpx || bk.h != hpx || bk.vidro != g_vidroWidgets || bk.dark != dark || bk.est != est) {
+            bk = { wpx, hpx, g_vidroWidgets, dark, est };
+            if (g_vidroWidgets && liquid::On()) {
+                std::vector<backdrop::Piece> pcs = { { 0.f, 0.f, (float)wpx, (float)hpx, WidgetRadius() * sc } };
+                backdrop::SetPiecesStable(wd.back, (float)wpx, (float)hpx, pcs, tint, 18.f, true);
+            } else {
+                backdrop::Set(wd.back, (float)wpx, (float)hpx, WidgetRadius() * sc, tint);
+            }
         }
     }
 }
@@ -2304,19 +2310,26 @@ LRESULT CALLBACK TimerProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         bool below = false;
         if (checkZ) for (auto& w : g_w) if (w.on) { below = BelowDesktop(w); break; }
+        static std::map<std::wstring, uint64_t> lastExtRev;
         bool anyVinylPlaying = false;
         for (auto& w : g_w) {
             if (!w.on || w.rc<0) continue;
             if (below) PlaceAtDesktop(w);
+            bool extDirty = false;
             if (w.ext) {
                 auto st = wex::Current(*w.ext);
                 if (st.tmpl == L"vinyl" && st.playing && w.wnd && IsWindowVisible(w.wnd)) anyVinylPlaying = true;
+                auto it = lastExtRev.find(w.id);
+                if (it == lastExtRev.end() || it->second != st.rev) {
+                    lastExtRev[w.id] = st.rev;
+                    extDirty = true;
+                }
             }
-            if (all || w.kind == K_CLOCK || w.kind == K_WORLD || w.ext) Paint(w);
+            if (all || w.kind == K_CLOCK || w.kind == K_WORLD || extDirty) Paint(w);
         }
         if (anyVinylPlaying && !g_vinylSpinOn) {
             g_vinylSpinOn = true; g_vinylLastTick = GetTickCount64();
-            SetTimer(h, 3, 33, nullptr);
+            SetTimer(h, 3, 50, nullptr);
         } else if (!anyVinylPlaying && g_vinylSpinOn) {
             g_vinylSpinOn = false;
             KillTimer(h, 3);
