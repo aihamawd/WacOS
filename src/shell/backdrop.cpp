@@ -1554,7 +1554,8 @@ ID2D1Bitmap* SpecFor(int w, int h, float rad, float px, bool dark,int material=0
     if (material == 1) gain = dark ? 0.92f : 0.96f;
     else if (material == 2) gain = 0.54f;
     else if (material == 3) gain = dark ? 0.44f : 0.52f;
-    const float amb = (material == 3) ? 0.28f : (material == 1) ? 0.04f : 0.03f;
+    else if (material == 4) gain = dark ? 0.68f : 0.78f;
+    const float amb = (material == 3) ? 0.28f : (material == 4) ? 0.16f : (material == 1) ? 0.04f : 0.03f;
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             float px_ = x + 0.5f - hx, py = y + 0.5f - hy;
@@ -1584,10 +1585,10 @@ ID2D1Bitmap* SpecFor(int w, int h, float rad, float px, bool dark,int material=0
             float fillLobe = std::pow(std::max(-a, 0.f), 2.2f) * (0.28f + 0.72f * posFill);
             float dir = keyLobe + (material == 1 ? 0.76f : 0.70f) * fillLobe;
             // Sharp outer chamfer (~1px) + directional inward glass-thickness leak
-            float chamfer = std::exp(-d / ((material == 3 ? 0.45f : 0.55f) * px));
-            float leak = std::exp(-d / ((material == 3 ? 1.15f : 2.35f) * px));
-            float dirGain = (material == 3) ? 0.65f : 0.96f;
-            float leakGain = (material == 3) ? 0.02f : (material == 2 ? 0.14f : 0.20f);
+            float chamfer = std::exp(-d / ((material == 3 ? 0.45f : material == 4 ? 0.48f : 0.55f) * px));
+            float leak = std::exp(-d / ((material == 3 ? 1.15f : material == 4 ? 1.35f : 2.35f) * px));
+            float dirGain = (material == 3) ? 0.65f : (material == 4) ? 0.82f : 0.96f;
+            float leakGain = (material == 3) ? 0.02f : (material == 4) ? 0.04f : (material == 2 ? 0.14f : 0.20f);
             float intensity = chamfer * (amb + dirGain * dir) + leak * (leakGain * std::pow(std::clamp(dir, 0.f, 1.f), 1.15f));
             float al = std::clamp(cov * intensity * gain, 0.f, 1.f);
             BYTE v = (BYTE)std::lround(al * 255);
@@ -1662,7 +1663,7 @@ ID2D1Effect* Fx(ID2D1DeviceContext* dc, int i, REFCLSID id) {
 }
 
 // Existing renderer, with restrained optical profiles for Tahoe's controls, Dock, and readable banners.
-enum class OpticalProfile { Default, Control, Notification, ContextMenu, Dock };
+enum class OpticalProfile { Default, Control, Notification, ContextMenu, Dock, Widget };
 bool DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, float w, float h, float rad, float px, D2D1_COLOR_F tint, bool withTint, float minFrost = 0,bool menuMaterial=false,ID2D1Bitmap* source=nullptr,OpticalProfile profile=OpticalProfile::Default) {
     const auto& st = g_style;
     float k = std::clamp(st.refraction, 0.f, 1.f);
@@ -1690,6 +1691,11 @@ bool DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, f
         bezel=std::clamp(H*0.145f,5.f*px,9.5f*px);
         dmax=std::min(H*0.42f,26.f*px)*(0.45f+0.85f*k);
     }
+    if(profile==OpticalProfile::Widget){
+        // Tahoe Clear/Tinted Widgets: crisp edge refraction along rounded corners, calm smoothly-frosted interior.
+        bezel=std::clamp(H*0.14f,6.f*px,11.f*px);
+        dmax=std::min(H*0.36f,24.f*px)*(0.45f+0.85f*k);
+    }
     float scale = 2 * dmax + 2;
     bool refracted=false;
     auto* input=source?source:screen;
@@ -1701,6 +1707,7 @@ bool DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, f
     if(profile==OpticalProfile::ContextMenu)sigma=std::max(sigma,5.5f*px);
     if(profile==OpticalProfile::Control)sigma=std::max(sigma,(slider?3.8f:4.2f)*px);
     if(profile==OpticalProfile::Dock)sigma=std::clamp(sigma*0.56f,2.8f*px,4.6f*px);
+    if(profile==OpticalProfile::Widget)sigma=std::clamp(sigma*0.72f,10.5f*px,14.5f*px);
     float m = 3 * sigma + dmax + 2;
     ID2D1Effect *crop = Fx(dc, 0, CLSID_D2D1Crop), *blur = Fx(dc, 1, CLSID_D2D1GaussianBlur), *sat = Fx(dc, 2, CLSID_D2D1Saturation),
                 *disp = Fx(dc, 3, CLSID_D2D1DisplacementMap), *mapT = Fx(dc, 4, CLSID_D2D12DAffineTransform),
@@ -1711,8 +1718,8 @@ bool DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, f
     int mw = (int)std::ceil(w), mh = (int)std::ceil(h);
     int qw = mw > 2 * STEP ? (mw + STEP - 1) / STEP * STEP : mw, qh = mh > 2 * STEP ? (mh + STEP - 1) / STEP * STEP : mh;
     // Fixed CC modules and the Dock use their true optical dimensions so the refractive rim locks 1:1 to the rounded boundary.
-    if((profile==OpticalProfile::Control&&w/px<=310.f&&h/px<=160.f)||profile==OpticalProfile::Dock){qw=mw;qh=mh;}
-    const int material=profile==OpticalProfile::Dock?3:profile==OpticalProfile::Control?1:(profile==OpticalProfile::Notification||profile==OpticalProfile::ContextMenu)?2:0;
+    if((profile==OpticalProfile::Control&&w/px<=310.f&&h/px<=160.f)||profile==OpticalProfile::Dock||profile==OpticalProfile::Widget){qw=mw;qh=mh;}
+    const int material=profile==OpticalProfile::Dock?3:profile==OpticalProfile::Widget?4:profile==OpticalProfile::Control?1:(profile==OpticalProfile::Notification||profile==OpticalProfile::ContextMenu)?2:0;
     ID2D1Bitmap* map = MapFor(qw, qh, rad, bezel, dmax, scale,material);
     if (input && crop && blur && sat && disp && mapT && map) {
         crop->SetInput(0, input);
@@ -1723,11 +1730,11 @@ bool DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, f
         blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, std::max(0.01f, sigma));
         blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
         sat->SetInputEffect(0, blur);
-        sat->SetValue(D2D1_SATURATION_PROP_SATURATION, menuMaterial ? (profile==OpticalProfile::ContextMenu?1.13f:1.f) : profile==OpticalProfile::Dock ? 1.40f : profile==OpticalProfile::Control ? 1.58f : profile==OpticalProfile::Notification ? 1.10f : st.golden ? 1.35f + .45f*st.tintK : 1.72f);
+        sat->SetValue(D2D1_SATURATION_PROP_SATURATION, menuMaterial ? (profile==OpticalProfile::ContextMenu?1.13f:1.f) : profile==OpticalProfile::Dock ? 1.40f : profile==OpticalProfile::Widget ? 1.48f : profile==OpticalProfile::Control ? 1.58f : profile==OpticalProfile::Notification ? 1.10f : st.golden ? 1.35f + .45f*st.tintK : 1.72f);
         // Apple glassBackground luminance compression (colorMatrix): preserve vivid wallpaper colors (0.68x + 0.09)
         // while keeping pure #FFFFFF below ~0.76 so white controls stay legible and #000000 lifts softly.
         ID2D1Effect* opticalSrc = sat;
-        if (tone && !menuMaterial && (profile == OpticalProfile::Control || profile == OpticalProfile::Default || profile == OpticalProfile::Dock)) {
+        if (tone && !menuMaterial && (profile == OpticalProfile::Control || profile == OpticalProfile::Default || profile == OpticalProfile::Dock || profile == OpticalProfile::Widget)) {
             float g = 1.f, fr = 0.f, fg = 0.f, fb = 0.f;
             if (profile == OpticalProfile::Control) {
                 g = st.tinted ? 0.56f : 0.68f;
@@ -1751,6 +1758,20 @@ bool DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, f
                     fr += (ac.r * (dk ? 0.26f : 0.38f) - fr) * mix;
                     fg += (ac.g * (dk ? 0.26f : 0.38f) - fg) * mix;
                     fb += (ac.b * (dk ? 0.26f : 0.38f) - fb) * mix;
+                }
+            } else if (profile == OpticalProfile::Widget) {
+                // Tahoe Clear/Tinted Widgets: luminous frosted wallpaper diffusion (smooth cohesive glass tile).
+                const bool dk = ui::Dark();
+                g = dk ? (st.tinted ? 0.58f : 0.68f) : (st.tinted ? 0.66f : 0.76f);
+                fr = dk ? 0.035f : 0.10f;
+                fg = dk ? 0.038f : 0.105f;
+                fb = dk ? 0.048f : 0.12f;
+                if (st.tinted) {
+                    D2D1_COLOR_F ac = ui::Accent();
+                    float mix = dk ? 0.28f : 0.22f;
+                    fr += (ac.r * (dk ? 0.30f : 0.42f) - fr) * mix;
+                    fg += (ac.g * (dk ? 0.30f : 0.42f) - fg) * mix;
+                    fb += (ac.b * (dk ? 0.30f : 0.42f) - fb) * mix;
                 }
             } else {
                 const bool dk = ui::Dark();
@@ -1793,8 +1814,8 @@ bool DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, f
         ID2D1Effect *d2 = cromatico ? Fx(dc, 5, CLSID_D2D1DisplacementMap) : nullptr, *d3 = cromatico ? Fx(dc, 6, CLSID_D2D1DisplacementMap) : nullptr,
                     *m1 = cromatico ? Fx(dc, 7, CLSID_D2D1ColorMatrix) : nullptr, *m2 = cromatico ? Fx(dc, 8, CLSID_D2D1ColorMatrix) : nullptr,
                     *m3 = cromatico ? Fx(dc, 9, CLSID_D2D1ColorMatrix) : nullptr;
-        if (!menuMaterial && (profile==OpticalProfile::Default || profile==OpticalProfile::Control || profile==OpticalProfile::Dock) && cromatico && d2 && d3 && m1 && m2 && m3) {
-            const float K = profile==OpticalProfile::Control ? 0.045f : 0.10f;  // quanto o vermelho e o azul se afastam do verde
+        if (!menuMaterial && (profile==OpticalProfile::Default || profile==OpticalProfile::Control || profile==OpticalProfile::Dock || profile==OpticalProfile::Widget) && cromatico && d2 && d3 && m1 && m2 && m3) {
+            const float K = (profile==OpticalProfile::Control || profile==OpticalProfile::Widget) ? 0.04f : 0.10f;  // quanto o vermelho e o azul se afastam do verde
             ID2D1Effect* ds[3] = { disp, d2, d3 };
             float sc3[3] = { scale * (1 + K), scale, scale * (1 - K) };
             ID2D1Effect* ms[3] = { m1, m2, m3 };
@@ -1894,6 +1915,7 @@ bool DrawPiece(ID2D1DeviceContext* dc, float ox, float oy, float sx, float sy, f
     }
     {   // véu branco de 5% por dentro (zero haze on Dock Dark Mode; whisper-clear on Dock Light Mode)
         float veilA = profile == OpticalProfile::Dock ? (ui::Dark() ? 0.0f : 0.008f)
+                    : profile == OpticalProfile::Widget ? (ui::Dark() ? 0.008f : 0.015f)
                     : (profile == OpticalProfile::Notification ? 0.005f : (ui::Dark() && profile == OpticalProfile::Default ? 0.004f : 0.015f) + 0.035f * std::min(1.f, 2 * g_style.tintK));
         if (veilA > 0.0005f) {
             ID2D1SolidColorBrush* v = nullptr;
@@ -2099,6 +2121,7 @@ void Redraw(Entry& e) {
     if(g_style.liquid&&!g_style.golden){
         if(!wcscmp(cls,L"ShellCentralFundo"))profile=OpticalProfile::Control;
         else if(!wcscmp(cls,L"ShellDockFundo"))profile=OpticalProfile::Dock;
+        else if(!wcscmp(cls,L"ShellWidgetFundo"))profile=OpticalProfile::Widget;
         else if(!wcscmp(cls,L"ShellNotificacoesFundo"))profile=OpticalProfile::Notification;
         else if(!wcscmp(cls,L"ShellMenuVidro")&&GetPropW(e.hwnd,L"WacOSDesktopMenu"))profile=OpticalProfile::ContextMenu;
     }
