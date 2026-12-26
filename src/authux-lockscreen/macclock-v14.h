@@ -348,52 +348,55 @@ static void V14GlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx,
     }
 
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
-    if (erode && ring) {
-        const UINT32 wBevel = thinStroke ? 3u : 5u;
-        const UINT32 wRim = thinStroke ? 2u : 3u;
-        erode->SetInput(0, mask);
-        erode->SetValue(D2D1_MORPHOLOGY_PROP_MODE, D2D1_MORPHOLOGY_MODE_ERODE);
-        erode->SetValue(D2D1_MORPHOLOGY_PROP_WIDTH, wBevel);
-        erode->SetValue(D2D1_MORPHOLOGY_PROP_HEIGHT, wBevel);
-        ring->SetInput(0, mask);
-        ring->SetInputEffect(1, erode);
-        ring->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_DESTINATION_OUT);
+    // True 3D directional 45-degree specular lighting (D2D1DistantSpecular on glyph bevel height map)
+    // instead of a uniform 360-degree border: peaks strictly along the -45 deg top-left key light
+    // and +135 deg bottom-right exit catchlight, fading smoothly to zero on perpendicular edges.
+    if (mask) {
+        ID2D1Effect *hBlur = nullptr, *specKey = nullptr, *specExit = nullptr, *clipKey = nullptr, *clipExit = nullptr;
+        if (SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur, &hBlur)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1DistantSpecular, &specKey)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1DistantSpecular, &specExit)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &clipKey)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &clipExit))) {
+            hBlur->SetInput(0, mask);
+            hBlur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, thinStroke ? 1.4f : 2.0f);
 
-        if (soft && bevel) {
-            soft->SetInputEffect(0, ring);
-            soft->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 2.2f);
-            bevel->SetInput(0, mask);
-            bevel->SetInputEffect(1, soft);
-            bevel->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_IN);
-            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.14f * a), nullptr);
-            dc->DrawImage(bevel);
+            // Key light: 225 deg (top-left 45-degree angle)
+            specKey->SetInputEffect(0, hBlur);
+            specKey->SetValue(D2D1_DISTANTSPECULAR_PROP_AZIMUTH, 225.0f);
+            specKey->SetValue(D2D1_DISTANTSPECULAR_PROP_ELEVATION, 34.0f);
+            specKey->SetValue(D2D1_DISTANTSPECULAR_PROP_SPECULAR_EXPONENT, 12.0f);
+            specKey->SetValue(D2D1_DISTANTSPECULAR_PROP_SPECULAR_CONSTANT, 0.75f);
+            specKey->SetValue(D2D1_DISTANTSPECULAR_PROP_SURFACE_SCALE, 3.0f);
+            specKey->SetValue(D2D1_DISTANTSPECULAR_PROP_COLOR, D2D1::Vector3F(1.0f, 1.0f, 1.0f));
+            clipKey->SetInput(0, mask);
+            clipKey->SetInputEffect(1, specKey);
+            clipKey->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_IN);
+
+            // Exit catchlight: 45 deg (bottom-right internal refraction bounce)
+            specExit->SetInputEffect(0, hBlur);
+            specExit->SetValue(D2D1_DISTANTSPECULAR_PROP_AZIMUTH, 45.0f);
+            specExit->SetValue(D2D1_DISTANTSPECULAR_PROP_ELEVATION, 28.0f);
+            specExit->SetValue(D2D1_DISTANTSPECULAR_PROP_SPECULAR_EXPONENT, 16.0f);
+            specExit->SetValue(D2D1_DISTANTSPECULAR_PROP_SPECULAR_CONSTANT, 0.55f);
+            specExit->SetValue(D2D1_DISTANTSPECULAR_PROP_SURFACE_SCALE, 3.0f);
+            specExit->SetValue(D2D1_DISTANTSPECULAR_PROP_COLOR, D2D1::Vector3F(1.0f, 1.0f, 1.0f));
+            clipExit->SetInput(0, mask);
+            clipExit->SetInputEffect(1, specExit);
+            clipExit->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_IN);
+
+            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.72f * a), nullptr);
+            dc->DrawImage(clipKey);
+            dc->PopLayer();
+            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.45f * a), nullptr);
+            dc->DrawImage(clipExit);
             dc->PopLayer();
         }
-    }
-
-    // Razor-sharp 1px molded crystal catchlight (matching zoomed macOS Tahoe 9:04): crisp top-left + subtle bottom-right.
-    if (mask) {
-        ID2D1Effect *shift = nullptr, *edge = nullptr, *edgeBlur = nullptr;
-        if (SUCCEEDED(dc->CreateEffect(CLSID_D2D12DAffineTransform, &shift)) &&
-            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &edge)) &&
-            SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur, &edgeBlur))) {
-            shift->SetInput(0, mask);
-            edge->SetInput(0, mask);
-            edge->SetInputEffect(1, shift);
-            edge->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_DESTINATION_OUT);
-            edgeBlur->SetInputEffect(0, edge);
-            edgeBlur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 0.25f);
-            for (int side = 0; side < 2; ++side) {
-                shift->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
-                    D2D1::Matrix3x2F::Translation(side ? -0.85f : 1.00f, side ? -0.90f : 1.05f));
-                dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), (side ? 0.34f : 0.55f) * a), nullptr);
-                dc->DrawImage(edgeBlur);
-                dc->PopLayer();
-            }
-        }
-        if (edgeBlur) edgeBlur->Release();
-        if (edge) edge->Release();
-        if (shift) shift->Release();
+        if (clipExit) clipExit->Release();
+        if (clipKey) clipKey->Release();
+        if (specExit) specExit->Release();
+        if (specKey) specKey->Release();
+        if (hBlur) hBlur->Release();
     }
 
     dc->SetTransform(tr);
