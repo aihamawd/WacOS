@@ -1066,12 +1066,12 @@ ID2D1Bitmap* IconBitmap(ID2D1RenderTarget* rt, App& a){
 float BounceOffset(const App& a) {
     double now = anim::Tick();
     auto hop = [](double ms, float period) { float u = (float)std::fmod(ms / period, 1.0); return 4 * u * (1 - u); };
-    if (a.launchedAt && now - a.launchedAt < 8000 && shell::Setting(L"animar_abertura", L"1") == L"1")
+    if (a.launchedAt && now >= a.launchedAt && now - a.launchedAt < 8060.0 && shell::Setting(L"animar_abertura", L"1") == L"1")
         return -hop(now - a.launchedAt, 620) * g_tile * 0.5f;
-    if (a.attentionAt && now - a.attentionAt < 1860)  // pedindo atenção: três pulos mais altos
+    if (a.attentionAt && now >= a.attentionAt && now - a.attentionAt < 1860.0)  // pedindo atenção: três pulos exatos (3 x 620 ms)
         return -hop(now - a.attentionAt, 620) * g_tile * 0.65f;
     auto n = g_nudge.find(a.id);  // notificação nova: um pulo só
-    if (n != g_nudge.end() && now - n->second < 620) return -hop(now - n->second, 620) * g_tile * 0.45f;
+    if (n != g_nudge.end() && now >= n->second && now - n->second < 620.0) return -hop(now - n->second, 620) * g_tile * 0.45f;
     return 0;
 }
 
@@ -1155,7 +1155,11 @@ bool WantHidden() {
 }
 
 bool Animating() {
-    for (auto& a : apps::list) if ((a.launchedAt && GetTickCount() - a.launchedAt < 8000) || (a.attentionAt && GetTickCount() - a.attentionAt < 1800)) return true;
+    double tick = anim::Tick();
+    bool animOpen = shell::Setting(L"animar_abertura", L"1") == L"1";
+    for (auto& a : apps::list)
+        if ((animOpen && a.launchedAt && tick >= a.launchedAt && tick - a.launchedAt < 8060.0) ||
+            (a.attentionAt && tick >= a.attentionAt && tick - a.attentionAt < 1860.0)) return true;
     for (auto& [id, t] : g_nudge) if (GetTickCount() - t < 640) return true;
     { double nw = anim::Now(); for (auto& gh : g_ghosts) if (nw - gh.t0 < SLOT_MS + 20) return true; for (auto& [id, t] : g_appIn) if (nw - t < SLOT_MS + 20) return true; }
     if ((g_poof.t0 > 0 && anim::Now() - g_poof.t0 < POOF_MS)) return true;
