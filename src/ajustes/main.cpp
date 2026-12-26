@@ -95,6 +95,7 @@ float GroupR() { return g_tahoe ? 11.f : GROUP_R; }  // caixas mais redondas no 
 // quadradinho colorido; na barra lateral, só o símbolo (como nas capturas do Ajustes do macOS 26)
 bool ClearIcons() { return g_tahoe && aj::Setting(L"estilo_icones", L"padrao") == L"transparente"; }
 bool g_tileBare;  // desenhando a barra lateral: no estilo transparente, sem fundo nenhum
+bool g_tileLightOnly;  // barra lateral: mantém ícones vibrantes do modo claro mesmo no modo escuro/tingido
 float PanelR() { return std::max(10.f, tahoe::Radius(g_hwnd) - 7); }
 D2D1_RECT_F PanelRect(float H) { return D2D1::RectF(7, 7, SIDE_W - 1, std::floor(H - 7)); }  // bordas no grid de pixels
 
@@ -315,9 +316,8 @@ void aj::Text(Ctx& c, const std::wstring& s, D2D1_RECT_F r, IDWriteTextFormat* t
 
 void aj::Tile(Ctx& c, D2D1_RECT_F r, wchar_t glyph, UINT32 color, const std::wstring& symbol) {
     float w = r.right - r.left;
-    // Tahoe: os ícones seguem Aparência > Estilo de ícones e widgets, como no Ajustes do macOS 26 — Escuro (quadrado
-    // grafite com o símbolo na cor dele), Transparente (vidro claro, símbolo claro) e Tingido (vidro na cor de destaque)
-    std::wstring est = g_tahoe ? aj::Setting(L"estilo_icones", L"padrao") : L"padrao";
+    // Tahoe: os ícones seguem Aparência > Estilo de ícones e widgets, exceto na barra lateral (sempre vibrantes como no modo claro)
+    std::wstring est = (g_tahoe && !g_tileLightOnly) ? aj::Setting(L"estilo_icones", L"padrao") : L"padrao";
     if (est == L"escuro" && aj::Setting(L"estilo_escuro_auto", L"0") == L"1" && !g_dark) est = L"padrao";  // macOS 27: Escuro "Auto"
     if (est == L"escuro" || est == L"transparente" || est == L"tingido") {
         auto rr = D2D1::RoundedRect(r, w * 0.24f, w * 0.24f);
@@ -351,7 +351,7 @@ void aj::Tile(Ctx& c, D2D1_RECT_F r, wchar_t glyph, UINT32 color, const std::wst
         if (glyph) Text(c, std::wstring(1, glyph), r, glyph < 0xE000 ? g_tfTileText : (w > 22 ? c.glyph : c.glyphSmall), ink);
         return;
     }
-    if (ClearIcons()) {
+    if (!g_tileLightOnly && ClearIcons()) {
         if (!g_tileBare) {  // no conteúdo: quadradinho cinza translúcido com o símbolo claro
             c.br->SetColor(c.dark ? D2D1::ColorF(1, 1, 1, 0.10f) : D2D1::ColorF(0, 0, 0, 0.06f));
             c.dc->FillRoundedRectangle(D2D1::RoundedRect(r, w * 0.24f, w * 0.24f), c.br);
@@ -1239,7 +1239,7 @@ void DrawSidebar(aj::Ctx& c, const Pal& pal, float H) {
             aj::Text(c, std::wstring(1, (wchar_t)0xE77B), D2D1::RectF(m.x - 17, m.y - 17, m.x + 17, m.y + 17), g_tfGlyph, D2D1::ColorF(1, 1, 1, 1));
         }
         aj::Text(c, inf.fullName, D2D1::RectF(54, y + 8, SIDE_W - 12, y + 26), g_tfBold, pal.text);
-        aj::Text(c, L"Conta do Windows", D2D1::RectF(54, y + 25, SIDE_W - 12, y + 41), g_tfBody, pal.text2);
+        aj::Text(c, L"Apple Account", D2D1::RectF(54, y + 25, SIDE_W - 12, y + 41), g_tfBody, pal.text2);
         g_hits.push_back({ H_ACCOUNT, ar });
         y += ACCOUNT_H + 10;
     } else y = SEARCH_Y + SEARCH_H + 14 - g_sideScroll;
@@ -1263,15 +1263,13 @@ void DrawSidebar(aj::Ctx& c, const Pal& pal, float H) {
         if (sel) { c.br->SetColor(pal.sideSel); c.dc->FillRoundedRectangle(D2D1::RoundedRect(rr, selR, selR), c.br); }
 
         g_tileBare = false;
+        g_tileLightOnly = true;
         {
             float iconSz = 22.f;
             float ty = y + (SIDE_ROW - iconSz) / 2.f;
             auto tile = D2D1::RectF(18.f, ty, 18.f + iconSz, ty + iconSz);
-            std::wstring est = g_tahoe ? aj::Setting(L"estilo_icones", L"padrao") : L"padrao";
-            if (est == L"escuro" && aj::Setting(L"estilo_escuro_auto", L"0") == L"1" && !g_dark) est = L"padrao";
-            bool adapted = (est == L"escuro" || est == L"transparente" || est == L"tingido");
             ID2D1Bitmap* native = nullptr;
-            if (g_tahoe && !Golden() && !adapted) {
+            if (g_tahoe && !Golden()) {
                 wchar_t exe[MAX_PATH]{};
                 if (GetModuleFileNameW(nullptr, exe, MAX_PATH)) {
                     std::wstring base(exe);
@@ -1282,6 +1280,7 @@ void DrawSidebar(aj::Ctx& c, const Pal& pal, float H) {
             if (native) { D2D1_RECT_F nt = D2D1::RectF(tile.left - 2.2f, tile.top - 2.2f, tile.right + 2.2f, tile.bottom + 2.2f); c.dc->DrawBitmap(native, nt, 1, D2D1_INTERPOLATION_MODE_LINEAR); }
             else aj::Tile(c, tile, it.glyph, it.color, SymbolFor(it.name));
         }
+        g_tileLightOnly = false;
         aj::Text(c, it.name, D2D1::RectF(48, y, SIDE_W - 14, y + SIDE_ROW), g_tfSide, sel ? pal.sideSelText : pal.text);
         g_hits.push_back({ H_SIDE, rr, i });
         y += SIDE_ROW;
