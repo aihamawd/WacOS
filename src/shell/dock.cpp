@@ -505,76 +505,55 @@ void Layout() {
     float total = PAD_X * 2;
     float mx = g_mouseX >= 0 ? g_mouseX : g_lastMouseX;
     const float edgePad = 4.f;
-    auto evalMagnify = [&](float ref, std::vector<float>& outWv, float& outTotal) {
-        outWv.resize(g_items.size());
-        outTotal = PAD_X * 2;
-        for (size_t i = 0; i < g_items.size(); i++) {
-            float s = 1;
-            if (g_magnify && ref >= 0 && g_magAmt > 0.001f && g_items[i].kind != I_SEP && !g_dragging) {
-                float d = std::fabs(ref - (left0 + c0[i])) / slot;
-                if (d < R) { float k = std::cos(d / R * 3.14159265f / 2.f); s = 1 + (M - 1) * k * k * g_magAmt; }
-            }
-            float sepS = 1;  // Tahoe (guia, seção 63): o separador também cresce perto do ponteiro (31 → 40 com 64)
-            if (TAHOE_DOCK && g_magnify && ref >= 0 && g_magAmt > 0.001f && g_items[i].kind == I_SEP && !g_dragging) {
-                float d = std::fabs(ref - (left0 + c0[i])) / slot;
-                if (d < R) { float k = std::cos(d / R * 3.14159265f / 2.f); sepS = 1 + (40.f / 31.f - 1) * k * k * g_magAmt; }
-            }
-            float baseSlotW = g_items[i].kind == I_SEP ? SEP_W : slot * (g_items[i].kind == I_MINWIN ? SlotFactor(g_items[i]) : AppFactor(g_items[i]));
-            g_items[i].size = g_items[i].kind == I_SEP ? 0 : g_tile * s;
-            outWv[i] = g_items[i].kind == I_SEP ? SEP_W * sepS : baseSlotW * s;
-            outTotal += outWv[i];
+    wv.resize(g_items.size());
+    for (size_t i = 0; i < g_items.size(); i++) {
+        float s = 1;
+        if (g_magnify && mx >= 0 && g_magAmt > 0.001f && g_items[i].kind != I_SEP && !g_dragging) {
+            float d = std::fabs(mx - (left0 + c0[i])) / slot;
+            if (d < R) { float k = std::cos(d / R * 3.14159265f / 2.f); s = 1 + (M - 1) * k * k * g_magAmt; }
         }
-    };
+        float sepS = 1;  // Tahoe (guia, seção 63): o separador também cresce perto do ponteiro (31 → 40 com 64)
+        if (TAHOE_DOCK && g_magnify && mx >= 0 && g_magAmt > 0.001f && g_items[i].kind == I_SEP && !g_dragging) {
+            float d = std::fabs(mx - (left0 + c0[i])) / slot;
+            if (d < R) { float k = std::cos(d / R * 3.14159265f / 2.f); sepS = 1 + (40.f / 31.f - 1) * k * k * g_magAmt; }
+        }
+        float baseSlotW = g_items[i].kind == I_SEP ? SEP_W : slot * (g_items[i].kind == I_MINWIN ? SlotFactor(g_items[i]) : AppFactor(g_items[i]));
+        g_items[i].size = g_items[i].kind == I_SEP ? 0 : g_tile * s;
+        wv[i] = g_items[i].kind == I_SEP ? SEP_W * sepS : baseSlotW * s;
+        total += wv[i];
+    }
     auto calcStart = [&](float tot) {
         float st = (W - tot) / 2.f;
         if (g_magnify && !g_dragging && g_magAmt > 0.001f && mx >= 0 && !g_items.empty()) {
-            if (tot <= W - 2.f * edgePad) {
-                st = std::clamp(st, edgePad, W - tot - edgePad);
-            } else {
-                const float edgeZone = std::min(base * 0.35f, std::max(3.2f * slot, g_large * 2.2f));
-                const float tL = std::clamp((left0 + edgeZone - mx) / std::max(1.f, edgeZone), 0.f, 1.f);
-                const float tR = std::clamp((mx - (left0 + base - edgeZone)) / std::max(1.f, edgeZone), 0.f, 1.f);
-                const float bL = tL * tL * (3.f - 2.f * tL);
-                const float bR = tR * tR * (3.f - 2.f * tR);
-                if (bL > 0.f) st += (edgePad - st) * bL * g_magAmt;
-                else if (bR > 0.f) st += ((W - tot - edgePad) - st) * bR * g_magAmt;
-            }
-        }
-        return st;
-    };
-    float xMin = left0 + PAD_X + slot * 0.5f;
-    float xMax = left0 + base - PAD_X - slot * 0.5f;
-    float xRef = std::clamp(mx, xMin, std::max(xMin, xMax));
-    if (g_magnify && mx >= 0 && g_magAmt > 0.001f && !g_dragging && !g_items.empty()) {
-        // Fixed-point solve for the rest-Dock coordinate xRef whose final magnified X equals mx,
-        // clamped cleanly to [xMin, xMax] so Finder (first) and Trash (last) never overshoot or jump.
-        for (int iter = 0; iter < 4; iter++) {
-            evalMagnify(xRef, wv, total);
-            float st = calcStart(total);
-            float rx = left0 + PAD_X, mxPos = st + PAD_X, xMag = mx;
-            if (xRef <= rx) {
-                xMag = mxPos;
+            // Anchor magnification directly at the cursor mx: compute where mx sits inside the
+            // magnified Dock (L_mag) so setting start = mx - L_mag pins the aimed-at icon directly
+            // under the mouse with 0px shift AND places it at the exact peak of the magnification wave.
+            float rx = left0 + PAD_X, lMag = PAD_X;
+            if (mx <= rx) {
+                lMag = PAD_X - (rx - mx);
             } else {
                 bool mapped = false;
                 for (size_t i = 0; i < g_items.size(); i++) {
                     float rw = g_items[i].kind == I_SEP ? SEP_W : slot;
-                    if (xRef <= rx + rw) {
-                        float f = rw > 0.f ? (xRef - rx) / rw : 0.f;
-                        xMag = mxPos + f * wv[i];
+                    if (mx <= rx + rw) {
+                        float f = rw > 0.f ? (mx - rx) / rw : 0.f;
+                        lMag += f * wv[i];
                         mapped = true;
                         break;
                     }
                     rx += rw;
-                    mxPos += wv[i];
+                    lMag += wv[i];
                 }
-                if (!mapped) xMag = mxPos;
+                if (!mapped) lMag += (mx - rx);
             }
-            float err = std::clamp(mx - xMag, -slot, slot);
-            if (std::fabs(err) < 0.05f) break;
-            xRef = std::clamp(xRef + err * 0.6f, xMin, std::max(xMin, xMax));
+            // At g_magAmt == 0, lMag == mx - left0 so anchored == left0 automatically;
+            // setting st = anchored keeps the aimed-at icon pinned at 0.0px shift for every frame of 0 -> 1.
+            st = mx - lMag;
+            if (tot <= W - 2.f * edgePad) st = std::clamp(st, edgePad, W - tot - edgePad);
+            else st = std::clamp(st, W - tot - edgePad, edgePad);
         }
-    }
-    evalMagnify(xRef, wv, total);
+        return st;
+    };
     // Arrastando um app fixo: os outros abrem espaço ao vivo onde ele cairia (como no Mac); arrastado
     // para fora do Dock, o lugar dele fecha. g_dragTo guarda a posição de destino (índice em apps::list).
     std::vector<int> order;
