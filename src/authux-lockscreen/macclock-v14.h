@@ -322,13 +322,9 @@ static void V14GlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx,
     ID2D1Image* mask = rawMask;
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
 
-    ID2D1Effect *shadow = nullptr, *erode = nullptr, *ring = nullptr, *soft = nullptr, *bevel = nullptr;
+    ID2D1Effect* shadow = nullptr;
     if (mask) {
         dc->CreateEffect(CLSID_D2D1Shadow, &shadow);
-        dc->CreateEffect(CLSID_D2D1Morphology, &erode);
-        dc->CreateEffect(CLSID_D2D1Composite, &ring);
-        dc->CreateEffect(CLSID_D2D1GaussianBlur, &soft);
-        dc->CreateEffect(CLSID_D2D1Composite, &bevel);
     }
 
     if (shadow) {
@@ -348,59 +344,48 @@ static void V14GlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx,
     }
 
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
-    // True 3D directional 45-degree specular lighting (D2D1DistantSpecular on glyph bevel height map)
-    // instead of a uniform 360-degree border: peaks strictly along the -45 deg top-left key light
-    // and +135 deg bottom-right exit catchlight, fading smoothly to zero on perpendicular edges.
+    // Razor-sharp 45-degree directional specular rim (flat glass face, zero bubble/dome):
+    // mask * (1 - shift(mask, +d, +d)) peaks strictly along the top-left 45-deg edge (~1.2 px),
+    // mask * (1 - shift(mask, -d, -d)) catches the opposite bottom-right 45-deg exit glint,
+    // and perpendicular top-right / bottom-left edges naturally fall to zero (no 360-deg border).
     if (mask) {
-        ID2D1Effect *hBlur = nullptr, *specKey = nullptr, *specExit = nullptr, *clipKey = nullptr, *clipExit = nullptr;
-        if (SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur, &hBlur)) &&
-            SUCCEEDED(dc->CreateEffect(CLSID_D2D1DistantSpecular, &specKey)) &&
-            SUCCEEDED(dc->CreateEffect(CLSID_D2D1DistantSpecular, &specExit)) &&
-            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &clipKey)) &&
-            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &clipExit))) {
-            hBlur->SetInput(0, mask);
-            hBlur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, thinStroke ? 1.4f : 2.0f);
+        ID2D1Effect *shiftTL = nullptr, *shiftBR = nullptr, *edgeTL = nullptr, *edgeBR = nullptr;
+        if (SUCCEEDED(dc->CreateEffect(CLSID_D2D12DAffineTransform, &shiftTL)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D12DAffineTransform, &shiftBR)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &edgeTL)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &edgeBR))) {
+            const float d = thinStroke ? 0.75f : 0.90f;
 
-            // Key light: 225 deg (top-left 45-degree angle)
-            specKey->SetInputEffect(0, hBlur);
-            specKey->SetValue(D2D1_DISTANTSPECULAR_PROP_AZIMUTH, 225.0f);
-            specKey->SetValue(D2D1_DISTANTSPECULAR_PROP_ELEVATION, 34.0f);
-            specKey->SetValue(D2D1_DISTANTSPECULAR_PROP_SPECULAR_EXPONENT, 12.0f);
-            specKey->SetValue(D2D1_DISTANTSPECULAR_PROP_SPECULAR_CONSTANT, 0.75f);
-            specKey->SetValue(D2D1_DISTANTSPECULAR_PROP_SURFACE_SCALE, 3.0f);
-            specKey->SetValue(D2D1_DISTANTSPECULAR_PROP_COLOR, D2D1::Vector3F(1.0f, 1.0f, 1.0f));
-            clipKey->SetInput(0, mask);
-            clipKey->SetInputEffect(1, specKey);
-            clipKey->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_IN);
+            shiftTL->SetInput(0, mask);
+            shiftTL->SetValue(D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE, D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR);
+            shiftTL->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, D2D1::Matrix3x2F::Translation(+d, +d));
+            edgeTL->SetInputEffect(0, shiftTL);
+            edgeTL->SetInput(1, mask);
+            edgeTL->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_OUT);
 
-            // Exit catchlight: 45 deg (bottom-right internal refraction bounce)
-            specExit->SetInputEffect(0, hBlur);
-            specExit->SetValue(D2D1_DISTANTSPECULAR_PROP_AZIMUTH, 45.0f);
-            specExit->SetValue(D2D1_DISTANTSPECULAR_PROP_ELEVATION, 28.0f);
-            specExit->SetValue(D2D1_DISTANTSPECULAR_PROP_SPECULAR_EXPONENT, 16.0f);
-            specExit->SetValue(D2D1_DISTANTSPECULAR_PROP_SPECULAR_CONSTANT, 0.55f);
-            specExit->SetValue(D2D1_DISTANTSPECULAR_PROP_SURFACE_SCALE, 3.0f);
-            specExit->SetValue(D2D1_DISTANTSPECULAR_PROP_COLOR, D2D1::Vector3F(1.0f, 1.0f, 1.0f));
-            clipExit->SetInput(0, mask);
-            clipExit->SetInputEffect(1, specExit);
-            clipExit->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_IN);
+            shiftBR->SetInput(0, mask);
+            shiftBR->SetValue(D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE, D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR);
+            shiftBR->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, D2D1::Matrix3x2F::Translation(-d, -d));
+            edgeBR->SetInputEffect(0, shiftBR);
+            edgeBR->SetInput(1, mask);
+            edgeBR->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_OUT);
 
-            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.72f * a), nullptr);
-            dc->DrawImage(clipKey);
+            // Gleaming top-left 45-deg key specular + crisp bottom-right exit catchlight
+            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.95f * a), nullptr);
+            dc->DrawImage(edgeTL);
             dc->PopLayer();
-            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.45f * a), nullptr);
-            dc->DrawImage(clipExit);
+            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.72f * a), nullptr);
+            dc->DrawImage(edgeBR);
             dc->PopLayer();
         }
-        if (clipExit) clipExit->Release();
-        if (clipKey) clipKey->Release();
-        if (specExit) specExit->Release();
-        if (specKey) specKey->Release();
-        if (hBlur) hBlur->Release();
+        if (edgeBR) edgeBR->Release();
+        if (edgeTL) edgeTL->Release();
+        if (shiftBR) shiftBR->Release();
+        if (shiftTL) shiftTL->Release();
     }
 
     dc->SetTransform(tr);
-    for (ID2D1Effect* e : { shadow, erode, ring, soft, bevel }) if (e) e->Release();
+    if (shadow) shadow->Release();
     if (rawMask) rawMask->Release();
     if (old) old->Release();
     white->Release();
