@@ -1130,7 +1130,7 @@ void PaintBack() {
         D2D1_COLOR_F tint = dark ? D2D1::ColorF(0.13f, 0.14f, 0.15f, 0.50f) : D2D1::ColorF(0.98f, 0.98f, 0.99f, 0.38f);
         // Tahoe Dock: crystal-clear optical glass in both Dark & Light modes (no milky/whitish wash).
         // Dark mode sits as deep obsidian glass; Light mode stays clear so dark wallpapers remain rich and light wallpapers stay bright.
-        if (TAHOE_DOCK) tint = dark ? D2D1::ColorF(0.035f, 0.045f, 0.060f, 0.34f) : D2D1::ColorF(0.84f, 0.87f, 0.92f, 0.11f);
+        if (TAHOE_DOCK) tint = dark ? D2D1::ColorF(0.035f, 0.045f, 0.060f, 0.24f) : D2D1::ColorF(0.84f, 0.87f, 0.92f, 0.10f);
         // (16-17/11/2026: a tinta preta do Dock foi desfeita a pedido; o filtro do Transparente é só nos ícones)
         // Personalizar o Dock: cor (clara, escura ou a de destaque) e quanto a tinta cobre o desfoque
         if (g_vidroCor == 1) tint = D2D1::ColorF(0.97f, 0.97f, 0.98f, tint.a);
