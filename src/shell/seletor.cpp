@@ -5,6 +5,9 @@
 // Medidas da referência (2x): ícones de 78 pt a 101,5 pt um do outro, quadrado de 103, painel de 141 de
 // altura com 13,5 de margem nos lados e 18,5 em cima; nome a 132,5 do topo; cantos de 15.
 #include "shell.h"
+#include "dock-icon-material-local.h"
+#include "../comum/wsm-icon-identity.h"
+#include "wsm-icon-style-local.h"
 #include <map>
 #include <dwmapi.h>
 #include <algorithm>
@@ -68,12 +71,31 @@ void Collect() {
         App* fg = apps::OfWindow(GetForegroundWindow());
         g_frenteNaLista = !order.empty() && fg == order[0];
     }
+    std::wstring st = ui::IconStyle(), stKey = ui::IconStyleKey();
     for (App* a : order) {
         apps::EnsureIcon(*a, 128);
         Entry e; e.id = a->id; e.name = a->name; e.mac = a->mac;
-        auto f = g_bmpCache.find(a->id);
+        std::wstring key = stKey + L":" + a->id;
+        auto f = g_bmpCache.find(key);
         if (f != g_bmpCache.end()) e.bmp = f->second;
-        else if (!a->icon.empty()) { e.bmp = ui::Bitmap(ui::Gpu(), a->iw, a->ih, a->icon); g_bmpCache[a->id] = e.bmp; }
+        else {
+            UINT vw = 0, vh = 0; std::vector<BYTE> px;
+            bool ok = (st != L"padrao") && (apps::IsWsmApp(a->id)
+                ? wsm_icon::Variant(a->id, st, vw, vh, px)
+                : wsm_icon::AppVariant(a->name, a->id, st, vw, vh, px));
+            if (ok && vw && vh && !px.empty()) {
+                e.bmp = ui::Bitmap(ui::Gpu(), vw, vh, px);
+                g_bmpCache[key] = e.bmp;
+            } else if (!a->icon.empty()) {
+                std::vector<BYTE> base = a->icon;
+                if (st != L"padrao") {
+                    if (apps::IsWsmApp(a->id)) wsm_icon::Style(a->iw, a->ih, base, st);
+                    else if (!(a->finder && st == L"escuro")) ui::StyleIcon(a->iw, a->ih, base, st);
+                }
+                e.bmp = ui::Bitmap(ui::Gpu(), a->iw, a->ih, base);
+                g_bmpCache[key] = e.bmp;
+            }
+        }
         g_list.push_back(std::move(e));
     }
 }
