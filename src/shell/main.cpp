@@ -134,7 +134,7 @@ const UINT WM_APP_LOCK = WM_APP + 39, WM_APP_WINKEY = WM_APP + 40, WM_APP_CAPTUR
 static bool g_capturaExe;   // WacOSScreenshot.exe existe: Win+Shift+3/4/5/S são dela
 // Win+Q / Win+H / Win+W = Cmd+Q / Cmd+H / Cmd+W do Mac (encerrar o app, ocultar, fechar a janela).
 // Ajustes > Teclado > "Atalhos do Mac para apps" (atalhos_mac); desligado, os atalhos voltam ao Windows
-const UINT WM_APP_MACKEY = WM_APP + 43;
+const UINT WM_APP_MACKEY = WM_APP + 43, WM_APP_QL_NAV = WM_APP + 144;
 const UINT WM_APP_EXPOSE = WM_APP + 44;  // Ctrl+Win+↓: Exposé do app da frente (Ctrl+↓ no Mac)
 static volatile bool g_macKeys = true;
 // issue #64: Win+H no Windows é a digitação por voz; com os atalhos do Mac ele ocultava o app (Cmd+H). atalho_win_h=voz
@@ -307,6 +307,18 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM w, LPARAM l) {
             } else if (k->vkCode == VK_ESCAPE && down && GetAsyncKeyState(VK_CONTROL) < 0 && GetAsyncKeyState(VK_MENU) < 0 && GetAsyncKeyState(VK_SHIFT) >= 0) {
                 // Ctrl+Alt+Esc: Forçar Encerrar Aplicativos (Command+Option+Esc do Mac)
                 PostMessageW(g_msg, WM_APP_MONITOR, 1, 0);
+                return 1;
+            } else if (down && !g_winDown && (k->vkCode == VK_LEFT || k->vkCode == VK_RIGHT || k->vkCode == VK_UP || k->vkCode == VK_DOWN) &&
+                       GetAsyncKeyState(VK_CONTROL) >= 0 && quicklook::IsOpen() &&
+                       [] {
+                           HWND f = GetForegroundWindow();
+                           if (!f) return true;
+                           wchar_t c[64] = {}; GetClassNameW(GetAncestor(f, GA_ROOT), c, 64);
+                           return !wcscmp(c, L"ShellQuickLook") || !wcscmp(c, L"SequoiaMesa");
+                       }()) {
+                int dx = (k->vkCode == VK_RIGHT) ? 1 : (k->vkCode == VK_LEFT) ? -1 : 0;
+                int dy = (k->vkCode == VK_DOWN)  ? 1 : (k->vkCode == VK_UP)   ? -1 : 0;
+                PostMessageW(g_msg, WM_APP_QL_NAV, (WPARAM)dx, (LPARAM)dy);
                 return 1;
             } else if (k->vkCode == VK_SPACE && g_winDown && (!g_winCombo || g_winEaten) && g_spotAtalho == 0) {
                 // Win+Espaço: o Spotlight (Cmd+Espaço no Mac; no Windows trocaria o idioma do teclado).
@@ -1886,6 +1898,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         launchpad::Toggle();
         return 0;
     case WM_APP_WINKEY: mesa::WinKey((UINT)w); return 0;
+    case WM_APP_QL_NAV: quicklook::Navigate((int)(intptr_t)w, (int)(intptr_t)l); return 0;
     case WM_APP_CAPTURA: Screenshot((int)w, l != 0); return 0;
     case WM_APP_VOLUME:
         if (w == VK_F14 || w == VK_F15) { central::BrilhoPasso(w == VK_F15 ? 1 : -1); return 0; }  // brilho (issue #38)

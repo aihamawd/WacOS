@@ -568,6 +568,7 @@ void Toggle(const std::wstring& path, bool activate = true);
 void Close();
 bool IsOpen();
 std::wstring Path();
+bool Navigate(int dx, int dy);
 }
 namespace pilhas {  // Pilhas do Dock (pilhas.cpp): Downloads em Leque, Grade ou Lista, como no Mac
 void Show(POINT anchorScreen);  // anchor: centro de cima do ícone

@@ -1316,17 +1316,9 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == VK_ESCAPE || w == VK_SPACE) { quicklook::Close(); return 0; }
         if (w == VK_RETURN) { std::wstring p = g_path; quicklook::Close(); OpenPath(p); return 0; }
         if (w == VK_LEFT || w == VK_RIGHT || w == VK_UP || w == VK_DOWN) {
-            bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-            bool scrollText = !g_text.empty() && (w == VK_UP || w == VK_DOWN) && !alt;
-            if (!scrollText) {
-                int dx = (w == VK_RIGHT) ? 1 : (w == VK_LEFT) ? -1 : 0;
-                int dy = (w == VK_DOWN)  ? 1 : (w == VK_UP)   ? -1 : 0;
-                std::wstring next = mesa::NeighborFile(g_path, dx, dy);
-                if (!next.empty() && _wcsicmp(next.c_str(), g_path.c_str()) != 0) {
-                    quicklook::Toggle(next, true);
-                    return 0;
-                }
-            }
+            int dx = (w == VK_RIGHT) ? 1 : (w == VK_LEFT) ? -1 : 0;
+            int dy = (w == VK_DOWN)  ? 1 : (w == VK_UP)   ? -1 : 0;
+            if (quicklook::Navigate(dx, dy)) return 0;
         }
         if (!g_text.empty()) {  // texto: setas, Page Up/Down, Home/End rolam
             RECT cr; GetClientRect(h, &cr);
@@ -1380,6 +1372,23 @@ bool Ensure() {
 
 bool quicklook::IsOpen() { return g_wnd && IsWindowVisible(g_wnd); }
 std::wstring quicklook::Path() { return IsOpen() ? g_path : L""; }
+
+bool quicklook::Navigate(int dx, int dy) {
+    if (!IsOpen() || (dx == 0 && dy == 0)) return false;
+    bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    if (!g_text.empty() && dy != 0 && !alt) {
+        TextoRola(dy > 0 ? 40.f : -40.f);
+        Paint();
+        return true;
+    }
+    std::wstring next = mesa::NeighborFile(g_path, dx, dy);
+    Log(L"quick look nav: dx=%d dy=%d cur=%ls -> next=%ls", dx, dy, g_path.c_str(), next.c_str());
+    if (!next.empty() && _wcsicmp(next.c_str(), g_path.c_str()) != 0) {
+        Toggle(next, true);
+        return true;
+    }
+    return false;
+}
 
 namespace {
 void CloseNow() {
