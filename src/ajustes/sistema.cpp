@@ -7,6 +7,9 @@
 #include <mmreg.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
+#include <audiopolicy.h>
+#include <memory>
+#include <map>
 #include <functiondiscoverykeys_devpkey.h>
 #include <wlanapi.h>
 #include <iphlpapi.h>
@@ -206,6 +209,49 @@ float sys::InputVolume() {
 void sys::SetInputVolume(float f) {
     if (IAudioEndpointVolume* v = EndpointVolume(eCapture)) { v->SetMasterVolumeLevelScalar(std::clamp(f, 0.f, 1.f), nullptr); v->Release(); }
 }
+std::vector<sys::AppAudio> sys::AppAudioSessions() {
+    struct Sessions { std::wstring name; std::vector<std::shared_ptr<ISimpleAudioVolume>> volumes; };
+    std::map<std::wstring, Sessions> groups;
+    auto e = Enumerator();
+    if (!e) return {};
+    Com<IMMDevice> d; Com<IAudioSessionManager2> mg; Com<IAudioSessionEnumerator> se;
+    if (FAILED(e->GetDefaultAudioEndpoint(eRender, eConsole, &d)) ||
+        FAILED(d->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&mg)) ||
+        FAILED(mg->GetSessionEnumerator(&se))) return {};
+    int n = 0; se->GetCount(&n);
+    for (int i = 0; i < n; ++i) {
+        Com<IAudioSessionControl> c; Com<IAudioSessionControl2> c2;
+        if (FAILED(se->GetSession(i, &c))) continue;
+        AudioSessionState st = AudioSessionStateExpired;
+        if (FAILED(c->GetState(&st)) || st == AudioSessionStateExpired ||
+            FAILED(c->QueryInterface(IID_PPV_ARGS(&c2.p))) || c2->IsSystemSoundsSession() == S_OK) continue;
+        DWORD pid = 0; c2->GetProcessId(&pid);
+        if (!pid) continue;
+        wchar_t path[32768]; DWORD size = _countof(path);
+        HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!ph) continue;
+        BOOL got = QueryFullProcessImageNameW(ph, 0, path, &size); CloseHandle(ph);
+        if (!got) continue;
+        ISimpleAudioVolume* raw = nullptr;
+        if (FAILED(c->QueryInterface(IID_PPV_ARGS(&raw)))) continue;
+        std::wstring key(path, size), name = key.substr(key.find_last_of(L"\\/") + 1);
+        if (name.size() > 4 && !_wcsicmp(name.c_str()+name.size()-4,L".exe")) name.resize(name.size()-4);
+        for (auto& ch : key) ch = towlower(ch);
+        auto& g = groups[key]; g.name = name;
+        g.volumes.emplace_back(raw, [](ISimpleAudioVolume* v){ v->Release(); });
+    }
+    std::vector<AppAudio> result;
+    for (auto& kv : groups) {
+        auto vs = kv.second.volumes;
+        result.push_back({kv.second.name, [vs] {
+            float v = 0; if (!vs.empty()) vs.front()->GetMasterVolume(&v); return v;
+        }, [vs](float v) {
+            v = std::clamp(v,0.f,1.f); for (auto& s : vs) s->SetMasterVolume(v,nullptr);
+        }});
+    }
+    return result;
+}
+
 std::vector<sys::AudioDev> sys::AudioDevices(bool output) {
     std::vector<AudioDev> r;
     auto e = Enumerator();
@@ -459,6 +505,16 @@ float sys::ScaleFactor() { return GetDpiForSystem() / 96.f; }
 
 // ================= Imagem de fundo
 std::wstring sys::Wallpaper() {
+    BYTE cur[16]{}; DWORD ccb = sizeof(cur);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops", L"CurrentVirtualDesktop", RRF_RT_REG_BINARY, nullptr, cur, &ccb) == ERROR_SUCCESS && ccb == 16) {
+        GUID gid{}; memcpy(&gid, cur, 16);
+        wchar_t gs[64]{};
+        if (StringFromGUID2(gid, gs, 64)) {
+            std::wstring dk = std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops\\Desktops\\") + gs;
+            wchar_t wbuf[1024]{}; DWORD wcb = sizeof(wbuf);
+            if (RegGetValueW(HKEY_CURRENT_USER, dk.c_str(), L"Wallpaper", RRF_RT_REG_SZ, nullptr, wbuf, &wcb) == ERROR_SUCCESS && wbuf[0]) return std::wstring(wbuf);
+        }
+    }
     Com<IDesktopWallpaper> dw;
     if (FAILED(CoCreateInstance(__uuidof(DesktopWallpaper), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dw)))) {
         // sem o Explorador (Shell com explorer=0) a interface não existe: o registro tem o mesmo caminho
@@ -474,11 +530,14 @@ std::wstring sys::Wallpaper() {
 }
 bool sys::SetWallpaper(const std::wstring& p) {
     // avisa o Shell primeiro: a área de trabalho dele mostra o novo na hora (o Explorador demora para gravar)
+    bool perSpaceOnly = false;
     if (HWND sh = FindWindowW(L"ShellMensagens", nullptr)) {
         COPYDATASTRUCT cd{ 0x4C504150 /*'PAPL'*/, (DWORD)((p.size() + 1) * sizeof(wchar_t)), (void*)p.c_str() };
         DWORD_PTR r = 0;
-        SendMessageTimeoutW(sh, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 300, &r);
+        if (SendMessageTimeoutW(sh, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 500, &r) && r == 2)
+            perSpaceOnly = true;
     }
+    if (perSpaceOnly) return true;
     Com<IDesktopWallpaper> dw;
     if (FAILED(CoCreateInstance(__uuidof(DesktopWallpaper), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dw))))  // sem o Explorador: o jeito clássico
         return SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (void*)p.c_str(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != FALSE;
