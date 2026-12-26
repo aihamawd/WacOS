@@ -344,44 +344,57 @@ static void V14GlassText(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx,
     }
 
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
-    // Razor-sharp 45-degree directional specular rim (flat glass face, zero bubble/dome):
-    // mask * (1 - shift(mask, +d, +d)) peaks strictly along the top-left 45-deg edge (~1.2 px),
-    // mask * (1 - shift(mask, -d, -d)) catches the opposite bottom-right 45-deg exit glint,
-    // and perpendicular top-right / bottom-left edges naturally fall to zero (no 360-deg border).
+    // Pure 45-degree directional specular arcs (flat glass face, zero bubble, zero 360-deg border):
+    // Multiplying orthogonal 1px edge cuts (topEdge * leftEdge) isolates strictly the 45-deg top-left
+    // specular lobe; (bottomEdge * rightEdge) isolates the opposite 45-deg bottom-right exit catchlight.
+    // Perpendicular top-right / bottom-left edges and the entire interior face are mathematically 0.
     if (mask) {
-        ID2D1Effect *shiftTL = nullptr, *shiftBR = nullptr, *edgeTL = nullptr, *edgeBR = nullptr;
-        if (SUCCEEDED(dc->CreateEffect(CLSID_D2D12DAffineTransform, &shiftTL)) &&
-            SUCCEEDED(dc->CreateEffect(CLSID_D2D12DAffineTransform, &shiftBR)) &&
-            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &edgeTL)) &&
-            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &edgeBR))) {
-            const float d = thinStroke ? 0.75f : 0.90f;
+        ID2D1Effect *shT = nullptr, *shL = nullptr, *shB = nullptr, *shR = nullptr;
+        ID2D1Effect *edT = nullptr, *edL = nullptr, *edB = nullptr, *edR = nullptr;
+        ID2D1Effect *quadTL = nullptr, *quadBR = nullptr;
+        if (SUCCEEDED(dc->CreateEffect(CLSID_D2D12DAffineTransform, &shT)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D12DAffineTransform, &shL)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D12DAffineTransform, &shB)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D12DAffineTransform, &shR)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &edT)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &edL)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &edB)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1Composite, &edR)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1ArithmeticComposite, &quadTL)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1ArithmeticComposite, &quadBR))) {
+            const float d = thinStroke ? 1.15f : 1.45f; // ~1.0 px perpendicular thickness at 45 deg
+            auto makeEdge = [&](ID2D1Effect* sh, ID2D1Effect* ed, float tx, float ty) {
+                sh->SetInput(0, mask);
+                sh->SetValue(D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE, D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR);
+                sh->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, D2D1::Matrix3x2F::Translation(tx, ty));
+                ed->SetInputEffect(0, sh);
+                ed->SetInput(1, mask);
+                ed->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_OUT);
+            };
+            makeEdge(shT, edT, 0.f, +d); // top-facing rim
+            makeEdge(shL, edL, +d, 0.f); // left-facing rim
+            makeEdge(shB, edB, 0.f, -d); // bottom-facing rim
+            makeEdge(shR, edR, -d, 0.f); // right-facing rim
 
-            shiftTL->SetInput(0, mask);
-            shiftTL->SetValue(D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE, D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR);
-            shiftTL->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, D2D1::Matrix3x2F::Translation(+d, +d));
-            edgeTL->SetInputEffect(0, shiftTL);
-            edgeTL->SetInput(1, mask);
-            edgeTL->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_OUT);
+            quadTL->SetInputEffect(0, edT);
+            quadTL->SetInputEffect(1, edL);
+            quadTL->SetValue(D2D1_ARITHMETICCOMPOSITE_PROP_COEFFICIENTS, D2D1::Vector4F(1.45f, 0.f, 0.f, 0.f));
+            quadTL->SetValue(D2D1_ARITHMETICCOMPOSITE_PROP_CLAMP_OUTPUT, TRUE);
 
-            shiftBR->SetInput(0, mask);
-            shiftBR->SetValue(D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE, D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR);
-            shiftBR->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, D2D1::Matrix3x2F::Translation(-d, -d));
-            edgeBR->SetInputEffect(0, shiftBR);
-            edgeBR->SetInput(1, mask);
-            edgeBR->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_OUT);
+            quadBR->SetInputEffect(0, edB);
+            quadBR->SetInputEffect(1, edR);
+            quadBR->SetValue(D2D1_ARITHMETICCOMPOSITE_PROP_COEFFICIENTS, D2D1::Vector4F(1.45f, 0.f, 0.f, 0.f));
+            quadBR->SetValue(D2D1_ARITHMETICCOMPOSITE_PROP_CLAMP_OUTPUT, TRUE);
 
-            // Gleaming top-left 45-deg key specular + crisp bottom-right exit catchlight
-            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.95f * a), nullptr);
-            dc->DrawImage(edgeTL);
+            // Gleaming 45-deg top-left specular + crisp 45-deg bottom-right exit catchlight
+            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.98f * a), nullptr);
+            dc->DrawImage(quadTL);
             dc->PopLayer();
             dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 0.72f * a), nullptr);
-            dc->DrawImage(edgeBR);
+            dc->DrawImage(quadBR);
             dc->PopLayer();
         }
-        if (edgeBR) edgeBR->Release();
-        if (edgeTL) edgeTL->Release();
-        if (shiftBR) shiftBR->Release();
-        if (shiftTL) shiftTL->Release();
+        for (ID2D1Effect* e : { quadBR, quadTL, edR, edB, edL, edT, shR, shB, shL, shT }) if (e) e->Release();
     }
 
     dc->SetTransform(tr);
