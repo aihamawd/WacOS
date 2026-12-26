@@ -1079,6 +1079,8 @@ bool WindowOverDock() {
 }
 
 // Esconder agora? Sempre (ocultação comum) ou só com janela por cima (inteligente); o mouse na borda de baixo mostra.
+bool AutoHideActive() { return g_autohide || (g_fullscreen && !jogo::Ativo()); }
+
 bool WantHidden() {
     POINT c; GetCursorPos(&c);
     RECT mon = Monitor();
@@ -1086,7 +1088,8 @@ bool WantHidden() {
     // distância do ponteiro até a borda do Dock (embaixo, a de baixo; dos lados, a esquerda ou a direita)
     bool along = Vert() ? c.y >= mon.top && c.y < mon.bottom : c.x >= mon.left && c.x < mon.right;
     LONG dist = Pos() == 1 ? c.x - mon.left : Pos() == 2 ? mon.right - 1 - c.x : mon.bottom - 1 - c.y;
-    bool nearEdge = along && dist >= 0 && (dist <= 1 || (g_reveal > 0.5f && dist < (LONG)((g_bg.bottom - g_bg.top + 30) * sc)));
+    bool nearEdge = along && dist >= 0 && (dist <= 2 || (g_reveal > 0.5f && dist < (LONG)((g_bg.bottom - g_bg.top + 30) * sc)));
+    if (g_fullscreen) return !nearEdge && g_press < 0;
     if (g_smart && GetTickCount() - g_coverAt >= 100) { g_coverAt = GetTickCount(); g_covered = WindowOverDock(); }
     return (!g_smart || g_covered) && !nearEdge && g_press < 0;
 }
@@ -1098,7 +1101,7 @@ bool Animating() {
     if ((g_poof.t0 > 0 && anim::Now() - g_poof.t0 < POOF_MS)) return true;
     if (g_magnify && ((g_mouseX >= 0 && g_magT < 0.999f) || (g_mouseX < 0 && g_magT > 0.001f))) return true;  // ampliação entrando/saindo
     for (auto& it : g_items) if (it.kind == I_MINWIN && (it.leaving || SlotFactor(it) < 0.999f || genio::Busy(it.win))) return true;
-    return g_dragging || (g_autohide && ((g_hidden && g_reveal > 0) || (!g_hidden && g_reveal < 1)));
+    return g_dragging || (AutoHideActive() && ((g_hidden && g_reveal > 0) || (!g_hidden && g_reveal < 1)));
 }
 
 std::wstring Label(const Item& it) {
@@ -1298,7 +1301,7 @@ bool LabelGeom(int lab, LabelBox& L) {
 
 void JumpIds(const App& a, std::wstring& exe, std::wstring& aumid);
 void Paint() {
-    if (!g_icons || g_fullscreen || g_desligado) { if(g_icons)ShowWindow(g_icons,SW_HIDE);if(g_back)ShowWindow(g_back,SW_HIDE);if (g_thumbWnd) ShowWindow(g_thumbWnd, SW_HIDE); return; }
+    if (!g_icons || g_desligado || (g_fullscreen && jogo::Ativo()) || (g_fullscreen && g_reveal <= 0.001f)) { if(g_icons)ShowWindow(g_icons,SW_HIDE);if(g_back)ShowWindow(g_back,SW_HIDE);if (g_thumbWnd) ShowWindow(g_thumbWnd, SW_HIDE); return; }
     Layout();
     UpdateNativeDockAnchor();
     if (g_glass && g_back && IsWindowVisible(g_back) && (g_dockLuma.empty() || (g_mouseX < 0 && GetTickCount() - g_dockLumaAt >= 400))) {
@@ -2736,7 +2739,7 @@ LRESULT CALLBACK IconsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if(w==TIMER_WSM_NATIVE_DOCK){UpdateNativeDockAnchor();return 0;}
         if(w==TIMER_WSM_BAR_GLASS){UpdateNativeBarGlass();return 0;}
         if (w == TIMER_HIDECHECK) {
-            if (!g_autohide) { KillTimer(h, TIMER_HIDECHECK); return 0; }
+            if (!AutoHideActive()) { KillTimer(h, TIMER_HIDECHECK); return 0; }
             if (WantHidden() != g_hidden) { KillTimer(h, TIMER_HIDECHECK); ui::FrameClock(g_icons, WM_DOCKFRAME, true); }
             return 0;
         }
@@ -2751,17 +2754,17 @@ LRESULT CALLBACK IconsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_magT = std::clamp(g_magT + (magIn ? dt / 0.15f : -dt / 0.18f), 0.f, 1.f);
             float u = g_magT;
             g_magAmt = magIn ? (1.f - (1.f - u) * (1.f - u) * (1.f - u)) : (u * u * (3.f - 2.f * u));
-            if (g_autohide) {  // aparece com o mouse na borda de baixo
+            if (AutoHideActive()) {  // aparece com o mouse na borda de baixo (ou em tela cheia)
                 g_hidden = WantHidden();
                 g_reveal = std::clamp(g_reveal + (g_hidden ? -dt : dt) / 0.32f, 0.f, 1.f);  // 0,32 s, com a curva do Mac
             } else g_reveal = 1;
             for (auto& it : g_items) if (it.kind == I_MINWIN && it.leaving && SlotFactor(it) <= 0.001f) { BuildItems(); break; }  // o espaço fechou: sai da lista
             bool anim = Animating();
             Paint();
-            if (!anim && !g_autohide) ui::FrameClock(g_icons, WM_DOCKFRAME, false);
+            if (!anim && !AutoHideActive()) ui::FrameClock(g_icons, WM_DOCKFRAME, false);
             // ocultação parada (toda escondida ou toda à mostra): sem quadro a cada atualização da tela, só uma
             // olhada a cada 100 ms no mouse e nas janelas (antes o Dock se redesenhava sem parar, pesado em GPU fraca)
-            else if (!anim && g_autohide && g_reveal == (g_hidden ? 0.f : 1.f)) {
+            else if (!anim && AutoHideActive() && g_reveal == (g_hidden ? 0.f : 1.f)) {
                 ui::FrameClock(g_icons, WM_DOCKFRAME, false);
                 SetTimer(g_icons, TIMER_HIDECHECK, 100, nullptr);
             }
@@ -3039,10 +3042,29 @@ void dock::Update() {
 void dock::SetFullscreen(bool on) {
     if (!g_icons || on == g_fullscreen) return;
     g_fullscreen = on;
-    if(on){g_hover=-1;g_mouseX=-1;g_magT=0;g_magAmt=0;}
-    // as miniaturas das janelas minimizadas também (ficavam por cima do YouTube em tela cheia, 19/11/2026)
-    if (on) { ShowWindow(g_icons, SW_HIDE); ShowWindow(g_back, SW_HIDE); if (g_thumbWnd) ShowWindow(g_thumbWnd, SW_HIDE); return; }
+    if (on) {
+        g_hover = -1; g_mouseX = -1; g_magT = 0; g_magAmt = 0;
+        if (g_thumbWnd) ShowWindow(g_thumbWnd, SW_HIDE);
+        if (jogo::Ativo()) {
+            KillTimer(g_icons, TIMER_HIDECHECK);
+            ui::FrameClock(g_icons, WM_DOCKFRAME, false);
+            ShowWindow(g_icons, SW_HIDE);
+            ShowWindow(g_back, SW_HIDE);
+            return;
+        }
+        g_hidden = true;
+        g_reveal = 0.f;
+        g_win = {}; g_lastBg = {};
+        ShowWindow(g_icons, SW_HIDE);
+        ShowWindow(g_back, SW_HIDE);
+        SetTimer(g_icons, TIMER_HIDECHECK, 100, nullptr);
+        return;
+    }
+    g_hidden = g_autohide ? WantHidden() : false;
+    g_reveal = g_hidden ? 0.f : 1.f;
     g_win = {}; g_lastBg = {};  // força reposicionar e mostrar
+    if (g_autohide) SetTimer(g_icons, TIMER_HIDECHECK, 100, nullptr);
+    else KillTimer(g_icons, TIMER_HIDECHECK);
     Paint();
 }
 

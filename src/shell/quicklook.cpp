@@ -1427,7 +1427,11 @@ void quicklook::Toggle(const std::wstring& path, bool activate) {
     // por cima do Finder, que está na frente (o Windows não deixa outro programa passar à frente dele sem isso)
     SetWindowPos(g_wnd, WantTop() ? HWND_TOPMOST : HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetTimer(g_wnd, 8, 300, nullptr);
-    if (activate) SetForegroundWindow(g_wnd);
+    if (activate) {
+        AllowSetForegroundWindow(ASFW_ANY);
+        SetForegroundWindow(g_wnd);
+        SetFocus(g_wnd);
+    }
     Paint();
     SyncBack();
     if (g_handler && g_ph) {  // Word/PowerPoint: o handler desenha na folha por cima do corpo (PlaceHandler)

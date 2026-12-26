@@ -2216,6 +2216,15 @@ LRESULT CALLBACK DeskProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         switch (w) {
         case VK_RETURN: OpenSelection(); return 0;
         case VK_SPACE: if (!sel.empty()) quicklook::Toggle(g_items[sel[0]].path); return 0;  // Quick Look, como no Mac
+        case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: {
+            if (!sel.empty()) {
+                int dx = (w == VK_RIGHT) ? 1 : (w == VK_LEFT) ? -1 : 0;
+                int dy = (w == VK_DOWN)  ? 1 : (w == VK_UP)   ? -1 : 0;
+                std::wstring next = mesa::NeighborFile(g_items[sel[0]].path, dx, dy);
+                if (!next.empty() && quicklook::IsOpen()) quicklook::Toggle(next, false);
+            }
+            return 0;
+        }
         case VK_F2: if (!sel.empty()) BeginEditAt(sel[0]); return 0;
         case VK_DELETE: DeleteSelection(shift); return 0;
         case VK_F5: Reload(); return 0;
@@ -2828,8 +2837,9 @@ std::wstring mesa::NeighborFile(const std::wstring& path, int dx, int dy) {
         if (!g_items[i].stack && _wcsicmp(g_items[i].path.c_str(), path.c_str()) == 0) { cur = i; break; }
     }
     if (cur >= 0 && g_items[cur].col >= 0) {
-        auto posOf = [](const Item& it) -> std::pair<float, float> {
-            return { -it.col * 96.f + it.ox, it.row * 104.f + it.oy };
+        bool livre = Livre();
+        auto posOf = [livre](const Item& it) -> std::pair<float, float> {
+            return { -it.col * CELL_W + (livre ? it.ox : 0.f), it.row * CELL_H + (livre ? it.oy : 0.f) };
         };
         auto [cx, cy] = posOf(g_items[cur]);
         int best = -1;
@@ -2847,7 +2857,7 @@ std::wstring mesa::NeighborFile(const std::wstring& path, int dx, int dy) {
         if (best >= 0) {
             for (auto& it : g_items) it.sel = false;
             g_items[best].sel = true;
-            if (!g_mons.empty() && g_mons[0].h) InvalidateRect(g_mons[0].h, nullptr, FALSE);
+            Redraw();
             return g_items[best].path;
         }
         return {};
