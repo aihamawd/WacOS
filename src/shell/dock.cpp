@@ -501,26 +501,78 @@ void Layout() {
     // Smooth macOS raised-cosine bell curve (~2.65-icon radius on each side so the hovered icon
     // rises sculpturally above its neighbors, matching the real macOS Dock magnification wave).
     float M = g_large / g_tile, R = 2.65f;
-    std::vector<float> wv, w0;
+    std::vector<float> wv;
     float total = PAD_X * 2;
     float mx = g_mouseX >= 0 ? g_mouseX : g_lastMouseX;
-    for (size_t i = 0; i < g_items.size(); i++) {
-        float s = 1;
-        if (g_magnify && mx >= 0 && g_magAmt > 0.001f && g_items[i].kind != I_SEP && !g_dragging) {
-            float d = std::fabs(mx - (left0 + c0[i])) / slot;
-            if (d < R) { float k = std::cos(d / R * 3.14159265f / 2.f); s = 1 + (M - 1) * k * k * g_magAmt; }
+    const float edgePad = 4.f;
+    auto evalMagnify = [&](float ref, std::vector<float>& outWv, float& outTotal) {
+        outWv.resize(g_items.size());
+        outTotal = PAD_X * 2;
+        for (size_t i = 0; i < g_items.size(); i++) {
+            float s = 1;
+            if (g_magnify && ref >= 0 && g_magAmt > 0.001f && g_items[i].kind != I_SEP && !g_dragging) {
+                float d = std::fabs(ref - (left0 + c0[i])) / slot;
+                if (d < R) { float k = std::cos(d / R * 3.14159265f / 2.f); s = 1 + (M - 1) * k * k * g_magAmt; }
+            }
+            float sepS = 1;  // Tahoe (guia, seção 63): o separador também cresce perto do ponteiro (31 → 40 com 64)
+            if (TAHOE_DOCK && g_magnify && ref >= 0 && g_magAmt > 0.001f && g_items[i].kind == I_SEP && !g_dragging) {
+                float d = std::fabs(ref - (left0 + c0[i])) / slot;
+                if (d < R) { float k = std::cos(d / R * 3.14159265f / 2.f); sepS = 1 + (40.f / 31.f - 1) * k * k * g_magAmt; }
+            }
+            float baseSlotW = g_items[i].kind == I_SEP ? SEP_W : slot * (g_items[i].kind == I_MINWIN ? SlotFactor(g_items[i]) : AppFactor(g_items[i]));
+            g_items[i].size = g_items[i].kind == I_SEP ? 0 : g_tile * s;
+            outWv[i] = g_items[i].kind == I_SEP ? SEP_W * sepS : baseSlotW * s;
+            outTotal += outWv[i];
         }
-        float sepS = 1;  // Tahoe (guia, seção 63): o separador também cresce perto do ponteiro (31 → 40 com 64)
-        if (TAHOE_DOCK && g_magnify && mx >= 0 && g_magAmt > 0.001f && g_items[i].kind == I_SEP && !g_dragging) {
-            float d = std::fabs(mx - (left0 + c0[i])) / slot;
-            if (d < R) { float k = std::cos(d / R * 3.14159265f / 2.f); sepS = 1 + (40.f / 31.f - 1) * k * k * g_magAmt; }
+    };
+    auto calcStart = [&](float tot) {
+        float st = (W - tot) / 2.f;
+        if (g_magnify && !g_dragging && g_magAmt > 0.001f && mx >= 0 && !g_items.empty()) {
+            if (tot <= W - 2.f * edgePad) {
+                st = std::clamp(st, edgePad, W - tot - edgePad);
+            } else {
+                const float edgeZone = std::min(base * 0.35f, std::max(3.2f * slot, g_large * 2.2f));
+                const float tL = std::clamp((left0 + edgeZone - mx) / std::max(1.f, edgeZone), 0.f, 1.f);
+                const float tR = std::clamp((mx - (left0 + base - edgeZone)) / std::max(1.f, edgeZone), 0.f, 1.f);
+                const float bL = tL * tL * (3.f - 2.f * tL);
+                const float bR = tR * tR * (3.f - 2.f * tR);
+                if (bL > 0.f) st += (edgePad - st) * bL * g_magAmt;
+                else if (bR > 0.f) st += ((W - tot - edgePad) - st) * bR * g_magAmt;
+            }
         }
-        float baseSlotW = g_items[i].kind == I_SEP ? SEP_W : slot * (g_items[i].kind == I_MINWIN ? SlotFactor(g_items[i]) : AppFactor(g_items[i]));
-        w0.push_back(baseSlotW);
-        g_items[i].size = g_items[i].kind == I_SEP ? 0 : g_tile * s;
-        wv.push_back(g_items[i].kind == I_SEP ? SEP_W * sepS : baseSlotW * s);
-        total += wv.back();
+        return st;
+    };
+    float xRef = mx;
+    if (g_magnify && mx >= 0 && g_magAmt > 0.001f && !g_dragging && !g_items.empty()) {
+        // Fixed-point solve for the rest-Dock coordinate xRef whose final magnified X equals mx,
+        // ensuring the icon directly under the cursor is always the exact peak of the magnification wave.
+        for (int iter = 0; iter < 4; iter++) {
+            evalMagnify(xRef, wv, total);
+            float st = calcStart(total);
+            float rx = left0 + PAD_X, mxPos = st + PAD_X, xMag = mx;
+            if (xRef <= rx) {
+                xMag = mxPos - (rx - xRef);
+            } else {
+                bool mapped = false;
+                for (size_t i = 0; i < g_items.size(); i++) {
+                    float rw = g_items[i].kind == I_SEP ? SEP_W : slot;
+                    if (xRef <= rx + rw) {
+                        float f = rw > 0.f ? (xRef - rx) / rw : 0.f;
+                        xMag = mxPos + f * wv[i];
+                        mapped = true;
+                        break;
+                    }
+                    rx += rw;
+                    mxPos += wv[i];
+                }
+                if (!mapped) xMag = mxPos + (xRef - rx);
+            }
+            float err = mx - xMag;
+            if (std::fabs(err) < 0.05f) break;
+            xRef += err * 0.75f;
+        }
     }
+    evalMagnify(xRef, wv, total);
     // Arrastando um app fixo: os outros abrem espaço ao vivo onde ele cairia (como no Mac); arrastado
     // para fora do Dock, o lugar dele fecha. g_dragTo guarda a posição de destino (índice em apps::list).
     std::vector<int> order;
@@ -573,21 +625,7 @@ void Layout() {
     // - Across the interior of the Dock, keep start centered at (W - total) / 2 (zero linear motion, zero wiggle).
     // - ONLY when a full magnified Dock overflows the screen AND the cursor enters the left or right edge zone
     //   (~3.2 icon slots from either end), smoothly glide that end into view with C1-smooth smoothstep easing.
-    const float edgePad = 4.f;
-    float start = (W - total) / 2.f;
-    if (g_magnify && !g_dragging && g_magAmt > 0.001f && mx >= 0 && !order.empty()) {
-        if (total <= W - 2.f * edgePad) {
-            start = std::clamp(start, edgePad, W - total - edgePad);
-        } else {
-            const float edgeZone = std::min(base * 0.35f, std::max(3.2f * slot, g_large * 2.2f));
-            const float tL = std::clamp((left0 + edgeZone - mx) / std::max(1.f, edgeZone), 0.f, 1.f);
-            const float tR = std::clamp((mx - (left0 + base - edgeZone)) / std::max(1.f, edgeZone), 0.f, 1.f);
-            const float bL = tL * tL * (3.f - 2.f * tL);
-            const float bR = tR * tR * (3.f - 2.f * tR);
-            if (bL > 0.f) start += (edgePad - start) * bL * g_magAmt;
-            else if (bR > 0.f) start += ((W - total - edgePad) - start) * bR * g_magAmt;
-        }
-    }
+    float start = calcStart(total);
     float x = start + PAD_X;
     for (int i : order) {
         float target = x + wv[i] / 2;

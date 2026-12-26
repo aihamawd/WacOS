@@ -515,7 +515,7 @@ void Apply(Entry& e) {
             e.rimGeo.push_back({ g, inset });
         };
         // borda escura bem fina por fora para separar o contorno especular de fundos claros
-        add(0.5f * px, 1 * px, g_comp.CreateColorBrush(Col(0, 0, 0, e.real ? (dark ? 0.22f : 0.10f) : (dark ? 0.38f : 0.10f))));
+        add(0.5f * px, 1 * px, g_comp.CreateColorBrush(Col(0, 0, 0, e.real ? (dark ? 0.18f : 0.08f) : (dark ? 0.38f : 0.10f))));
         // When real glass is active, SpecFor() renders the full directional -45°/+135° 3D bevel specular;
         // do not overlay a second vertical top/bottom line that fills in the perpendicular dead zones.
         if (!e.real) {
@@ -1553,8 +1553,8 @@ ID2D1Bitmap* SpecFor(int w, int h, float rad, float px, bool dark,int material=0
     float gain = dark ? 0.78f : 0.84f;
     if (material == 1) gain = dark ? 0.92f : 0.96f;
     else if (material == 2) gain = 0.54f;
-    else if (material == 3) gain = dark ? 0.68f : 0.74f;
-    const float amb = (material == 3) ? 0.22f : (material == 1) ? 0.04f : 0.03f;
+    else if (material == 3) gain = dark ? 0.36f : 0.44f;
+    const float amb = (material == 3) ? 0.24f : (material == 1) ? 0.04f : 0.03f;
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             float px_ = x + 0.5f - hx, py = y + 0.5f - hy;
@@ -1584,10 +1584,10 @@ ID2D1Bitmap* SpecFor(int w, int h, float rad, float px, bool dark,int material=0
             float fillLobe = std::pow(std::max(-a, 0.f), 2.2f) * (0.28f + 0.72f * posFill);
             float dir = keyLobe + (material == 1 ? 0.76f : 0.70f) * fillLobe;
             // Sharp outer chamfer (~1px) + directional inward glass-thickness leak
-            float chamfer = std::exp(-d / ((material == 3 ? 0.38f : 0.55f) * px));
+            float chamfer = std::exp(-d / ((material == 3 ? 0.45f : 0.55f) * px));
             float leak = std::exp(-d / ((material == 3 ? 1.15f : 2.35f) * px));
-            float dirGain = (material == 3) ? 0.72f : 0.96f;
-            float leakGain = (material == 3) ? 0.03f : (material == 2 ? 0.14f : 0.20f);
+            float dirGain = (material == 3) ? 0.65f : 0.96f;
+            float leakGain = (material == 3) ? 0.02f : (material == 2 ? 0.14f : 0.20f);
             float intensity = chamfer * (amb + dirGain * dir) + leak * (leakGain * std::pow(std::clamp(dir, 0.f, 1.f), 1.15f));
             float al = std::clamp(cov * intensity * gain, 0.f, 1.f);
             BYTE v = (BYTE)std::lround(al * 255);
